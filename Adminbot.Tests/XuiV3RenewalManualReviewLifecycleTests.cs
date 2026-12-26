@@ -619,7 +619,9 @@ public sealed partial class ConcurrencyTests
     /// <summary>Builds in-memory configuration that optionally points the XUI client at a fake panel.</summary>
     /// <param name="panel">Started fake panel, or null when the test performs no panel call.</param>
     /// <returns>Configuration with retries disabled and no live credentials.</returns>
-    private static IConfiguration ManualReviewConfiguration(FakeUpstreamPanel panel)
+    /// <remarks>A missing panel selects a closed loopback port, never a configured server.</remarks>
+    /// <example><code>var configuration = ManualReviewConfiguration(null);</code></example>
+    private static IConfiguration ManualReviewConfiguration(FakeUpstreamPanel? panel)
         => new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["XuiV3ApiBaseUrl"] = panel?.Url ?? "http://127.0.0.1:1",
@@ -747,7 +749,7 @@ public sealed partial class ConcurrencyTests
                 ExpiryTime = preSnapshot.ExpiryTime,
                 Enable = preSnapshot.Enable,
                 TgId = 0L,
-                Comment = (string)null
+                Comment = (string?)null
             }),
             Status = XuiV3RenewalOperationStatuses.ManualReview,
             SettlementStatus = XuiV3RenewalSettlementStatuses.Pending,

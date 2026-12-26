@@ -7,6 +7,10 @@
   [behavior and tests](docs/refactoring/BEHAVIOR.md), [measurements](docs/testing/baseline.md) and
   [open risks](docs/refactoring/RISKS.md). Use `scripts/phase0-coverage.py` on Coverlet JSON to separate
   migrations from application code. Keep the original allocation-test failure distinct from subsequent runs.
+- Phase 1: the root app is still the sole executable. `src/Adminbot.Domain` defines software targets;
+  `src/Adminbot.Application/ClientDownloads/GetClientDownloadMenu.cs` selects immutable menu choices.
+  `ClientDownloadFlow.TrySendMenuAsync` supplies the live switch after callback ACK and renders once
+  for owned and tenant. The legacy root `Domain/` is not the extracted library.
 
 - Issues #9/#11 connection guide: `ConnectionGuideFlow` renders the shared Android/v2rayNG, iOS/V2Box and Windows/v2rayN
   chooser for owned and tenant home menus, legacy installation entries and new-purchase delivery. The guide opens a
@@ -139,7 +143,7 @@
   Bounded nonwaiting queue, cancellable previews, owned temp assets, ten-minute drafts/results; restart drops
   jobs without replay. `PublicChannelPostTests.cs` covers real-SDK authorization/media/limits/races/failures;
   constructor-only callers use the real inactive manager from `PublicChannelPostTestSupport.cs`.
-  Production `Adminbot.csproj` excludes `Adminbot.Tests/**`, `artifacts/**` and `published/**` from all item
+  Production `Adminbot.csproj` excludes `src/**`, `tests/**`, `Adminbot.Tests/**`, `artifacts/**` and `published/**` from all item
   kinds; local old publish trees otherwise leak nested Data/configuration into a new release. Publish only the
   application to a fresh external output directory; root Data is also never copied. Never delete user-owned old artifacts.
 
@@ -394,10 +398,9 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
 - Server publish: `dotnet publish Adminbot.csproj -c Release -f net10.0 -r linux-x64 --self-contained false`.
   `Data/**` is excluded because databases, production configuration, certificates, and the runtime plan catalog are
   shared state rather than release artifacts.
-- The solution contains the production `Adminbot` project plus `Adminbot.Tests` (xunit, added explicitly for the
-  Telegram concurrency/reliability task). Tests never ship: `Adminbot.Tests` is `IsPublishable=false`, the app does not
-  reference it, and the Release publish output contains no test assemblies.
-- `Adminbot.csproj` excludes `Adminbot.Tests/**` from default SDK items so stale nested `bin/obj` files in an existing server checkout cannot be compiled into the application.
+- `python3 scripts/verify-projects.py` checks evaluated project edges and source ownership; update its allowlist
+  when introducing a layer. `scripts/verify-release.sh` discovers and checks a TRX per active suite. Currently
+  `Adminbot.Tests` alone runs the architecture, application, contract and integration tests and never ships.
 - `Adminbot.csproj` explicitly pins `SQLitePCLRaw.bundle_e_sqlite3` to patched 2.1.12 so EF Core's native
   SQLite library, provider, and core packages resolve as one compatible family instead of vulnerable 2.1.11.
 

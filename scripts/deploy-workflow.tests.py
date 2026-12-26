@@ -59,6 +59,13 @@ class DeploymentWorkflowTests(unittest.TestCase):
             with self.subTest(ref=ref, event=event, verify_only=verify_only):
                 self.assertEqual(expected, evaluate_gate(self.gate, ref, event, verify_only))
 
+    def test_discovery_and_execution_evidence_for_each_suite_is_retained(self):
+        """Nested results must remain available for review even when a later suite fails."""
+        evidence = self.workflow.split("name: Preserve release-gate test evidence", 1)[1].split("if-no-files-found:", 1)[0]
+        self.assertIn("if: always()", evidence)
+        for path in ("suites.txt", "test-results/**/discovered-tests.txt", "test-results/**/*.trx"):
+            self.assertIn("/verified-release/" + path, evidence)
+
     def test_failed_verification_cannot_be_bypassed(self):
         """GitHub's needs/success semantics must prevent failed tests from reaching Production."""
         self.assertRegex(self.deploy, r'(?m)^    needs: verify$')

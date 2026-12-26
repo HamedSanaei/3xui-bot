@@ -38,3 +38,13 @@ TestSupport never references a test runner project. Check packaged output indepe
 Treat the root host as a temporary outer adapter; **no new library may reference the root host**.
 Record existing exceptions with their source, owner, removal phase and regression test.
 Fail on new exceptions; retire the allowance when the original violation is removed.
+
+## Implemented checks
+
+[verify-projects.py](../../scripts/verify-projects.py) evaluates Release MSBuild items for the solution.
+It permits the transitional root → Application/Domain and Application → Domain only. Add a layer
+to this allowlist only with its reviewed direct edges. The check rejects duplicate source ownership,
+nested SDK items in the host, extra production executables and omitted tracked projects. It emits
+the non-publishable test suite paths only after validating the full graph.
+[ArchitectureTests](../../Adminbot.Tests/ArchitectureTests.cs) additionally read compiled core type
+references for known adapter namespaces. This is not yet a module-wide legacy namespace audit.

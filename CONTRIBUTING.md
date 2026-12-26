@@ -44,6 +44,7 @@ checkout with no production credentials. The Release build supplies the executab
 dotnet tool restore
 dotnet restore Adminbot.sln
 dotnet build Adminbot.sln --configuration Release --no-restore
+python3 scripts/verify-projects.py
 dotnet test Adminbot.Tests/Adminbot.Tests.csproj --configuration Release --no-build
 dotnet ef migrations has-pending-model-changes --no-build --project Adminbot.csproj --startup-project Adminbot.csproj --context UserDbContext --configuration Release
 dotnet ef migrations has-pending-model-changes --no-build --project Adminbot.csproj --startup-project Adminbot.csproj --context CredentialsDbContext --configuration Release
@@ -52,6 +53,8 @@ git diff --check
 git diff --word-diff
 ```
 
+The graph check prints the active suites; the test command above covers the current single assembly.
+Run discovery and execution per emitted path when more suites are approved.
 See [release verification](scripts/verify-release.sh) for clean-SHA, discovery, TRX, Linux
 migration preflight and artifact proof. Inspect untracked files separately: ordinary diffs omit
 them. Never use live databases as test fixtures. A local build or filtered test run is not release

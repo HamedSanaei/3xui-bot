@@ -1,4 +1,4 @@
-"""Group a local Coverlet JSON report for the legacy Adminbot assembly. No source, DB or network access."""
+"""Group Coverlet JSON for the legacy host and optionally the extracted core, without reading source or databases."""
 
 import argparse
 import json
@@ -78,15 +78,27 @@ def main():
     """Print a reproducible Markdown table; reject an empty or differently scoped capture."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("coverage", type=Path, help="JSON from coverlet --include '[Adminbot]*' --format json")
+    parser.add_argument("--with-core", action="store_true",
+                        help="Include Adminbot.Application and Adminbot.Domain as separate groups for phase 1")
     args = parser.parse_args()
     modules = json.loads(args.coverage.read_text(encoding="utf-8-sig"))
-    if set(modules) != {"Adminbot.dll"}:
-        parser.error("Expected only Adminbot.dll")
+    required = {"Adminbot.dll"}
+    if args.with_core:
+        required.add("Adminbot.Application.dll")
+    # Coverlet can omit an assembly containing only enums because there are no executable probes.
+    permitted = required | {"Adminbot.Domain.dll"} if args.with_core else required
+    if not required <= set(modules) <= permitted:
+        parser.error("Coverage modules do not match the requested scope")
     groups = measure(modules["Adminbot.dll"])
+    if args.with_core:
+        for name in ("Adminbot.Application", "Adminbot.Domain"):
+            documents = modules.get(name + ".dll", {})
+            groups[name] = sum(measure(documents).values(), Counter())
     total = sum(groups.values(), Counter())
     if not total["lines"] or not total["hit"] or not total["branches"]:
         parser.error("No usable coverage collected")
-    print("| Legacy source group | Files | Lines | Branches |")
+    print("| Source group | Files | Lines | Branches |" if args.with_core else
+          "| Legacy source group | Files | Lines | Branches |")
     print("|---|---:|---:|---:|")
     rows = sorted(groups.items())
     rows.append(("Excluding migrations", total - groups["Migrations"]))

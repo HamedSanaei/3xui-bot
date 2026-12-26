@@ -1,3 +1,4 @@
+using Adminbot.Application.ClientDownloads;
 using Adminbot.Domain;
 using Telegram.Bot;
 using Telegram.Bot.Types;
@@ -16,7 +17,7 @@ namespace Adminbot.Services;
 /// only, and never touches orders, payments, wallets, tenants, panel state, or conversation state.
 /// </para>
 /// <para>
-/// The owning dispatcher re-checks the live global switch before calling these renderers, and release resolution is read-only. Nothing
+/// Each menu query reads the live global switch; platform callbacks are gated by the dispatcher. Nothing
 /// here can unblock a purchase, renewal, or settlement path.
 /// </para>
 /// </remarks>
@@ -33,70 +34,64 @@ internal static class ClientDownloadFlow
     internal static bool IsMenuRequest(string text)
         => !string.IsNullOrWhiteSpace(text) && text.Trim() == ClientDownloadCallbacks.OpenCommand;
 
-    /// <summary>
-    /// Sends the platform selector for the latest-client-software menu.
-    /// </summary>
-    /// <param name="botClient">Telegram client of the bot that received the customer's request.</param>
-    /// <param name="chatId">Chat that should receive the selector.</param>
-    /// <param name="cancellationToken">Cancellation token for the Telegram send.</param>
-    /// <returns>A task that completes after the selector message is sent.</returns>
-    /// <remarks>
-    /// The inline buttons carry three compile-time platform payloads and the fixed Happ-menu action. No customer input can
-    /// influence the repository, tag, asset or URL; Happ does not enter the existing platform release resolver.
-    /// </remarks>
-    internal static Task SendPlatformMenuAsync(
-        ITelegramBotClient botClient,
-        ChatId chatId,
-        CancellationToken cancellationToken)
+    /// <summary>Applies the shared download query and presents the requested page only if still enabled.</summary>
+    /// <param name="botClient">Required client of the authorized owned or tenant bot, never a default fallback.</param>
+    /// <param name="chatId">Telegram chat of the incoming message or acknowledged callback.</param>
+    /// <param name="menu">Validated destination; the reply button always requests the platform selector.</param>
+    /// <param name="availability">Live global switch shared by all storefronts, read once for this render.</param>
+    /// <param name="cancellationToken">Current update lifetime for the Telegram send.</param>
+    /// <returns>True after sending one new message; false if disabled and no message was sent.</returns>
+    /// <remarks>Text handlers provide the bot-specific disabled keyboard. After acknowledging a callback, a disabled
+    /// result is silent. No release lookup, download, state mutation or financial action occurs here.</remarks>
+    /// <exception cref="ArgumentOutOfRangeException">An enabled request used an unknown menu.</exception>
+    /// <example><code>await ClientDownloadFlow.TrySendMenuAsync(client, chat, menu, availability, token);</code></example>
+    internal static async Task<bool> TrySendMenuAsync(ITelegramBotClient botClient, ChatId chatId,
+        ClientDownloadMenu menu, IClientDownloadAvailability availability, CancellationToken cancellationToken)
     {
-        var rows = new[]
+        var page = GetClientDownloadMenu.Execute(menu, availability.Snapshot.Enabled);
+        if (page is null) return false;
+
+        string text;
+        IEnumerable<InlineKeyboardButton> buttons;
+        switch (page)
         {
-            new[] { InlineKeyboardButton.WithCallbackData(
-                ClientDownloadCallbacks.GetButtonLabel(ClientDownloadPlatform.Android),
-                ClientDownloadCallbacks.Build(ClientDownloadPlatform.Android)) },
-            new[] { InlineKeyboardButton.WithCallbackData(
-                ClientDownloadCallbacks.GetButtonLabel(ClientDownloadPlatform.Ios),
-                ClientDownloadCallbacks.Build(ClientDownloadPlatform.Ios)) },
-            new[] { InlineKeyboardButton.WithCallbackData(
-                ClientDownloadCallbacks.GetButtonLabel(ClientDownloadPlatform.Windows),
-                ClientDownloadCallbacks.Build(ClientDownloadPlatform.Windows)) },
-            new[] { InlineKeyboardButton.WithCallbackData("📲 Happ", ClientDownloadCallbacks.HappMenuCallback) }
-        };
+            case DownloadMenuContent.Platforms platforms:
+                text = "📲 دریافت آخرین نسخه نرم‌افزار\nنرم‌افزار یا سیستم‌عامل موردنظر را انتخاب کنید:";
+                buttons = platforms.Options.Select(platform => InlineKeyboardButton.WithCallbackData(
+                        ClientDownloadCallbacks.GetButtonLabel(platform), ClientDownloadCallbacks.Build(platform)))
+                    .Append(InlineKeyboardButton.WithCallbackData("📲 Happ", ClientDownloadCallbacks.HappMenuCallback));
+                break;
+            case DownloadMenuContent.Happ happ:
+                text = "📲 دریافت Happ\nنسخه مناسب دستگاه خود را انتخاب کنید:";
+                buttons = happ.Options.Select(BuildHappButton)
+                    .Append(InlineKeyboardButton.WithCallbackData("↩️ بازگشت به نرم‌افزارها", ClientDownloadCallbacks.PlatformMenuCallback));
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(menu));
+        }
 
-        return botClient.SendMessage(
-            chatId,
-            "📲 دریافت آخرین نسخه نرم‌افزار\nنرم‌افزار یا سیستم‌عامل موردنظر را انتخاب کنید:",
-            replyMarkup: new InlineKeyboardMarkup(rows),
+        await botClient.SendMessage(chatId, text,
+            replyMarkup: new InlineKeyboardMarkup(buttons.Select(button => new[] { button })),
             cancellationToken: cancellationToken);
+        return true;
     }
 
-    /// <summary>Sends a new navigation message containing either the shared Happ links or the original software selector.</summary>
-    /// <param name="botClient">Client of the current owned or tenant bot; never a default-bot fallback.</param>
-    /// <param name="chatId">Telegram chat that initiated the already acknowledged callback.</param>
-    /// <param name="menu">Closed parsed destination, accepted only after the caller's live feature/access checks.</param>
-    /// <param name="cancellationToken">Current callback lifetime for the Telegram send.</param>
-    /// <returns>A task completing after one new message; no release lookup, upload, download or database write occurs.</returns>
-    /// <remarks>The six Happ destinations are fixed vendor URLs supplied by the catalog owner. GitHub latest/download links
-    /// are left verbatim, so the vendor selects the release when clicked; no pinned version or speculative architecture is inferred.</remarks>
-    /// <exception cref="ArgumentOutOfRangeException">The destination is not a defined navigation menu.</exception>
-    /// <example><code>await ClientDownloadFlow.SendNavigationMenuAsync(botClient, chatId, ClientDownloadMenu.Happ, token);</code></example>
-    internal static Task SendNavigationMenuAsync(ITelegramBotClient botClient, ChatId chatId,
-        ClientDownloadMenu menu, CancellationToken cancellationToken)
+    /// <summary>Maps an approved Happ device to its fixed localized Telegram link.</summary>
+    /// <param name="device">Device from the application catalog, never a raw URL or a platform callback.</param>
+    /// <returns>A direct URL button with no release-provider request.</returns>
+    /// <remarks>Vendor latest/download links remain unmodified and are opened only by the customer.</remarks>
+    /// <exception cref="ArgumentOutOfRangeException">The device has no reviewed destination.</exception>
+    /// <example><code>var button = BuildHappButton(HappDevice.Android);</code></example>
+    private static InlineKeyboardButton BuildHappButton(HappDevice device) => device switch
     {
-        if (menu == ClientDownloadMenu.Platforms) return SendPlatformMenuAsync(botClient, chatId, cancellationToken);
-        if (menu != ClientDownloadMenu.Happ) throw new ArgumentOutOfRangeException(nameof(menu));
-        return botClient.SendMessage(chatId, "📲 دریافت Happ\nنسخه مناسب دستگاه خود را انتخاب کنید:",
-            replyMarkup: new InlineKeyboardMarkup(new[]
-            {
-                new[] { InlineKeyboardButton.WithUrl("🤖 اندروید", "https://github.com/Happ-proxy/happ-android/releases/latest/download/Happ.apk") },
-                new[] { InlineKeyboardButton.WithUrl("🪟 ویندوز — x64", "https://github.com/Happ-proxy/happ-desktop/releases/latest/download/setup-Happ.x64.exe") },
-                new[] { InlineKeyboardButton.WithUrl("🍎 مک‌اواس", "https://apps.apple.com/us/app/happ-proxy-utility/id6504287215?platform=mac") },
-                new[] { InlineKeyboardButton.WithUrl("🐧 لینوکس — deb، x64", "https://github.com/Happ-proxy/happ-desktop/releases/latest/download/Happ.linux.x64.deb") },
-                new[] { InlineKeyboardButton.WithUrl("📺 اپل تی‌وی", "https://apps.apple.com/us/app/happ-proxy-utility-for-tv/id6748297274") },
-                new[] { InlineKeyboardButton.WithUrl("📺 اندروید تی‌وی", "https://play.google.com/store/apps/details?id=com.happproxy") },
-                new[] { InlineKeyboardButton.WithCallbackData("↩️ بازگشت به نرم‌افزارها", ClientDownloadCallbacks.PlatformMenuCallback) }
-            }), cancellationToken: cancellationToken);
-    }
+        HappDevice.Android => InlineKeyboardButton.WithUrl("🤖 اندروید", "https://github.com/Happ-proxy/happ-android/releases/latest/download/Happ.apk"),
+        HappDevice.Windows => InlineKeyboardButton.WithUrl("🪟 ویندوز — x64", "https://github.com/Happ-proxy/happ-desktop/releases/latest/download/setup-Happ.x64.exe"),
+        HappDevice.MacOs => InlineKeyboardButton.WithUrl("🍎 مک‌اواس", "https://apps.apple.com/us/app/happ-proxy-utility/id6504287215?platform=mac"),
+        HappDevice.Linux => InlineKeyboardButton.WithUrl("🐧 لینوکس — deb، x64", "https://github.com/Happ-proxy/happ-desktop/releases/latest/download/Happ.linux.x64.deb"),
+        HappDevice.AppleTv => InlineKeyboardButton.WithUrl("📺 اپل تی‌وی", "https://apps.apple.com/us/app/happ-proxy-utility-for-tv/id6748297274"),
+        HappDevice.AndroidTv => InlineKeyboardButton.WithUrl("📺 اندروید تی‌وی", "https://play.google.com/store/apps/details?id=com.happproxy"),
+        _ => throw new ArgumentOutOfRangeException(nameof(device))
+    };
 
     /// <summary>
     /// Resolves one platform and sends the customer the official download link.

@@ -4,10 +4,19 @@
 
 ## Today
 
-[Adminbot.sln](../../Adminbot.sln) contains the root [web application](../../Adminbot.csproj)
-and the non-publishable [xUnit suite](../../Adminbot.Tests/Adminbot.Tests.csproj).
-The latter explicitly compiles only top-level `*.cs` files. Current `Domain/` also contains adapters;
-moving this directory wholesale would put HTTP, logging and persistence in the new domain.
+[Adminbot.sln](../../Adminbot.sln) contains the root [web application](../../Adminbot.csproj),
+[Domain](../../src/Adminbot.Domain/Adminbot.Domain.csproj), [Application](../../src/Adminbot.Application/Adminbot.Application.csproj)
+and the non-publishable [xUnit suite](../../Adminbot.Tests/Adminbot.Tests.csproj). The suite explicitly
+compiles only top-level `*.cs` files. [Shared library defaults](../../src/Directory.Build.props) enable
+nullable analysis without changing the transitional executable. The root `Domain/` still contains
+adapters; namespace alone is not evidence that a type is in the new Domain assembly.
+
+The first read-only slice is [GetClientDownloadMenu](../../src/Adminbot.Application/ClientDownloads/GetClientDownloadMenu.cs).
+Domain defines supported targets. Application selects ordered options from the validated destination
+and current switch. [ClientDownloadFlow](../../Services/ClientDownloadFlow.cs) in the root host reads
+the live switch and owns localization, fixed URLs, callback formatting and the single Telegram send.
+Bot-specific access, acknowledgement and disabled replies stay at their original boundaries.
+No release lookup, configuration write or state transition is part of this query.
 
 ## Destination, not a list of files to scaffold immediately
 

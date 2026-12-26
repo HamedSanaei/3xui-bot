@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using Adminbot.Application.ClientDownloads;
 using Adminbot.Domain;
 using Adminbot.Services;
 using Telegram.Bot;
@@ -40,7 +41,7 @@ public partial class TelegramBotService
     /// to any conversation state machine.
     /// </returns>
     /// <remarks>
-    /// The live global switch is re-read here rather than trusting the keyboard the customer pressed, because a reply
+    /// The shared menu query rechecks the live global switch rather than trusting the keyboard, because a reply
     /// keyboard survives an administrator disabling the feature. When disabled the method answers and performs no release
     /// lookup, so a stale button cannot trigger provider traffic.
     /// </remarks>
@@ -53,17 +54,16 @@ public partial class TelegramBotService
         if (message?.Text is null || !ClientDownloadFlow.IsMenuRequest(message.Text))
             return false;
 
-        if (!_clientDownloadAvailability.Snapshot.Enabled)
+        if (!await ClientDownloadFlow.TrySendMenuAsync(botClient, message.Chat.Id, ClientDownloadMenu.Platforms,
+            _clientDownloadAvailability, cancellationToken))
         {
             await botClient.SendMessage(
                 message.Chat.Id,
                 ClientDownloadCallbacks.DisabledMessage,
                 replyMarkup: MainReplyMarkupKeyboardFa(),
                 cancellationToken: cancellationToken);
-            return true;
         }
 
-        await ClientDownloadFlow.SendPlatformMenuAsync(botClient, message.Chat.Id, cancellationToken);
         return true;
     }
 
@@ -112,7 +112,7 @@ public partial class TelegramBotService
     /// <param name="menu">Parsed Happ or platform-menu destination; never a tenant id or external URL.</param>
     /// <param name="cancellationToken">Current callback lifetime for acknowledgement and rendering.</param>
     /// <returns>A task after acknowledgement and one shared menu send, or a disabled-feature alert with no submenu.</returns>
-    /// <remarks>Existing dispatcher access policies still apply. Live availability is checked both before and after acknowledgement,
+    /// <remarks>Dispatcher access policies still apply. The menu query rechecks availability after acknowledgement,
     /// so disabling while the acknowledgement is in flight cannot expose a fresh menu. Purchase/renewal state and wallets are untouched.</remarks>
     private async Task HandleClientDownloadNavigationCallbackAsync(ITelegramBotClient botClient, CallbackQuery callbackQuery,
         ClientDownloadMenu menu, CancellationToken cancellationToken)
@@ -124,9 +124,9 @@ public partial class TelegramBotService
             return;
         }
         await SafeAnswerCallbackQueryAsync(callbackQuery.Id, cancellationToken: cancellationToken);
-        if (!_clientDownloadAvailability.Snapshot.Enabled) return;
-        await ClientDownloadFlow.SendNavigationMenuAsync(botClient, callbackQuery.Message?.Chat.Id ?? callbackQuery.From.Id,
-            menu, cancellationToken);
+        // Query the live switch again after the await; a stale acknowledgement cannot authorize a menu.
+        await ClientDownloadFlow.TrySendMenuAsync(botClient, callbackQuery.Message?.Chat.Id ?? callbackQuery.From.Id,
+            menu, _clientDownloadAvailability, cancellationToken);
     }
 
     /// <summary>

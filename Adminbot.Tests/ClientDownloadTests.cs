@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http;
 using System.Reflection;
 using System.Text;
+using Adminbot.Application.ClientDownloads;
 using Adminbot.Domain;
 using Adminbot.Services;
 using Adminbot.Services.AppleMobileConfig;
@@ -65,7 +66,7 @@ public sealed partial class ConcurrencyTests
 
     /// <summary>Both storefront families send identical six-link Happ menus without invoking the existing release resolver or uploading files.</summary>
     /// <param name="tenant">True exercises the tenant handler; false exercises the owned handler.</param>
-    /// <returns>A task after exact URLs, labels, acknowledgement and parent navigation are verified.</returns>
+    /// <returns>A task after exact text, URLs, labels, acknowledgement and parent navigation are verified.</returns>
     /// <remarks>All Telegram requests are captured in memory; no vendor HTTP or real customer state is touched.</remarks>
     [Theory]
     [InlineData(false)]
@@ -80,7 +81,7 @@ public sealed partial class ConcurrencyTests
             : BuildClientDownloadTelegramService(databases, flag, releases, client);
         await InvokeDownloadNavigationAsync(service, client, "APPDL:happ");
         var message = Assert.Single(client.Sends);
-        Assert.Contains("Happ", message.Text);
+        Assert.Equal("📲 دریافت Happ\nنسخه مناسب دستگاه خود را انتخاب کنید:", message.Text);
         var buttons = ((InlineKeyboardMarkup)message.ReplyMarkup!).InlineKeyboard.SelectMany(row => row).ToArray();
         Assert.Equal(new[]
         {
@@ -105,6 +106,32 @@ public sealed partial class ConcurrencyTests
         Assert.Equal(0, releases.Calls);
         Assert.Empty(client.Documents);
         Assert.Empty(client.EditAttempts);
+    }
+
+    /// <summary>Proves a switch change during acknowledgement suppresses both kinds of newly requested menu.</summary>
+    /// <param name="tenant">True for an isolated tenant, false for the owned bot with the same global switch.</param>
+    /// <param name="payload">A previously issued, valid Happ or parent navigation callback.</param>
+    /// <returns>A task checking exactly one acknowledgement, no menu and zero provider lookups.</returns>
+    /// <remarks>The fake changes the flag inside the Telegram request, without timers or concurrent writes.</remarks>
+    [Theory]
+    [InlineData(false, "APPDL:happ")]
+    [InlineData(true, "APPDL:happ")]
+    [InlineData(false, "APPDL:menu")]
+    [InlineData(true, "APPDL:menu")]
+    public async Task Download_navigation_rechecks_after_acknowledgement(bool tenant, string payload)
+    {
+        using var databases = new Databases();
+        var flag = new ClientDownloadAvailabilityProbe(enabled: true);
+        var releases = new CountingReleaseService();
+        var client = new GatewayTelegramClient { OnAnswer = () => flag.SetEnabled(false) };
+        object service = tenant ? BuildClientDownloadTenantService(databases, flag, releases)
+            : BuildClientDownloadTelegramService(databases, flag, releases, client);
+
+        await InvokeDownloadNavigationAsync(service, client, payload);
+
+        Assert.False(Assert.Single(client.Answers).ShowAlert);
+        Assert.Empty(client.Sends);
+        Assert.Equal(0, releases.Calls);
     }
 
     /// <summary>Old Happ/back buttons fail closed in both bot families after the live global feature is disabled.</summary>
@@ -880,7 +907,8 @@ public sealed partial class ConcurrencyTests
     /// With the feature enabled both bot families answer a genuine menu request with the existing platforms and Happ in stable order.
     /// </summary>
     /// <param name="tenant">Whether to exercise the tenant menu instead of the owned menu.</param>
-    /// <returns>A task proving the shared parent menu preserves existing callbacks and appends only Happ.</returns>
+    /// <returns>A task proving the shared parent menu preserves text, labels, row order and callback bytes.</returns>
+    /// <remarks>No release provider may be queried when listing software choices.</remarks>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -896,7 +924,11 @@ public sealed partial class ConcurrencyTests
 
         Assert.True(handled);
         var sent = Assert.Single(client.Sends);
-        var callbacks = ((InlineKeyboardMarkup)sent.ReplyMarkup!).InlineKeyboard
+        Assert.Equal("📲 دریافت آخرین نسخه نرم‌افزار\nنرم‌افزار یا سیستم‌عامل موردنظر را انتخاب کنید:", sent.Text);
+        var rows = Assert.IsType<InlineKeyboardMarkup>(sent.ReplyMarkup).InlineKeyboard;
+        Assert.Equal(new[] { "🤖 Android - v2rayNG", "🍎 iOS - V2Box", "🪟 Windows - v2rayN", "📲 Happ" },
+            rows.Select(row => Assert.Single(row).Text));
+        var callbacks = rows
             .SelectMany(row => row)
             .Select(button => button.CallbackData)
             .ToList();

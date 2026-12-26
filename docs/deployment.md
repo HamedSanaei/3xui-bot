@@ -71,8 +71,9 @@ tail under parallel runner load. Both lifetimes now explicitly assert zero drops
 automatic test retry, skipped test, or change to production telemetry settings.
 
 `scripts/verify-release.sh <40-character-sha> <fresh-output-directory-outside-checkout>` rejects dirty or mismatched
-source and runs the complete gate: pinned EF tool restore, solution restore/build, full test discovery and execution,
-explicit completed TRX validation, both EF pending-model checks, application-only `linux-x64` publish, tutorial-asset
+source and runs the complete gate: pinned EF tool restore, solution restore/build, Release project graph validation,
+discovery, execution and completed TRX validation for each suite, both EF pending-model checks,
+application-only `linux-x64` publish with both core libraries and no additional runtime manifests, tutorial-asset
 validation, and the exact published executable's fresh-database `--migration-check`.
 Every discovered test must execute and pass; a failed, empty, skipped, incomplete or aborted run cannot approve an
 artifact even if its command returns zero. The failure-propagation fix from `45fc9c5` remains in the bounded command
@@ -83,7 +84,8 @@ SHA-256, size and executable-mode checks. It rejects Data/configuration/database
 source files, links and unsafe archive paths. Actions uses the immutable artifact ID and independent archive checksum,
 not a mutable artifact name or a production build. The verification job downloads that exact ID and revalidates its
 checksum/manifest, exercising the Actions transport even on feature branches without Production access.
-Discovery and TRX evidence are retained for seven days, including failed gates. A failed verification job prevents
+The suite inventory (`suites.txt`), discovery and TRX evidence (`test-results/<project path>/`)
+are retained for seven days, including failed gates. A failed verification job prevents
 the deployment job from starting.
 
 Production receives fixed files over bounded SCP/SSH, verifies the archive and manifest again, and runs only the

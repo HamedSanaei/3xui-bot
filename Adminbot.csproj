@@ -5,11 +5,18 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>disable</Nullable>
+    <!-- Each nested project owns its sources, resources and generated build/publish trees. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);src/**;tests/**</DefaultItemExcludes>
     <Version>1.1.0</Version>
     <AssemblyVersion>1.1.0.0</AssemblyVersion>
     <FileVersion>1.1.0.0</FileVersion>
     <InformationalVersion>1.1.0</InformationalVersion>
   </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="src/Adminbot.Domain/Adminbot.Domain.csproj" />
+    <ProjectReference Include="src/Adminbot.Application/Adminbot.Application.csproj" />
+  </ItemGroup>
 
   <ItemGroup>
     <AssemblyMetadata Include="BuildConfiguration" Value="$(Configuration)" />

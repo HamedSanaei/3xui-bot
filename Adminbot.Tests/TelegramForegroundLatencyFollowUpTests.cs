@@ -114,8 +114,15 @@ public sealed partial class ConcurrencyTests
         public IDisposable BeginScope<TState>(TState state) where TState : notnull => null!;
         /// <inheritdoc />
         public bool IsEnabled(LogLevel logLevel) => true;
-        /// <inheritdoc />
-        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception, Func<TState, Exception, string> formatter)
+        /// <summary>Records the formatter output even for normal events with no exception.</summary>
+        /// <typeparam name="TState">Payload supplied by the logger.</typeparam>
+        /// <param name="logLevel">Event severity; no level is filtered in this probe.</param>
+        /// <param name="eventId">Logger event identifier; not an update or bot identifier.</param>
+        /// <param name="state">Original event state passed to the formatter.</param>
+        /// <param name="exception">Optional exception; null on ordinary events.</param>
+        /// <param name="formatter">Required logging formatter, invoked inside the capture lock.</param>
+        /// <remarks>Writes only to the fixture's synchronized in-memory list.</remarks>
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
             lock (_gate)
                 Messages.Add(formatter(state, exception));

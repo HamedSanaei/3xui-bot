@@ -129,12 +129,16 @@ public sealed partial class ConcurrencyTests
         Assert.Equal(0, scan.ReceiptDeliveryNeedsReview);
     }
 
+    /// <summary>Protects customers from being asked to resend a receipt already stored for their tenant.</summary>
+    /// <param name="relayStatus">Terminal owner-relay state, or null to model a missing relay record.</param>
+    /// <returns>A task proving the scan identifies one operator case and no customer reminder.</returns>
+    /// <remarks>Uses only the isolated order and receipt store; no payment is confirmed.</remarks>
     [Theory]
     [InlineData(TenantManualReceiptNotificationStatuses.ManualReview)]
     [InlineData(TenantManualReceiptNotificationStatuses.DeliveryUncertain)]
     [InlineData(TenantManualReceiptNotificationStatuses.FailedPermanent)]
     [InlineData(null)]
-    public async Task Broken_owner_receipt_relay_is_reported_instead_of_asking_the_customer(string relayStatus)
+    public async Task Broken_owner_receipt_relay_is_reported_instead_of_asking_the_customer(string? relayStatus)
     {
         using var databases = new Databases();
         var order = RecoveryOrder("relay-broken-" + (relayStatus ?? "missing"));
@@ -543,11 +547,16 @@ public sealed partial class ConcurrencyTests
         }
     }
 
+    /// <summary>Verifies failed storefront transport cannot redirect a customer's reminder to another bot.</summary>
+    /// <param name="enabled">Whether the synthetic tenant bot is enabled.</param>
+    /// <param name="token">Presence marker only; null models missing bot credentials.</param>
+    /// <returns>A task checking that delivery requires review and no other bot sends.</returns>
+    /// <remarks>Uses an isolated tenant registry and fake clients without real credentials.</remarks>
     [Theory]
     [InlineData(false, "token")]
     [InlineData(true, null)]
     public async Task An_unusable_storefront_transport_requires_review_and_never_cross_sends(
-        bool enabled, string token)
+        bool enabled, string? token)
     {
         using var databases = new Databases();
         var (provider, registry, clients) = IncidentProvider(databases);

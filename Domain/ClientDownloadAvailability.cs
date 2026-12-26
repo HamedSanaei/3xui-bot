@@ -1,35 +1,7 @@
 using System.Text;
+using Adminbot.Application.ClientDownloads;
 
 namespace Adminbot.Domain;
-
-/// <summary>
-/// Stable identifiers for the client software download targets offered to customers.
-/// </summary>
-/// <remarks>
-/// The set is compile-time closed. A release-platform callback can only select one of these three values, so no Telegram user
-/// input can choose a GitHub owner, repository, tag, asset, or arbitrary external URL.
-/// Happ menu navigation is a separate contract and never reaches this resolver enum.
-/// </remarks>
-public enum ClientDownloadPlatform
-{
-    /// <summary>Android client, served from the official v2rayNG repository.</summary>
-    Android,
-
-    /// <summary>iOS client, served from the fixed V2Box App Store listing.</summary>
-    Ios,
-
-    /// <summary>Windows client, served from the official v2rayN repository.</summary>
-    Windows
-}
-
-/// <summary>Closed navigation destinations that do not resolve or download release assets.</summary>
-public enum ClientDownloadMenu
-{
-    /// <summary>The existing Android, iOS and Windows selector plus the Happ entry.</summary>
-    Platforms,
-    /// <summary>The six fixed vendor links for Happ, shared by owned and tenant bots.</summary>
-    Happ
-}
 
 /// <summary>
 /// Shared wire contract for the latest-client-software download menu in owned and tenant bots.

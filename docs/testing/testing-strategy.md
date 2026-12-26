@@ -21,7 +21,8 @@ No production credentials, live accounts, real payments or staging service are n
 ## Suite responsibilities
 
 Today [Adminbot.Tests](../../Adminbot.Tests/Adminbot.Tests.csproj) is the active xUnit suite.
-The following is the target split, not a second suite to create during documentation work.
+The target split below is incremental. Phase 1 keeps the architecture checks and pure menu tests
+in that same assembly; no new runner or test framework is required.
 
 | Target | Proves | Test boundary |
 |---|---|---|
@@ -36,6 +37,20 @@ Use Testcontainers for PostgreSQL only in the independently approved migration w
 repeatable across Windows and Linux. Give each test its own time, data and transport scope.
 No shared static bot token, live network fallback or reliance on developer configuration.
 Expose secrets in neither snapshots nor failure output.
+
+## Phase 1 verification
+
+Run [the project check](../../scripts/verify-projects.py) after a Release build and before test discovery.
+It inspects actual SDK items, not a list of expected file names. In CI, [release verification](../../scripts/verify-release.sh)
+requires one discovery list and one complete TRX per emitted project; [the offline gate tests](../../scripts/deploy-production.tests.sh)
+exercise a second simulated suite, missing projects, inverted references, a Domain SDK package, duplicate
+compilation, missing libraries, a second runtime manifest and a leaked test dependency.
+
+Use the [baseline procedure](baseline.md) for instrumentation, adding `--include '[Adminbot.Application]*'`
+and `--include '[Adminbot.Domain]*'` alongside `--include '[Adminbot]*'`. Run
+`python3 scripts/phase0-coverage.py --with-core <coverage.json>` for that scope. Without the flag the
+original host-only check still applies. The line and branch definitions are unchanged; a library with
+only enum declarations has no executable probes and is reported as not measurable, not 100%.
 
 ## Critical scenario matrix
 

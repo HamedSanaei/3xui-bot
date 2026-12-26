@@ -60,8 +60,9 @@ jobs:
         with:
           name: release-gate-tests-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/verified-release/discovered-tests.txt
-            ${{ runner.temp }}/verified-release/test-results/*.trx
+            ${{ runner.temp }}/verified-release/suites.txt
+            ${{ runner.temp }}/verified-release/test-results/**/discovered-tests.txt
+            ${{ runner.temp }}/verified-release/test-results/**/*.trx
           if-no-files-found: ignore
           retention-days: 7
       - name: Upload immutable runtime artifact

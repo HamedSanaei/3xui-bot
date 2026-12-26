@@ -24,13 +24,23 @@ verify_release() {
     run_bounded 180 dotnet tool restore || exit $?
     run_bounded 300 dotnet restore Adminbot.sln || exit $?
     run_bounded 900 dotnet build Adminbot.sln -c Release --no-restore "/p:SourceRevisionId=$sha" || exit $?
-    run_bounded 180 dotnet test Adminbot.Tests/Adminbot.Tests.csproj -c Release --no-build --list-tests \
-      > "$canonical_output/discovered-tests.txt" || exit $?
-    run_bounded 1800 dotnet test Adminbot.Tests/Adminbot.Tests.csproj -c Release --no-build \
-      --logger 'trx;LogFileName=release.trx' --results-directory "$canonical_output/test-results" \
-      --blame-hang-timeout 5m || exit $?
-    run_bounded 30 python3 "$script_dir/release-artifact.py" tests \
-      "$canonical_output/discovered-tests.txt" "$canonical_output/test-results" || exit $?
+    # Evaluate the solution first. A failing producer must not be masked by a successful read loop.
+    run_bounded 180 python3 "$script_dir/verify-projects.py" > "$canonical_output/suites.txt" || exit $?
+    local -a suites
+    mapfile -t suites < "$canonical_output/suites.txt" || exit $?
+    (( ${#suites[@]} > 0 )) || fail "no active test suites."
+    local suite suite_output
+    for suite in "${suites[@]}"; do
+      suite_output="$canonical_output/test-results/$suite"
+      mkdir -p -- "$suite_output" || exit $?
+      run_bounded 180 dotnet test "$suite" -c Release --no-build --list-tests \
+        > "$suite_output/discovered-tests.txt" || exit $?
+      run_bounded 1800 dotnet test "$suite" -c Release --no-build \
+        --logger 'trx;LogFileName=release.trx' --results-directory "$suite_output" \
+        --blame-hang-timeout 5m || exit $?
+      run_bounded 30 python3 "$script_dir/release-artifact.py" tests \
+        "$suite_output/discovered-tests.txt" "$suite_output" || exit $?
+    done
     run_bounded 180 dotnet ef migrations has-pending-model-changes --no-build --project Adminbot.csproj \
       --startup-project Adminbot.csproj --context UserDbContext --configuration Release || exit $?
     run_bounded 180 dotnet ef migrations has-pending-model-changes --no-build --project Adminbot.csproj \
@@ -39,6 +49,8 @@ verify_release() {
     run_bounded 900 dotnet publish Adminbot.csproj -c Release -f net10.0 -r linux-x64 --self-contained false \
       "/p:SourceRevisionId=$sha" -o "$canonical_output/publish" || exit $?
     assert_tutorial_assets "$canonical_output/publish" || exit $?
+    [[ -s "$canonical_output/publish/Adminbot.Domain.dll" && -s "$canonical_output/publish/Adminbot.Application.dll" ]] \
+      || fail "published host is missing a core library."
     run_bounded 180 "$canonical_output/publish/Adminbot" --migration-check || exit $?
     run_bounded 120 python3 "$script_dir/release-artifact.py" pack "$canonical_output/publish" "$sha" \
       "$canonical_output/release.tar.gz" > "$canonical_output/release.sha256" || exit $?

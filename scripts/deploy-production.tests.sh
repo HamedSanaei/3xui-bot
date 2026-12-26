@@ -15,6 +15,10 @@ export REAL_RSYNC="$real_rsync"
 # These command fixtures drive the real orchestration/timeout/archive/rsync paths without .NET or production access.
 cat > "$test_root/mock-bin/git" <<'SH'
 #!/usr/bin/env bash
+if [[ "$1" == ls-files ]]; then
+  if [[ "${MOCK_FAIL:-}" == omitted ]]; then printf 'tests/Omitted.csproj\0'; fi
+  exit 0
+fi
 case "${*: -2}" in
   'rev-parse HEAD') printf '%s\n' "$TEST_SHA" ;;
   *) [[ "${MOCK_DIRTY:-}" != yes ]] || printf ' M tracked.cs\n' ;;
@@ -31,10 +35,30 @@ fi
 if [[ "$1" == test && "$*" == *--list-tests* ]]; then step=discovery; fi
 printf '%s\n' "$step" >> "$TEST_ROOT/gate.log"
 [[ "${MOCK_FAIL:-}" != "$step" ]] || exit 23
-if [[ "$step" == discovery ]]; then
+if [[ "$step" == sln ]]; then
+  printf '%s\n' Adminbot.csproj src/Adminbot.Domain/Adminbot.Domain.csproj src/Adminbot.Application/Adminbot.Application.csproj \
+    Adminbot.Tests/Adminbot.Tests.csproj tests/Secondary/Secondary.csproj
+elif [[ "$step" == msbuild ]]; then
+  kind=Library
+  test_project=false
+  references=''
+  packages=''
+  sources=''
+  case "$2" in
+    Adminbot.csproj) kind=Exe ;;
+    Adminbot.Tests/*|tests/*) test_project=true ;;
+    src/Adminbot.Domain/*)
+      if [[ "${MOCK_FAIL:-}" == outward ]]; then references='{"FullPath":"Adminbot.csproj"}'; fi
+      if [[ "${MOCK_FAIL:-}" == domain-sdk ]]; then packages='{"Identity":"Telegram.Bot"}'; fi ;;
+  esac
+  if [[ "${MOCK_FAIL:-}" == duplicate && "$2" == src/* ]]; then sources='{"FullPath":"shared.cs"}'; fi
+  printf '{"Properties":{"OutputType":"%s","IsTestProject":"%s","IsPublishable":"false"},"Items":{"Compile":[%s],"ProjectReference":[%s],"PackageReference":[%s],"FrameworkReference":[],"Content":[],"None":[],"EmbeddedResource":[]}}\n' \
+    "$kind" "$test_project" "$sources" "$references" "$packages"
+elif [[ "$step" == discovery ]]; then
   printf 'The following Tests are available:\n'
   [[ "${MOCK_FAIL:-}" == emptytests ]] || printf '    Test.One\n'
 elif [[ "$step" == test ]]; then
+  if [[ "$2" == tests/* && "${MOCK_FAIL:-}" == second-suite ]]; then exit 23; fi
   while [[ "$#" -gt 0 ]]; do
     if [[ "$1" == --results-directory ]]; then results="$2"; break; fi
     shift
@@ -53,6 +77,9 @@ elif [[ "$step" == publish ]]; then
   mkdir -p "$output"
   cp -r "$TEST_ROOT/fixtures/publish/." "$output/"
   [[ "${MOCK_FAIL:-}" != missingexec ]] || rm "$output/Adminbot"
+  [[ "${MOCK_FAIL:-}" != missinglib ]] || rm "$output/Adminbot.Domain.dll"
+  [[ "${MOCK_FAIL:-}" != extrahost ]] || touch "$output/Second.runtimeconfig.json"
+  [[ "${MOCK_FAIL:-}" != testdep ]] || touch "$output/xunit.core.dll"
 fi
 SH
 cat > "$test_root/mock-bin/systemctl" <<'SH'
@@ -86,7 +113,7 @@ if [[ "$#" -gt 1 ]]; then
 fi
 SH
 chmod +x "$test_root/fixtures/publish/Adminbot"
-for file in Adminbot.dll Adminbot.deps.json Adminbot.runtimeconfig.json; do
+for file in Adminbot.dll Adminbot.deps.json Adminbot.runtimeconfig.json Adminbot.Domain.dll Adminbot.Application.dll; do
   printf 'runtime\n' > "$test_root/fixtures/publish/$file"
 done
 cat > "$test_root/fixtures/complete.trx" <<'XML'
@@ -97,7 +124,8 @@ cat > "$test_root/fixtures/incomplete.trx" <<'XML'
 XML
 
 # Deliberately call under an OR-list, reproducing the Bash errexit suppression behind failed run 37996826248.
-for step in tool restore build discovery test incomplete emptytests user-ef credentials-ef publish missingexec fresh-migration; do
+for step in tool restore build sln omitted msbuild outward domain-sdk duplicate discovery test second-suite incomplete emptytests \
+            user-ef credentials-ef publish missingexec missinglib extrahost testdep fresh-migration; do
   : > "$test_root/gate.log"
   export MOCK_FAIL="$step"
   if ( verify_release "$sha" "$test_root/output-$step" "$test_root/source" ) > "$test_root/failure.log" 2>&1; then
@@ -115,6 +143,8 @@ if ( verify_release "$sha" "$test_root/dirty-output" "$test_root/source" ) >/dev
 unset MOCK_DIRTY
 [[ ! -e "$test_root/dirty-output" ]]
 verify_release "$sha" "$test_root/approved" "$test_root/source"
+[[ -s "$test_root/approved/test-results/Adminbot.Tests/Adminbot.Tests.csproj/release.trx" ]]
+[[ -s "$test_root/approved/test-results/tests/Secondary/Secondary.csproj/release.trx" ]]
 archive="$test_root/approved/release.tar.gz"
 checksum="$(cat "$test_root/approved/release.sha256")"
 [[ "$(cat "$test_root/gate.log")" == *credentials-ef* ]]
