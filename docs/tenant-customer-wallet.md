@@ -100,9 +100,11 @@ price. A paid retry uses immutable receipt proof instead of repricing the comple
    must match. The `wallet` provider label and order PaidAt alone are never proof.
 4. Existing `FULFILLPAIDTENANTORDERASYNC` holds the order gate and invokes the existing creation coordinator or
    `tenant-renew-{order.OrderId}` renewal operation. No alternate addClient/UpdateClient engine exists.
-5. Successful customer delta is `-SalePriceToman`; owner delta is `+ProfitToman` via existing `tenant:{id}:profit`.
-   Owner base cost is **not** debited. Existing tenant ledger/order-notification intents remain authoritative and
-   identify the source as `کیف پول مشتری`.
+5. Successful customer delta is `-SalePriceToman`. Before XUI mutation, the owner's local wallet reserves
+   `-BaseCostToman` under `tenant-customer-wallet:{order.Id}:owner-base-cost` with sufficient funds only.
+   Settlement reuses that receipt; there is no site fallback, overdraft or separate owner profit credit on this
+   route. The ledger and order notification identify the source as `کیف پول مشتری`.
+   See [fulfillment regression tests](../Adminbot.Tests/TenantCustomerWalletFulfillmentTests.cs).
 
 Funding markers are `admitted → paid`, or `paid → refund_pending → refunded`; null belongs to non-wallet history.
 Markers describe progress, not authority to create another balance mutation. The recovery worker scans pages of
@@ -112,6 +114,8 @@ never initiates a new debit. Receipt reconciliation repairs missing ledger/paid 
 ## Compensation and uncertainty
 
 Definitive non-application permits the exact customer refund using `tenant-customer-wallet:{id}:refund`.
+After a durable customer refund, a matching owner reservation can be returned once using
+`tenant-customer-wallet:{id}:owner-base-cost-refund`.
 Authorization commits as `refund_pending` before the credentials credit. Refund is terminal for provisioning.
 Any reserved, started, ambiguous, applied or manual-review XUI operation prevents automatic compensation.
 Creation requires the existing coordinator's definitive rejection; renewal requires its existing failed/non-applied

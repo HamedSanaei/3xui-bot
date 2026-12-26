@@ -31,18 +31,30 @@ public sealed class BackupRecoveryTests
     }
 
     /// <summary>Rapid requests, including different bots, share one global snapshot generation boundary.</summary>
+    /// <param name="multiBot">True uses a distinct synthetic bot per payment; false routes all twenty through one bot.</param>
+    /// <returns>A task completing after all log sends and exactly one pair of SQLite backup documents.</returns>
+    /// <remarks>Keep the burst within one logical instant regardless of host I/O speed. The worker and outbox
+    /// remain real; requests arriving after the snapshot boundary are exercised in a separate follow-up test.</remarks>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task Live_burst_and_multibot_requests_coalesce(bool multiBot)
     {
         await using var fixture = new Fixture(); var sender = new Sender();
-        await using (var dispatcher = new TelegramLogDispatcher(_ => sender, fixture.Options))
+        var burstTime = DateTime.UtcNow;
+        var burstComplete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var options = fixture.Options with { UtcNow = () => burstComplete.Task.IsCompleted ? DateTime.UtcNow : burstTime };
+        await using (var dispatcher = new TelegramLogDispatcher(_ => sender, options))
         {
+            // A slow SQLite commit must not accidentally split this burst across the debounce boundary.
             for (var i = 0; i < 20; i++) Assert.True(dispatcher.EnqueueDurable(new(TelegramLogDeliveryKind.Payment, "test", multiBot ? "bot" + i : "a", "-1001234567890", "-1001234567891")));
+            Assert.Equal(0, sender.Documents);
+            burstComplete.SetResult();
             await Until(() => sender.Texts == 20 && sender.Documents == 2);
         }
         Assert.Equal(2, sender.Documents);
+        Assert.Equal(1, sender.Files.Count(x => x == "users.db"));
+        Assert.Equal(1, sender.Files.Count(x => x == "credentials.db"));
     }
 
     /// <summary>Requests after snapshot start collapse into exactly one follow-up.</summary>

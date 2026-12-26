@@ -1,0 +1,101 @@
+"""Group a local Coverlet JSON report for the legacy Adminbot assembly. No source, DB or network access."""
+
+import argparse
+import json
+from collections import Counter, defaultdict
+from pathlib import Path
+
+
+def area(document):
+    """Classify the current source, including partial classes, without guessing future project boundaries."""
+    path = "/" + document.replace("\\", "/")
+    name = path.rsplit("/", 1)[1]
+    if "/Migrations/" in path:
+        return "Migrations"
+    if "/Services/Telemetry/" in path:
+        return "Telemetry"
+    if "/Services/TelegramEndpoints/" in path:
+        return "Telegram endpoints"
+    if "/Domain/Logging/" in path:
+        return "Logging"
+    if "/Data/" in path:
+        return "Persistence"
+    if name == "Program.cs":
+        return "Host"
+    if "/Utils/" in path:
+        return "Utilities"
+    if "/Controllers/" in path or name.startswith((
+        "AtlasPay", "HooshPay", "NowPayments", "Payment", "Swapino", "Tetraminator", "UniquePay", "Zibal"
+    )):
+        return "Payments"
+    if name.startswith(("CredentialsStore", "Wallet", "SiteWallet", "Referral", "Gozargah", "OwnerWallet")):
+        return "Wallets, referrals and site"
+    if name.startswith(("TenantWeekly", "WeeklyUsage", "Usage")):
+        return "Reporting"
+    if name.startswith("TenantBotService"):
+        return "Tenant orchestration"
+    if name.startswith("Tenant"):
+        return "Tenant policies and workers"
+    if name.startswith("XuiV3Renewal"):
+        return "XUI renewal"
+    if name.startswith(("XuiV3Volume", "XuiV3AccountExpiry", "XuiV3Reminder")):
+        return "XUI reminders"
+    if name.startswith(("XuiV3Purchase", "XuiV3ServicePlans", "XuiV3Creation")):
+        return "XUI catalog and creation"
+    if name.startswith(("Xui", "ApiService", "ColleagueTrial")):
+        return "XUI flows and panel"
+    if name.startswith("TelegramBotService"):
+        return "Owned orchestration"
+    if name.startswith(("Telegram", "BotRuntime", "UserState", "UserWorkflow")):
+        return "Telegram runtime and UI"
+    return "Other legacy code"
+
+
+def measure(documents):
+    """Count each visible file/line once across methods; keep all distinct branch probes reported by Coverlet."""
+    groups = defaultdict(Counter)
+    for document, classes in documents.items():
+        lines = set()
+        hit = set()
+        group = groups[area(document)]
+        for methods in classes.values():
+            for details in methods.values():
+                lines.update(details["Lines"])
+                hit.update(number for number, visits in details["Lines"].items() if visits > 0)
+                branches = details["Branches"]
+                group["branches"] += len(branches)
+                group["taken"] += sum(branch["Hits"] > 0 for branch in branches)
+        group.update(files=1, lines=len(lines), hit=len(hit))
+    return groups
+
+
+def ratio(hits, total):
+    """An area without probes has no measured percentage."""
+    return f"{hits}/{total} ({100 * hits / total:.2f}%)" if total else "n/a"
+
+
+def main():
+    """Print a reproducible Markdown table; reject an empty or differently scoped capture."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("coverage", type=Path, help="JSON from coverlet --include '[Adminbot]*' --format json")
+    args = parser.parse_args()
+    modules = json.loads(args.coverage.read_text(encoding="utf-8-sig"))
+    if set(modules) != {"Adminbot.dll"}:
+        parser.error("Expected only Adminbot.dll")
+    groups = measure(modules["Adminbot.dll"])
+    total = sum(groups.values(), Counter())
+    if not total["lines"] or not total["hit"] or not total["branches"]:
+        parser.error("No usable coverage collected")
+    print("| Legacy source group | Files | Lines | Branches |")
+    print("|---|---:|---:|---:|")
+    rows = sorted(groups.items())
+    rows.append(("Excluding migrations", total - groups["Migrations"]))
+    rows.append(("All production sources", total))
+    for label, counts in rows:
+        lines = ratio(counts["hit"], counts["lines"])
+        branches = ratio(counts["taken"], counts["branches"])
+        print(f'| {label} | {counts["files"]} | {lines} | {branches} |')
+
+
+if __name__ == "__main__":
+    main()

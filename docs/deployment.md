@@ -1,5 +1,10 @@
 # Immutable production deployment
 
+**Which path is active?** The [current workflow](../.github/workflows/deploy-production.yml) uses
+`scripts/deploy-production.sh` (see “Synchronized-deployment gate” below). The release-directory instructions
+in the first section describe the separate `scripts/deploy-release.sh` path. The
+[phase-2 release design](architecture/release-lifecycle.md) is not active deployment policy.
+
 ## Incident finding
 
 The outage could not be reproduced from either known clean commit. At the start of this repair,

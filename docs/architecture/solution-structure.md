@@ -1,0 +1,57 @@
+# Solution structure
+
+[Architecture](overview.md) · [Allowed references](dependency-rules.md)
+
+## Today
+
+[Adminbot.sln](../../Adminbot.sln) contains the root [web application](../../Adminbot.csproj)
+and the non-publishable [xUnit suite](../../Adminbot.Tests/Adminbot.Tests.csproj).
+The latter explicitly compiles only top-level `*.cs` files. Current `Domain/` also contains adapters;
+moving this directory wholesale would put HTTP, logging and persistence in the new domain.
+
+## Destination, not a list of files to scaffold immediately
+
+```text
+Adminbot.sln
+src/
+  Adminbot.Domain/          business types, invariants and pure policies
+  Adminbot.Application/     modules, use cases, contracts, validators and ports
+  Adminbot.Persistence/     EF Core, migrations, transaction and query adapters
+  Adminbot.Infrastructure/  XUI, payment, site, filesystem and other external adapters
+  Adminbot.Telegram/        receivers, callbacks, keyboards, localization, message transport
+  Adminbot.Web/             HTTP endpoints, webhook parsing and response mapping
+  Adminbot.Workers/         scheduling, leases, bounded execution and shutdown
+  Adminbot.Host/            only production executable; DI and configuration composition
+tests/
+  Adminbot.UnitTests/
+  Adminbot.IntegrationTests/
+  Adminbot.ContractTests/
+  Adminbot.EndToEndTests/
+  Adminbot.ArchitectureTests/
+  Adminbot.TestSupport/     shared test library, not a test runner
+releases/
+  unreleased/               reviewed change fragments
+  versions/                 published notes per audience
+```
+
+Module folders are created only in layers that need them. For example, an
+`Application/Renewals/ConfirmRenewal/` slice contains the command, validator, handler and result.
+Domain owns the target calculation; Persistence implements the claim port. A Telegram presenter
+renders the result. A worker can request reconciliation without referencing a presenter.
+
+## Transition constraints
+
+1. Before adding nested projects, exclude `src/**` and `tests/**` from all root SDK compile,
+   resource and content globs, including nested build output. Keep existing tests discovered;
+   update [release verification](../../scripts/verify-release.sh) to prove discovery and results
+   for every active suite in the same change. Never compile a source file in two projects.
+2. Keep the root project as the executable and compatibility adapter until phase 15. Move composition
+   into the final Host only with the solution, startup project, migration commands, test hosts,
+   packaging, service entry point and rollback checks updated together. Never start both hosts.
+3. Introduce `global.json`, `Directory.Build.props`, `Directory.Build.targets`,
+   `Directory.Packages.props` and compiler/editor rules incrementally. Preserve resolved versions;
+   do not bundle dependency upgrades with an extraction. New projects enable nullable analysis.
+4. Keep `Assets/` and Persian resources intact. `Data/` is persistent environment state,
+   never release content. The seven-file configuration layout is [phase 3](../refactoring/ROADMAP.md),
+   not a prerequisite for loading the two files currently used. No test project or test support
+   dependency may enter the production reference graph or publish output.

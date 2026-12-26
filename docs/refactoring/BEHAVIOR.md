@@ -1,0 +1,90 @@
+# Phase 0: business invariants and characterization cases
+
+Read alongside the [legacy inventory](FEATURE-INVENTORY.md). Names in the last column are search
+keys in [Adminbot.Tests](../../Adminbot.Tests/). They describe the tested slice, not exhaustive E2E
+coverage. Prices here are whole toman unless the provider contract specifically uses a different unit.
+Do not copy test values into production policies.
+
+## Identity, pricing and account work
+
+| Boundary and owner | Input, current behavior and forbidden effects | Executable anchor |
+|---|---|---|
+| `UserStateStore`, `TenantOwnerCallback` | The same user can have independent conversations. Changing the selected store invalidates a stale action for its sibling; a common owner does not merge broadcasts, settings or customers. | `Conversation_stores_preserve_bot_isolation_and_partial_state`; `Store_selection_survives_restart_and_old_A_button_cannot_edit_B`; `Shared_owner_stores_keep_customer_state_and_broadcast_audiences_separate` |
+| [XuiV3PurchaseService](../../Services/XuiV3PurchaseService.cs) | Resolve the live catalog, duration/custom days, traffic and plan before acting. Owned audience and tenant visibility are distinct from role pricing. Test: make a regular unlimited key colleague-only; lose the role; an owned purchase is refused while tenant public/base rates remain 120,000/100,000. | `Unlimited_selection_rechecks_audience_independently_of_role_price_and_key`; `Admin_issuance_bypasses_only_customer_minimum` |
+| `TenantBotService.CalculateTenantPrice`, `TenantStorefrontPricing` | Manual mode needs valid live rates. In percentage mode, zero uses public, positive uses ceiling of colleague cost times (1 + percent/100), with a base floor. The fixed-user-price override bypasses markup. Current Eco entries are colleague-only on owned, tenant-visible and **not** fixed-price. | `Storefront_percent_mode_retains_zero_markup_and_user_price_override`; `Storefront_manual_renewal_reprompts_after_price_edit_before_order` |
+| `TenantDiscountService` and admission partials | Bind preview to the order, customer and storefront. A percentage or fixed discount cannot consume more than the available margin. Reservation and consumption are separate; no double redemption on replay. | `TenantDiscount_Price_caps_percentage_fixed_and_margin_without_crossing_base_cost`; `TenantDiscount_Admission_reserves_once_and_soft_delete_allows_reuse_without_rewriting_history` |
+| `XuiV3BotFlowService` and `ApiServicev3` | Single purchase delivery carries connection guidance. Unlimited means a finite fair-use quota in bytes, IP limit and first-use expiry, not a second protocol. A trial grant, provisional placement and paid purchase have different admission rules. | `Paid_owned_purchase_delivers_the_connection_guide_with_its_subscription_link`; `ColleagueTrialFlow_Changed_price_refreshes_quote_without_charging_old_confirmation` |
+| `XuiV3PurchaseService.CreateBulkAccountsAsync` | Count is bounded to 1–10. Each `create:{bulkOrderId}:{index}` has its own durable identity. With three requested, first proven and second rejected or unproven: two POSTs, one successful unit reported, no third reservation, no extra POST on reopen. This layer does **not** settle. | `Bulk_purchase_stops_at_first_failure_and_preserves_proven_subtotal_on_restart`; `Real_creation_outcomes_never_blindly_repeat_post` |
+
+### Renewal is not an ownership transfer
+
+[Resolution](../../Services/XuiV3TenantRenewalServiceResolver.cs) uses identity-checked detail metadata
+where available. Preserve the explicit family/category choice for ambiguous legacy cases. Treat
+an email, subscription identity, UUID or supported configuration as a means of finding a target;
+a non-owner still needs confirmation. The payer is the actor, not a new account owner. Validate
+identity, family, visible options and quote again at the order and effect boundaries.
+
+- [XuiV3RenewalPolicy](../../Services/XuiV3RenewalPolicy.cs) determines quota, expiry and any required
+  reset. An expired fair-use plan receives its new quota and first-use expiry; it is not equivalent
+  to extending an active plan. Activation after renewal has its own verification.
+- [XuiV3RenewalOperationStore](../../Services/XuiV3RenewalOperationStore.cs) locks by normalized UUID
+  with normalized email fallback. Store pre-state and absolute target, claim once, never automatically
+  replay an uncertain POST. `CompareRenewalState` checks UUID first, quota at least target, expiry
+  semantics, enable, semantic comment and owner when controlled. It does not force identical inbound
+  lists. A positive UI response alone must not settle an unresolved operation.
+- Applied work goes through `XuiV3RenewalAppliedSettlementRouter`. Unchanged requires at least three
+  pre-state observations spanning ten minutes and the mutation grace. Partial or drifted evidence
+  requires review; unavailable evidence is bounded (12 attempts / 24 hours). Do not auto-debit
+  ineligible historical operations. A manual review notice is not an authorization.
+- Tests: `Delayed_renewal_requires_the_complete_eligible_target_on_the_original_identity`,
+  `Concurrent_confirmations_settle_at_most_once`, `Legacy_recovery_ineligible_manual_review_is_surfaced_to_administrators`,
+  `Renewal_post_commit_settlement_failure_keeps_fulfilled_order_exactly_once`. The comparator,
+  manual review and retryable settlement are separate assertions, not a single host-crash test.
+
+## Money and evidence
+
+Match the origin bot, store, purpose, invoice, payer, expected amount and unit **before** deciding
+which workflow owns the effect. A gateway gross amount including fees is not wallet principal.
+`HooshPayAmountPolicy` accepts 50,000–1,000,000 inclusive. `UniquePayAmountPolicy` requires more than
+50,000. A timeout or upstream 5xx is not proof of non-creation: keep the saved identity, inquire
+or escalate according to that adapter's contract. For instance, `UniquePayReconciliationHostedService`
+does not receive authority for another invoice creation just because an inquiry failed.
+
+| Event | Authority and invariant | Test anchor |
+|---|---|---|
+| Owned wallet top-up | `CredentialsStore` persists the global balance and keyed wallet receipt. `WalletChargeApplicationService` distinguishes principal from eligible campaign gift. Do not apply a campaign to tenant or direct orders, or count the gift as qualifying principal. | `AtlasPay_owned_settlement_credits_base_amount_exactly_once_with_ledger_and_notification`; `WalletCampaign_Official_owned_charge_is_frozen_for_all_owned_roles_and_origins` |
+| Tenant customer top-up | `TenantWalletOwnerTopUpMirrorService` mirrors officially confirmed central principal to the immutable owner. Equal payer/owner is not credited twice. A personal-card customer top-up is not a central mirror. | `TenantCustomerWallet_HooshPay_provisional_credit_mirrors_owner_only_after_official_confirmation` |
+| Customer-wallet order | `TenantCustomerWalletFunding`: sale debit plus local owner base reservation before XUI, no extra profit. Preserve receipts on crash; compensate only on proof. | `TenantCustomerWallet_Actual_saga_restart_preserves_financial_and_xui_effects`; `TenantCustomerWallet_Cross_store_admission_and_duplicate_confirmation_fail_closed` |
+| Direct gateway order | A paid order still needs provisioning and owner profit settlement. No customer wallet charge or campaign. `TenantProvisioningAttemptCoordinator` binds authorized retry generations. | `AtlasPay_tenant_purchase_persists_before_create_and_fulfills_exactly_once`; `Two_store_gateway_profits_share_one_wallet_with_distinct_order_receipts` |
+| Personal-card order | Receipt review is not a gateway webhook. Preserve owner funding order (local, site, debt where eligible). Provisional access, finalization, revocation and manual review have their own proofs. | `Two_store_orders_share_website_owner_without_duplicate_or_cross_wallet_debits`; `ProvisionalReview_settlement_failure_restart_never_replays_upgrade_or_resets_paid_usage` |
+| Projection and delivery | Reuse the saved before/after receipt when repairing `users.db`. Notification retries never re-run credit or XUI. `PaymentSettlementNotificationWorker` bounds attempts at six and quarantines abandoned sends. Distinguish tenant claims with no send started. | `Tenant_settlement_recovers_local_receipt_after_cross_database_failure`; `Fulfillment_atomic_write_rolls_back_order_and_ledger_when_required_intent_insert_fails` |
+
+### Concrete restart oracle for the customer wallet
+
+Use [TenantCustomerWalletFulfillmentTests](../../Adminbot.Tests/TenantCustomerWalletFulfillmentTests.cs)
+as a rehearsal before moving the funding boundary. It covers nine purchase/renewal variants with
+real isolated files and an in-process panel. Do not use its synthetic rates as catalog defaults.
+
+| Observation after recovery | Customer | Store owner | Required evidence |
+|---|---:|---:|---|
+| Initial balances | 500,000 | 200,000 | One 60,000 sale with 50,000 local base cost |
+| Proven success | 440,000 | 150,000 | One customer debit, one owner reservation, one panel POST, fulfilled and one tenant ledger entry |
+| Ambiguous, not proven applied | 440,000 | 150,000 | Neither a second mutation nor a refund; no fulfilled ledger entry |
+| Proven rejection | 500,000 | 200,000 | Original receipts plus their compensations, not deletion of history |
+
+The assertion is **zero** `tenant:{orderId}:profit` and no generic `tenant:{orderId}:base-cost`
+on this route. The reservation uses `tenant-customer-wallet:{orderId}:owner-base-cost`.
+The receipt and ledger rules differ from the direct gateway route even when the sale price matches.
+
+## Other irreversible boundaries
+
+- `XuiV3ClientUsageResolver` separates time expiry from quota exhaustion. Volume checks select only
+  the highest new 80/90/99 threshold for the current client cycle. Keep daily time grouping separate.
+  Identity-checked `UserComment` enrichment precedes delivery claims; do not expose raw panel metadata.
+- `DatabaseCleanupService` prunes bounded terminal payloads/inbox and eligible endpoint history/alerts
+  with retention and evidence checks. It is not a catch-all payment or operation history purge.
+- Keep `TelegramEndpointCoordinator` state, Cloud control ownership, identity checks and health evidence.
+  Shared Local outage confirmation and migration of one bot are different events. Do not turn an
+  uncertain logout into a second automatic logout.
+- Local telemetry, app logs, channel alerts and customer outboxes are distinct sinks. Keep raw test
+  results private and outside the publish directory. No production data is required for these checks.

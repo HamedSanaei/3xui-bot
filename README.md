@@ -1,5 +1,7 @@
 # Adminbot
 
+[معماری مصوب](docs/architecture/overview.md) · [نقشهٔ راه](docs/refactoring/ROADMAP.md) · [وضعیت پیشرفت](docs/refactoring/PROGRESS.md) · [راهنمای توسعه](CONTRIBUTING.md)
+
 `Adminbot` یک ربات تلگرامی مدیریت فروش، شارژ کیف پول، ساخت و تمدید اکانت‌های `3x-ui` و مدیریت کاربران است. این پروژه با `ASP.NET Core` و `Entity Framework Core` ساخته شده و برای سناریوهای فروش سرویس، پرداخت آنلاین و مدیریت پنل‌های `XUI` طراحی شده است.
 
 ## قابلیت‌ها

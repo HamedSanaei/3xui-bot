@@ -356,15 +356,17 @@ public sealed partial class ConcurrencyTests
         _output.WriteLine("idle simulatedElapsedSeconds=6 readyQueries=4 initialQuery=1 readyQueriesPerSecondIdle=0.5 previousApproximate=40");
     }
 
-    /// <summary>Multiple bots and fifty FIFO users share sixteen workers under coalesced concurrent admissions.</summary>
-    /// <returns>A task completing after all 150 effects and terminal commits, then measured scheduler diagnostics.</returns>
-    /// <remarks>Shutdown is tested separately: this benchmark waits for exact durable completion before requesting
-    /// shutdown, so a busy runner cannot turn the drain deadline into cancellation of the remaining FIFO workload.</remarks>
+    /// <summary>Measures queue wait and simulated handler duration for fifty FIFO users sharing sixteen workers across two bots.</summary>
+    /// <returns>A task completing after 150 durable completions and diagnostic output in milliseconds.</returns>
+    /// <remarks>Queue wait includes admission of the initial backlog. Handler duration includes the saturation barrier
+    /// and synthetic delay, not network I/O or terminal persistence. Nearest-rank timings are observations, not gates.
+    /// Shutdown follows durable completion so the drain deadline cannot cancel the remaining FIFO workload.</remarks>
     [Fact]
     public async Task Scheduler_fifty_users_multiple_updates_benchmark()
     {
         using var databases=new Databases(); var effects=new ConcurrentDictionary<int,byte>(); var last=new ConcurrentDictionary<long,int>();
         var waits=new ConcurrentBag<double>(); var active=0; var maximum=0; var violations=0; long retries=0;
+        var handlers = new ConcurrentBag<double>();
         using var listener=new MeterListener();
         listener.InstrumentPublished=(instrument,meter)=>{if(instrument.Name=="sqlite.busy.retries")meter.EnableMeasurementEvents(instrument);};
         listener.SetMeasurementEventCallback<long>((_,value,_,_)=>Interlocked.Add(ref retries,value)); listener.Start();
@@ -373,6 +375,7 @@ public sealed partial class ConcurrencyTests
         {
             var running=Interlocked.Increment(ref active); InterlockedMax(ref maximum,running); if(running==16)saturated.TrySetResult();
             waits.Add((DateTime.UtcNow-item.AcceptedAtUtc).TotalMilliseconds);
+            var started = Stopwatch.GetTimestamp();
             try
             {
                 await release.Task.WaitAsync(token); await Task.Delay(10,token);
@@ -381,7 +384,11 @@ public sealed partial class ConcurrencyTests
                 last[item.Key.TelegramUserId]=ordinal; Assert.True(effects.TryAdd(item.Update.Id,0));
                 if(effects.Count==150) allEffects.TrySetResult();
             }
-            finally{Interlocked.Decrement(ref active);}
+            finally
+            {
+                handlers.Add(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+                Interlocked.Decrement(ref active);
+            }
         }),concurrency:16);
         // Per-user acceptance is ordered; producers for distinct users run concurrently and wakes coalesce.
         await Task.WhenAll(Enumerable.Range(1,50).Select(user=>Task.Run(async()=>
@@ -398,6 +405,10 @@ public sealed partial class ConcurrencyTests
         await using var completedDb=databases.Users.CreateDbContext();
         Assert.Equal(150,await completedDb.TelegramUpdateInbox.CountAsync(x=>x.Status=="completed"&&x.Payload==null));
         var sorted=waits.Order().ToArray(); var uncertain=(await databases.Inbox.ReadUncertainSummaryAsync(default)).Count; Assert.Equal(0,uncertain);
+        var durations = handlers.Order().ToArray();
+        Assert.Equal(150, durations.Length);
+        Assert.Equal(150, sorted.Length);
+        _output.WriteLine($"p50HandlerMs={durations[74]:F1} p95HandlerMs={durations[142]:F1} p99HandlerMs={durations[148]:F1}");
         _output.WriteLine($"totalUpdates=150 completed={effects.Count} uncertain={uncertain} duplicateEffects={150-effects.Count} fifoViolations={violations} maxObservedConcurrency={maximum} p50QueueWaitMs={sorted[74]:F1} p95QueueWaitMs={sorted[142]:F1} p99QueueWaitMs={sorted[148]:F1} readyQueryCount={scheduler.ReadyQueryCount} sqliteBusyRetryCount={retries}");
     }
 
