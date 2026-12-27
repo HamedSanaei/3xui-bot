@@ -325,18 +325,6 @@ public sealed class ReferralNotificationSender : IReferralNotificationSender
 /// </remarks>
 public sealed class ReferralService
 {
-    /// <summary>Only wallet-charge payment events can enter referral settlement.</summary>
-    private const string WalletChargePaymentType = "wallet_charge";
-    /// <summary>Real payment providers currently supported for final owned-wallet referral rewards.</summary>
-    private static readonly HashSet<string> EligibleProviders = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "nowpayments",
-        "hooshpay",
-        "tetraminator",
-        "uniquepay",
-        "atlaspay",
-        "zibal"
-    };
     /// <summary>
     /// Coordinates planning and recovery per referred Telegram user across owned bots. Different users proceed
     /// independently; durable uniqueness and wallet receipts remain the financial correctness boundary.
@@ -631,14 +619,10 @@ public sealed class ReferralService
     /// provider-owned identifier preserves its original casing so distinct external identifiers cannot collapse.
     /// </returns>
     /// <exception cref="ArgumentException">Thrown when any component is empty or contains a colon.</exception>
-    public static string BuildSourcePaymentKey(string provider, string paymentType, string providerPaymentId)
-    {
-        var components = new[] { provider, paymentType, providerPaymentId };
-        if (components.Any(string.IsNullOrWhiteSpace) || components.Any(x => x.Contains(':')))
-            throw new ArgumentException("Referral source key components must be non-empty and cannot contain a colon.");
-
-        return $"{provider.Trim().ToLowerInvariant()}:{paymentType.Trim().ToLowerInvariant()}:{providerPaymentId.Trim()}";
-    }
+    /// <remarks>Stable across owned bots and restarts; this adapter does not create any reward.</remarks>
+    /// <example><code>var key = BuildSourcePaymentKey("hooshpay", "wallet_charge", "payment-5");</code></example>
+    public static string BuildSourcePaymentKey(string provider, string paymentType, string providerPaymentId) =>
+        ReferralPolicy.BuildSourcePaymentKey(provider, paymentType, providerPaymentId);
 
     /// <summary>
     /// Calculates a reward percentage in Iranian toman using deterministic floor rounding.
@@ -646,12 +630,10 @@ public sealed class ReferralService
     /// <param name="sourceAmountToman">Positive source payment amount in Iranian toman.</param>
     /// <param name="percent">Configured percentage in the inclusive range zero through one hundred.</param>
     /// <returns>The non-negative integer toman reward rounded down to avoid over-crediting.</returns>
-    public static long CalculatePercentageReward(long sourceAmountToman, decimal percent)
-    {
-        if (sourceAmountToman <= 0 || percent <= 0)
-            return 0;
-        return checked((long)Math.Floor(sourceAmountToman * percent / 100m));
-    }
+    /// <remarks>Uses the domain whole-toman rounding rule without committing a credit.</remarks>
+    /// <example><code>var amount = CalculatePercentageReward(125, 10m);</code></example>
+    public static long CalculatePercentageReward(long sourceAmountToman, decimal percent) =>
+        ReferralPolicy.CalculatePercentageReward(sourceAmountToman, percent);
 
     /// <summary>
     /// Determines whether a source represents a final eligible owned-bot wallet charge.
@@ -662,21 +644,8 @@ public sealed class ReferralService
     /// Both the declared bot type and the canonical <c>tenant-</c> id namespace are checked. This defense-in-depth
     /// rule prevents a legacy settlement caller with an incorrect bot type from rewarding a tenant payment.
     /// </remarks>
-    private bool IsEligibleSource(ReferralPaymentSource source)
-    {
-        return _options.Enabled &&
-               source != null &&
-               source.TelegramUserId > 0 &&
-               source.AmountToman >= _options.MinimumEligiblePaymentAmountToman &&
-               source.OriginalWalletCreditApplied &&
-               source.IsProviderFinal &&
-               !source.IsProvisional &&
-               string.Equals(source.BotType, BotInstanceTypes.Owned, StringComparison.OrdinalIgnoreCase) &&
-               !(source.BotId ?? string.Empty).StartsWith("tenant-", StringComparison.OrdinalIgnoreCase) &&
-               string.Equals(source.PaymentType, WalletChargePaymentType, StringComparison.OrdinalIgnoreCase) &&
-               EligibleProviders.Contains(source.Provider) &&
-               !string.IsNullOrWhiteSpace(source.ProviderPaymentId);
-    }
+    /// <example><code>if (!IsEligibleSource(source)) return;</code></example>
+    private bool IsEligibleSource(ReferralPaymentSource source) => ReferralPolicy.IsEligibleSource(_options, source);
 
     /// <summary>
     /// Creates or reloads the idempotent payment event and its reward plan.
@@ -1068,28 +1037,7 @@ public sealed class ReferralService
                     x => x.Id == rewardId,
                     cancellationToken);
             }
-            if (!reward.BalanceBefore.HasValue || !reward.BalanceAfter.HasValue)
-                throw new InvalidOperationException("Credited referral reward is missing its wallet balance snapshot.");
-
-            var ledger = await _walletLedgerService.RecordAsync(
-                reward.BeneficiaryTelegramUserId,
-                WalletLedgerDirections.Credit,
-                reward.RewardAmountToman,
-                reward.BalanceBefore.Value,
-                reward.BalanceAfter.Value,
-                WalletLedgerReasons.ReferralReward,
-                provider: "referral",
-                referenceType: nameof(ReferralReward),
-                referenceId: reward.Id.ToString(CultureInfo.InvariantCulture),
-                orderId: reward.SourcePaymentKey,
-                description: reward.RewardKind,
-                counterpartyTelegramUserId: reward.BeneficiaryTelegramUserId == reward.ReferrerTelegramUserId
-                    ? reward.ReferredTelegramUserId
-                    : reward.ReferrerTelegramUserId,
-                botId: reward.BotId,
-                botType: BotInstanceTypes.Owned,
-                idempotencyKey: reward.WalletMutationKey,
-                cancellationToken: cancellationToken);
+            var ledger = await _walletLedgerService.RecordReferralAsync(reward, cancellationToken);
 
             await using var updateContext = _userDbContextFactory.CreateDbContext();
             var trackedReward = await updateContext.ReferralRewards.FirstAsync(x => x.Id == rewardId, cancellationToken);
@@ -1301,7 +1249,9 @@ public sealed class ReferralReconciliationHostedService : BackgroundService
     /// <param name="cancellationToken">Host shutdown token for database reads and referral processing.</param>
     /// <returns>A task that completes after every locally final owned-bot payment has been inspected.</returns>
     /// <remarks>Immutable payment origin must be owned as well as its current runtime identity. A tenant wallet charge
-    /// remains excluded after restart or bot reconfiguration; historical owned rows retain their migration default.</remarks>
+    /// remains excluded after restart or bot reconfiguration. An approved provisional credit does not change
+    /// its original authority when the provider later reports paid; it cannot become an automatic referral.</remarks>
+    /// <example><code>await ReplaySettledPaymentsAsync(stoppingToken);</code></example>
     private async Task ReplaySettledPaymentsAsync(CancellationToken cancellationToken)
     {
         var ownedBotIds = _botRegistry.Bots
@@ -1329,11 +1279,13 @@ public sealed class ReferralReconciliationHostedService : BackgroundService
             var uniquePay = await context.UniquePayPaymentInfos
                 .AsNoTracking()
                 .Where(x => x.IsAddedToBalance && x.WalletOriginBotType == BotInstanceTypes.Owned &&
+                            !x.IsProvisionallyApproved &&
                             x.PaymentPurpose == TenantBotPaymentPurposes.WalletCharge)
                 .ToListAsync(cancellationToken);
             var atlasPay = await context.AtlasPayPaymentInfos
                 .AsNoTracking()
                 .Where(x => x.IsAddedToBalance && x.WalletOriginBotType == BotInstanceTypes.Owned &&
+                            !x.IsProvisionallyApproved &&
                             x.PaymentPurpose == TenantBotPaymentPurposes.WalletCharge)
                 .ToListAsync(cancellationToken);
             var zibal = await context.ZibalPaymentInfos
@@ -1421,10 +1373,8 @@ public sealed class ReferralReconciliationHostedService : BackgroundService
             catch (Exception ex)
             {
                 _logger.LogError(
-                    ex,
-                    "Referral startup replay failed for one provider row. provider={Provider}, providerPaymentId={ProviderPaymentId}",
-                    source.Provider,
-                    source.ProviderPaymentId);
+                    "Referral startup replay failed for one provider row. Provider={Provider} ErrorType={ErrorType}",
+                    source.Provider, ex.GetType().Name);
             }
         }
     }

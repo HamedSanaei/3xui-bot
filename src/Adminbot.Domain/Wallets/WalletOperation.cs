@@ -11,7 +11,7 @@ public sealed class WalletOperation
     /// <remarks>Diagnostic cross-database reference only; the business key remains the unique financial identity.</remarks>
     public long? InboxSequence { get; set; }
     /// <summary>Globally unique, non-secret business event key; retries must reuse it.</summary>
-    public string OperationKey { get; set; }
+    public string OperationKey { get; set; } = string.Empty;
     /// <summary>Global Telegram user id owning the credentials wallet.</summary>
     public long TelegramUserId { get; set; }
     /// <summary>Signed amount in Iranian toman; positive credits and negative debits.</summary>
@@ -21,9 +21,9 @@ public sealed class WalletOperation
     /// <summary>Persisted balance immediately after this mutation, in toman.</summary>
     public long AfterBalance { get; set; }
     /// <summary>Non-secret runtime bot id that originated the event, when available.</summary>
-    public string BotId { get; set; }
-    /// <summary>Credit authority: official, provisional, or partial; retained so recovery never promotes an exception into provider confirmation.</summary>
-    public string ApprovalKind { get; set; } = "official";
+    public string? BotId { get; set; }
+    /// <summary>Original approval authority; null is legacy evidence, never implicit authority to pay a bonus.</summary>
+    public string? ApprovalKind { get; set; } = "official";
     /// <summary>Authorizing Telegram administrator for a provisional credit, otherwise null.</summary>
     public long? ApprovedByTelegramUserId { get; set; }
     /// <summary>UTC commit preparation time; amounts and identities are immutable after insertion.</summary>

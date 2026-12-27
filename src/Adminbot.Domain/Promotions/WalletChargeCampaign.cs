@@ -6,8 +6,8 @@ public sealed class WalletChargeCampaign
     /// <summary>Singleton users.db key, shared by all owned bots.</summary>
     public int Id { get; set; } = 1;
 
-    /// <summary>Plain-text campaign name displayed to admins and eligible customers.</summary>
-    public string Name { get; set; } = "بلک‌فرایدی";
+    /// <summary>Optional plain-text name; a null or blank legacy value cannot produce a campaign offer.</summary>
+    public string? Name { get; set; } = "بلک‌فرایدی";
 
     /// <summary>Whole bonus percentage, from 1 through 100 inclusive.</summary>
     public int Percent { get; set; } = 20;
@@ -23,13 +23,13 @@ public sealed class WalletChargeCampaign
 public sealed class WalletChargeBonus
 {
     /// <summary>Canonical provider key used in the principal and bonus wallet operation keys.</summary>
-    public string Provider { get; set; }
+    public string? Provider { get; set; }
 
     /// <summary>Positive local payment id, scoped to the provider.</summary>
     public int PaymentId { get; set; }
 
     /// <summary>Internal owned-bot id that issued this invoice; never rebound to a tenant.</summary>
-    public string BotId { get; set; }
+    public string? BotId { get; set; }
 
     /// <summary>Global Telegram user id whose wallet received the original payment.</summary>
     public long TelegramUserId { get; set; }
@@ -38,7 +38,7 @@ public sealed class WalletChargeBonus
     public long ChatId { get; set; }
 
     /// <summary>Frozen campaign name; empty for an ineligible or disabled issuance.</summary>
-    public string Name { get; set; }
+    public string? Name { get; set; }
 
     /// <summary>Frozen whole bonus percentage; zero when no campaign applied.</summary>
     public int Percent { get; set; }

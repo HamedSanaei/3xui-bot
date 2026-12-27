@@ -10,9 +10,11 @@ DOMAIN = Path("src/Adminbot.Domain/Adminbot.Domain.csproj")
 APPLICATION = Path("src/Adminbot.Application/Adminbot.Application.csproj")
 TELEGRAM = Path("src/Adminbot.Telegram/Adminbot.Telegram.csproj")
 INFRASTRUCTURE = Path("src/Adminbot.Infrastructure/Adminbot.Infrastructure.csproj")
+PERSISTENCE = Path("src/Adminbot.Persistence/Adminbot.Persistence.csproj")
 LEGACY_TESTS = Path("Adminbot.Tests/Adminbot.Tests.csproj")
 ALLOWED = {
-    HOST: {APPLICATION, DOMAIN, TELEGRAM, INFRASTRUCTURE},
+    HOST: {APPLICATION, DOMAIN, TELEGRAM, INFRASTRUCTURE, PERSISTENCE},
+    PERSISTENCE: {APPLICATION, DOMAIN},
     INFRASTRUCTURE: {APPLICATION, DOMAIN},
     TELEGRAM: {APPLICATION},
     APPLICATION: {DOMAIN},
@@ -68,6 +70,13 @@ def verify():
                     for pkg in items["PackageReference"]) or any(
                     ref["Identity"] != "Microsoft.NETCore.App" for ref in items["FrameworkReference"])):
                 raise ValueError("Infrastructure adapters may reference only the existing pinned JSON package")
+            if project == PERSISTENCE and (any(
+                    (pkg["Identity"], pkg.get("Version")) not in {
+                        ("Microsoft.EntityFrameworkCore.Sqlite", "10.0.8"),
+                        ("SQLitePCLRaw.bundle_e_sqlite3", "2.1.12"),
+                    } for pkg in items["PackageReference"]) or any(
+                    ref["Identity"] != "Microsoft.NETCore.App" for ref in items["FrameworkReference"])):
+                raise ValueError("Persistence accepts only reviewed database packages")
             for reference in items["ProjectReference"]:
                 target = Path(reference["FullPath"]).resolve().relative_to(root)
                 if target not in ALLOWED[project]:

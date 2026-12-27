@@ -9,6 +9,27 @@ using Xunit;
 /// <remarks>Complements the evaluated MSBuild project graph. The transitional host still owns legacy adapters.</remarks>
 public sealed class ArchitectureTests
 {
+    /// <summary>Enforces the wallet port direction and provider-independent promotion rules.</summary>
+    /// <remarks>Persistence may depend on the inward contract but never on the host, panel transport, bot SDK or web controllers.</remarks>
+    [Fact]
+    public void Wallet_receipts_and_policies_do_not_pull_their_storage_or_payment_provider_inward()
+    {
+        var domain = typeof(Adminbot.Domain.Wallets.WalletPosting).Assembly;
+        var application = typeof(Adminbot.Application.Wallets.IWalletJournal).Assembly;
+        var database = typeof(Adminbot.Persistence.Wallets.WalletJournal).Assembly;
+        Assert.Equal("Adminbot.Persistence", database.GetName().Name);
+        Assert.Equal("Adminbot.Application", application.GetName().Name);
+        Assert.Equal("Adminbot.Domain", domain.GetName().Name);
+        Assert.Same(domain, typeof(WalletOperation).Assembly);
+        Assert.Same(domain, typeof(ChargeBonusPolicy).Assembly);
+        Assert.Same(domain, typeof(ReferralPolicy).Assembly);
+        Assert.Same(application, typeof(Adminbot.Application.Wallets.WalletCreditTarget).Assembly);
+        Assert.Same(database, typeof(CredentialsDbContext).Assembly);
+        Assert.Contains(database.GetReferencedAssemblies(), name => name.Name == application.GetName().Name);
+        Assert.DoesNotContain(database.GetReferencedAssemblies(), name =>
+            name.Name is "Adminbot" or "Adminbot.Infrastructure" or "Adminbot.Telegram" or "Telegram.Bot");
+    }
+
     /// <summary>Guards the panel and payment adapters against references back to the host, bot SDK, web layer, or database.</summary>
     /// <remarks>Checks actual compiled references even when packages are available transitively.</remarks>
     [Fact]
@@ -102,6 +123,7 @@ public sealed class ArchitectureTests
     [InlineData("Microsoft.EntityFrameworkCore", true)]
     [InlineData("System.Net.Http", true)]
     [InlineData("Adminbot.Services.Telemetry", true)]
+    [InlineData("Adminbot.Persistence.Wallets", true)]
     [InlineData("Adminbot.Domain", false)]
     [InlineData("System.Net.HttpOther", false)]
     public void Boundary_detects_an_injected_dependency(string candidate, bool forbidden) =>
@@ -123,6 +145,7 @@ public sealed class ArchitectureTests
     [InlineData("Newtonsoft.Json", true)]
     [InlineData("Telegram.Bot.Types", false)]
     [InlineData("Adminbot.Application.Releases", false)]
+    [InlineData("Adminbot.Persistence.Wallets", true)]
     [InlineData("Adminbot.Domain", false)]
     public void Telegram_boundary_detects_an_injected_dependency(string candidate, bool forbidden) =>
         Assert.Equal(forbidden, IsForbiddenForTelegramNamespace(candidate));
@@ -134,7 +157,7 @@ public sealed class ArchitectureTests
     /// <example><code>Assert.True(IsAdapterNamespace("Telegram.Bot"));</code></example>
     private static bool IsAdapterNamespace(string candidate)
     {
-        string[] forbidden = ["Telegram", "Adminbot.Telegram", "Adminbot.Infrastructure", "Adminbot.Services", "Adminbot.Data", "System.Net.Http",
+        string[] forbidden = ["Telegram", "Adminbot.Telegram", "Adminbot.Infrastructure", "Adminbot.Persistence", "Adminbot.Services", "Adminbot.Data", "System.Net.Http",
             "Microsoft.EntityFrameworkCore", "Microsoft.Data.Sqlite", "Microsoft.Extensions.Configuration"];
         return MatchesPrefix(candidate, forbidden);
     }
@@ -144,7 +167,7 @@ public sealed class ArchitectureTests
     /// <returns>True when the namespace belongs to host, storage, web, worker, HTTP, or configuration adapters.</returns>
     private static bool IsForbiddenForTelegramNamespace(string candidate)
     {
-        string[] forbidden = ["Adminbot.Infrastructure", "Adminbot.Services", "Adminbot.Data", "System.Net.Http", "Newtonsoft.Json",
+        string[] forbidden = ["Adminbot.Infrastructure", "Adminbot.Persistence", "Adminbot.Services", "Adminbot.Data", "System.Net.Http", "Newtonsoft.Json",
             "Microsoft.EntityFrameworkCore", "Microsoft.Data.Sqlite", "Microsoft.Extensions.Configuration",
             "Microsoft.Extensions.Hosting", "Microsoft.AspNetCore"];
         return MatchesPrefix(candidate, forbidden);

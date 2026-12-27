@@ -42,12 +42,13 @@ Fail on new exceptions; retire the allowance when the original violation is remo
 ## Implemented checks
 
 [verify-projects.py](../../scripts/verify-projects.py) evaluates Release MSBuild items for the solution.
-It permits the transitional root → Application/Domain/Telegram/Infrastructure, Telegram → Application (with only pinned
-`Telegram.Bot`), Infrastructure → Application/Domain (with only pinned `Newtonsoft.Json` 13.0.4), and Application → Domain.
+It permits the transitional root → Application/Domain/Telegram/Infrastructure/Persistence, Telegram → Application (with only pinned
+`Telegram.Bot`), Infrastructure → Application/Domain (pinned `Newtonsoft.Json` 13.0.4),
+Persistence → Application/Domain (pinned EF/SQLite dependencies), and Application → Domain.
 Add a layer to this allowlist only with its reviewed direct edges. The check rejects duplicate source ownership,
 nested SDK items in the host, extra production executables and omitted tracked projects. It emits
 the non-publishable test suite paths only after validating the full graph.
 [ArchitectureTests](../../Adminbot.Tests/ArchitectureTests.cs) additionally inspect compiled core, Telegram
-and Infrastructure assemblies for forbidden references, verify panel and payment gateway wire/client ownership,
+Infrastructure and Persistence assemblies for forbidden references, verify panel, gateway, receipt and journal ownership,
 and verify `PaymentController` has no direct dependency on `TenantBotService`.
 This is not yet a module-wide legacy namespace audit.

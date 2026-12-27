@@ -16,6 +16,7 @@
     <ProjectReference Include="src/Adminbot.Domain/Adminbot.Domain.csproj" />
     <ProjectReference Include="src/Adminbot.Application/Adminbot.Application.csproj" />
     <ProjectReference Include="src/Adminbot.Infrastructure/Adminbot.Infrastructure.csproj" />
+    <ProjectReference Include="src/Adminbot.Persistence/Adminbot.Persistence.csproj" />
     <ProjectReference Include="src/Adminbot.Telegram/Adminbot.Telegram.csproj" />
   </ItemGroup>
 

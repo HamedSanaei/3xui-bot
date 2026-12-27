@@ -7524,6 +7524,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// immediately before the first provider POST. Underfunding overrides saved tenant opt-outs; issued invoices
     /// remain eligible for inquiry and settlement after later funding or preference changes.
     /// The selected global category must also permit sale admission before the order or linked invoice is allocated.
+    /// A Telegram failure after issuance cannot overwrite a valid invoice.
     /// </remarks>
     /// <returns>A task after the admitted HooshPay invoice or a safe rejection before new financial work.</returns>
     /// <exception cref="OperationCanceledException">The caller cancels admission, local persistence, or invoice delivery.</exception>
@@ -7618,7 +7619,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
                 cancellationToken: CancellationToken);
             await SafeAnswerCallbackQueryAsync(botClient, CallbackQuery.Id, "فاکتور پرداخت ساخته شد.", cancellationToken: CancellationToken);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (string.IsNullOrWhiteSpace(payment.PaymentUrl))
         {
             order.PaymentStatus = TenantBotOrderStatuses.Failed;
             order.ErrorMessage = ex.Message;
@@ -7645,6 +7646,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// so the NowPayments ipn endpoint routes paid invoices to tenant fulfillment instead of wallet top-Up settlement.
     /// Live global sale permission and fresh exact-owner funding are checked before order allocation and first POST.
     /// Insufficient funding ignores saved provider opt-outs; issued invoice recovery remains independent of new admission.
+    /// A Telegram failure after issuance cannot overwrite a valid invoice; rate failures use the same safe alert as other creation failures.
     /// </remarks>
     /// <returns>A task after the admitted crypto invoice or a safe rejection before new financial work.</returns>
     /// <exception cref="OperationCanceledException">The caller cancels admission, local persistence, or invoice delivery.</exception>
@@ -7724,26 +7726,12 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
                 cancellationToken: CancellationToken);
             await SafeAnswerCallbackQueryAsync(botClient, CallbackQuery.Id, "فاکتور پرداخت ساخته شد.", cancellationToken: CancellationToken);
         }
-        catch (NowPaymentsRateUnavailableException ex)
+        catch (Exception ex) when (string.IsNullOrWhiteSpace(payment.InvoiceUrl))
         {
             order.PaymentStatus = TenantBotOrderStatuses.Failed;
             order.ErrorMessage = ex.Message;
             payment.ErrorMessage = ex.Message;
             order.UpdatedAtUtc = DateTime.UtcNow;
-            payment.UpdatedAtUtc = DateTime.UtcNow;
-            await _workflow.SaveAsync(CancellationToken);
-            await SafeAnswerCallbackQueryAsync(
-                botClient,
-                CallbackQuery.Id,
-                "??? ??????? ??? ??????? ?????? ???? ????? ???? ? ??? ??????? ????? ???. ????? ??? ????? ???? ?????? ???? ????.",
-                showAlert: true,
-                cancellationToken: CancellationToken);
-        }
-        catch (Exception ex)
-        {
-            order.PaymentStatus = TenantBotOrderStatuses.Failed;
-            order.ErrorMessage = ex.Message;
-            payment.ErrorMessage = ex.Message;
             payment.UpdatedAtUtc = DateTime.UtcNow;
             await _workflow.SaveAsync(CancellationToken);
             await SafeAnswerCallbackQueryAsync(botClient, CallbackQuery.Id, "ساخت فاکتور ناموفق بود.", showAlert: true, cancellationToken: CancellationToken);
@@ -7863,6 +7851,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// Exact-owner read-only funding and live central permission are rechecked for a first invoice, including debt-mode
     /// override of saved opt-outs. Previously created invoices remain checkable and settleable through status/IPN.
     /// Pending orders with no accepted invoice require live global renewal permission again before first activation.
+    /// A Telegram failure after issuance cannot overwrite a valid invoice.
     /// </remarks>
     /// <returns>A task after renewal invoice admission or denial without a new payment attempt.</returns>
     /// <exception cref="OperationCanceledException">The caller cancels order ownership, funding, persistence, or delivery.</exception>
@@ -7968,7 +7957,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
                 cancellationToken: cancellationToken);
             await SafeAnswerCallbackQueryAsync(botClient, callbackQuery.Id, "فاکتور پرداخت ساخته شد.", cancellationToken: cancellationToken);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (string.IsNullOrWhiteSpace(payment.PaymentUrl))
         {
             order.PaymentStatus = TenantBotOrderStatuses.Failed;
             order.ErrorMessage = ex.Message;
@@ -7991,6 +7980,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// <param name="cancellationToken">Cancellation token for database, gateway, and Telegram calls.</param>
     /// <returns>A task after the renewal invoice or a safe unpaid-admission rejection.</returns>
     /// <remarks>Live renewal permission and fresh exact-owner funding gate first creation, not provider inquiry or paid settlement.
+    /// A Telegram failure after issuance cannot overwrite a valid invoice; rate failures use the same safe alert as other creation failures.
     /// Insufficient funding uses live central permission regardless of tenant opt-outs.</remarks>
     /// <exception cref="OperationCanceledException">The caller cancels order ownership, funding, persistence, or delivery.</exception>
     /// <example><code>await CreateTenantNowPaymentsInvoiceForExistingOrderAsync(client, callback, tenant, customer, order.Id, token);</code></example>
@@ -8081,22 +8071,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
                 cancellationToken: cancellationToken);
             await SafeAnswerCallbackQueryAsync(botClient, callbackQuery.Id, "فاکتور پرداخت ساخته شد.", cancellationToken: cancellationToken);
         }
-        catch (NowPaymentsRateUnavailableException ex)
-        {
-            order.PaymentStatus = TenantBotOrderStatuses.Failed;
-            order.ErrorMessage = ex.Message;
-            payment.ErrorMessage = ex.Message;
-            order.UpdatedAtUtc = DateTime.UtcNow;
-            payment.UpdatedAtUtc = DateTime.UtcNow;
-            await _workflow.SaveAsync(cancellationToken);
-            await SafeAnswerCallbackQueryAsync(
-                botClient,
-                callbackQuery.Id,
-                "??? ??????? ??? ??????? ?????? ???? ????? ???? ? ??? ??????? ????? ???. ????? ??? ????? ???? ?????? ???? ????.",
-                showAlert: true,
-                cancellationToken: cancellationToken);
-        }
-        catch (Exception ex)
+        catch (Exception ex) when (string.IsNullOrWhiteSpace(payment.InvoiceUrl))
         {
             order.PaymentStatus = TenantBotOrderStatuses.Failed;
             order.ErrorMessage = ex.Message;
@@ -8264,6 +8239,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// <param name="cancellationToken">Cancellation of the order gate, local commits and provider I/O.</param>
     /// <returns>A task after one invoice attempt or safe replay/ambiguity presentation.</returns>
     /// <remarks>Live global sale/renewal permission and fresh exact-owner funding gate only first creation, including insufficient-funding override of tenant opt-outs.
+    /// Once creation succeeds, later presentation or persistence errors cannot reclassify the external invoice.
     /// Existing linked provider rows recover regardless of later funding/preferences and never authorize another POST.</remarks>
     /// <exception cref="OperationCanceledException">The caller cancels the order gate, funding, persistence, or delivery.</exception>
     /// <example><code>await CreateTenantAtlasPayInvoiceCoreAsync(client, callback, tenant, customer, order, token);</code></example>
@@ -8349,7 +8325,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
                 replyMarkup: BuildTenantAtlasPayPaymentKeyboard(payment, directPayment != null), cancellationToken: cancellationToken);
             await SafeAnswerCallbackQueryAsync(botClient, callbackQuery.Id, "فاکتور اطلس‌پی ساخته شد.", cancellationToken: cancellationToken);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (payment.CreationState == AtlasPayCreationStates.Attempting)
         {
             var definitive = AtlasPay.IsDefinitiveCreateFailure(ex);
             var apiError = ex as AtlasPayApiException;
@@ -8524,6 +8500,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// <c>user</c>/<c>buyer</c>-paid or owner-paid amount contract when notification delivery is lost.
     /// Live sale/renewal permission applies only to a missing payment row; linked invoice reuse and ambiguous recovery remain independent.
     /// First admission and POST freshly classify the exact owner's funding without mutations; debt mode ignores saved provider opt-outs.
+    /// Once creation succeeds, later presentation or persistence errors cannot reclassify the external invoice.
     /// </remarks>
     /// <returns>A task completing after the invoice is durably reserved and its known link or safe failure is presented.</returns>
     /// <exception cref="OperationCanceledException">The caller cancels the invoice gate, funding, persistence, or delivery.</exception>
@@ -8681,39 +8658,18 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
                 cancellationToken: cancellationToken);
             await SafeAnswerCallbackQueryAsync(botClient, callbackQuery.Id, "فاکتور یونیک‌پی ساخته شد.", cancellationToken: cancellationToken);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (payment.CreationState == UniquePayCreationStates.Attempting)
         {
-            var definitiveFailure = UniquePay.IsDefinitiveCreateFailure(ex);
-            var creationErrorCode = ex is UniquePayApiException apiException
-                ? apiException.StatusCode.ToString(CultureInfo.InvariantCulture)
-                : "create_failed";
-            payment.RecordCreationFailure(
-                definitiveFailure,
-                creationErrorCode,
-                DateTime.UtcNow);
+            var definitiveFailure = payment.RecordCreateException(ex, _appConfig.UniquePayReconciliationIntervalSeconds, DateTime.UtcNow);
             order.PaymentStatus = definitiveFailure
                 ? TenantBotOrderStatuses.Failed
                 : TenantBotOrderStatuses.Pending;
-            order.ErrorMessage = ex.Message;
+            order.ErrorMessage = payment.ErrorMessage;
             if (order.DiscountInvoiceAttemptState == "started")
                 order.DiscountInvoiceAttemptState = definitiveFailure ? "definitive_failed" : "ambiguous";
-            payment.ErrorCode = creationErrorCode;
-            payment.ErrorMessage = ex.Message;
-            payment.RawResponseJson = ex is UniquePayApiException providerError
-                ? providerError.ResponseBody
-                : payment.RawResponseJson;
-            payment.PaymentStatus = definitiveFailure ? UniquePayStatuses.Failed : UniquePayStatuses.Pending;
-            payment.NextInquiryAtUtc = definitiveFailure
-                ? null
-                : DateTime.UtcNow.AddSeconds(Math.Clamp(
-                    _appConfig.UniquePayReconciliationIntervalSeconds,
-                    10,
-                    3600));
             order.UpdatedAtUtc = DateTime.UtcNow;
-            payment.UpdatedAtUtc = DateTime.UtcNow;
-            await _workflow.SaveAsync(cancellationToken);
+            await _workflow.SaveAsync(CancellationToken.None);
             _logger.LogError(
-                ex,
                 "UniquePay tenant invoice creation failed. tenantBotId={TenantBotId}, orderId={OrderId}, paymentId={PaymentId}, amountToman={AmountToman}, providerCode={ProviderCode}",
                 tenant.Id,
                 order.OrderId,
@@ -8843,6 +8799,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// Global commercial sale/renewal permission is independently re-read in that first-invoice branch.
     /// Both invoice URLs persist separately and are displayed bot-first, online-second for new and reused invoices.
     /// They refer to the same PayId and never authorize delivery without the existing authoritative inquiry.
+    /// A Telegram failure after issuance cannot overwrite a valid invoice.
     /// </remarks>
     /// <returns>A task completing after the order's invoice attempt and customer response; uncertain attempts stay reserved.</returns>
     /// <exception cref="OperationCanceledException">The caller cancels the invoice gate, funding, persistence, or delivery.</exception>
@@ -8985,7 +8942,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
                 cancellationToken: cancellationToken);
             await SafeAnswerCallbackQueryAsync(botClient, callbackQuery.Id, "فاکتور تترامیناتور ساخته شد.", cancellationToken: cancellationToken);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (string.IsNullOrWhiteSpace(payment.GetPrimaryPaymentLink()))
         {
             order.PaymentStatus = order.TenantDiscountCodeId.HasValue || order.DiscountInvoiceAttemptState != null
                 ? TenantBotOrderStatuses.Pending : TenantBotOrderStatuses.Failed;

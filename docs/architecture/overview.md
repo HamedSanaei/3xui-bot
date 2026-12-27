@@ -13,7 +13,7 @@ not an instruction to change production configuration, migrate data or start a s
 | Telegram | [Bot runtime](../../Services/BotRuntimeServices.cs) → durable inbox → [scheduler](../../Services/TelegramUpdateScheduler.cs) → [executor](../../Services/TelegramUpdateExecutor.cs) | Keep bot identity, admission, FIFO and the authorized emergency path intact |
 | Storefront | [Owned](../../Services/TelegramBotService.cs), [tenant](../../Services/TenantBotService.cs) and [XUI flows](../../Services/XuiV3BotFlowService.cs) mix presentation with orchestration | Share use cases, not one giant handler with bot-type branches |
 | Money | [Payment controller](../../Controllers/PaymentController.cs) calls settlements and tenant fulfillment; [renewal recovery](../../Services/XuiV3RenewalAppliedSettlementRouter.cs) resolves bot flows | Web, Telegram and recovery submit evidence to the same application workflow |
-| Storage | [UserDbContext](../../Data/UserDbContext.cs), [CredentialsDbContext](../../Data/CredentialsDbContex.cs) and a separate Telegram log outbox | Preserve transaction and recovery boundaries while moving adapters |
+| Storage | [UserDbContext](../../Data/UserDbContext.cs), [CredentialsDbContext](../../src/Adminbot.Persistence/Wallets/CredentialsDbContext.cs) and a separate Telegram log outbox | Preserve transaction and recovery boundaries while moving adapters |
 
 ## Target design
 

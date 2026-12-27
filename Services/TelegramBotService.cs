@@ -9317,6 +9317,7 @@ public partial class TelegramBotService
     /// <param name="cancellationToken">Cancellation of local persistence, the non-retried create request and Telegram delivery.</param>
     /// <returns>A task completing after the invoice or a validation/creation failure is shown.</returns>
     /// <remarks>The saved campaign bonus does not change the provider base charge or authorize another POST.
+    /// Once creation succeeds, later presentation or persistence errors cannot reclassify the external invoice.
     /// Official settlement, the ledger, and bonus recovery occur separately.</remarks>
     private async Task CreateAtlasPayWalletChargeAsync(Message message, CredUser credUser, User user, CancellationToken cancellationToken)
     {
@@ -9374,7 +9375,7 @@ public partial class TelegramBotService
             await ActiveBotClient.SendMessage(message.Chat.Id, "منوی اصلی", replyMarkup: MainReplyMarkupKeyboardFa(),
                 cancellationToken: cancellationToken);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (payment.CreationState == AtlasPayCreationStates.Attempting)
         {
             var definitive = AtlasPay.IsDefinitiveCreateFailure(ex);
             var apiError = ex as AtlasPayApiException;
@@ -9482,6 +9483,7 @@ public partial class TelegramBotService
     /// trigger authoritative inquiry. The displayed 12% is the gateway fee; UniquePay decides whether the
     /// <c>user</c>/<c>buyer</c> or owner bears it, while only the immutable local base amount can be credited.
     /// A campaign promise is displayed separately; fees do not contribute to its calculation.
+    /// Once creation succeeds, later presentation or persistence errors cannot reclassify the external invoice.
     /// </remarks>
     /// <returns>A task completing after durable invoice preparation and the non-retried provider request and customer response.</returns>
     private async Task CreateUniquePayWalletChargeAsync(
@@ -9576,34 +9578,13 @@ public partial class TelegramBotService
                 replyMarkup: MainReplyMarkupKeyboardFa(),
                 cancellationToken: cancellationToken);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (payment.CreationState == UniquePayCreationStates.Attempting)
         {
-            var definitiveFailure = UniquePay.IsDefinitiveCreateFailure(ex);
-            var creationErrorCode = ex is UniquePayApiException apiException
-                ? apiException.StatusCode.ToString(CultureInfo.InvariantCulture)
-                : "create_failed";
-            payment.RecordCreationFailure(
-                definitiveFailure,
-                creationErrorCode,
-                DateTime.UtcNow);
-            payment.ErrorCode = creationErrorCode;
-            payment.ErrorMessage = ex.Message;
-            payment.RawResponseJson = ex is UniquePayApiException providerError
-                ? providerError.ResponseBody
-                : payment.RawResponseJson;
-            payment.PaymentStatus = definitiveFailure ? UniquePayStatuses.Failed : UniquePayStatuses.Pending;
-            payment.NextInquiryAtUtc = definitiveFailure
-                ? null
-                : DateTime.UtcNow.AddSeconds(Math.Clamp(
-                    _appConfig.UniquePayReconciliationIntervalSeconds,
-                    10,
-                    3600));
-            payment.UpdatedAtUtc = DateTime.UtcNow;
-            await _workflow.SaveAsync(cancellationToken);
+            var definitiveFailure = payment.RecordCreateException(ex, _appConfig.UniquePayReconciliationIntervalSeconds, DateTime.UtcNow);
+            await _workflow.SaveAsync(CancellationToken.None);
 
             // Merchant hashes, response bodies, tokens, and request headers are excluded from this operational event.
             _logger.LogError(
-                ex,
                 "UniquePay invoice creation failed. botId={BotId}, userId={UserId}, paymentId={PaymentId}, amountToman={AmountToman}, providerCode={ProviderCode}",
                 BotContextAccessor.CurrentBotId,
                 credUser.TelegramUserId,

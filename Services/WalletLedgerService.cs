@@ -17,6 +17,39 @@ namespace Adminbot.Domain
         private readonly UserDbContextFactory _userDbContextFactory;
         private readonly CredentialsStore _credentials;
 
+        /// <summary>Projects one owned-bot referral credit identically during normal delivery and restart repair.</summary>
+        /// <param name="reward">Durable credited reward with positive whole-toman amount and the beneficiary's committed balances.</param>
+        /// <param name="cancellationToken">Cancellation of the local ledger operation; does not revoke the wallet credit.</param>
+        /// <returns>The detached existing or new ledger entry for this reward, never a fresh wallet mutation.</returns>
+        /// <exception cref="InvalidOperationException">Committed proof is incomplete or conflicts with the reward.</exception>
+        /// <remarks>The source payment identifies the referral event, not a second payment. The distinct wallet mutation key prevents duplicate audit rows.</remarks>
+        /// <example><code>var row = await ledger.RecordReferralAsync(reward, token);</code></example>
+        internal Task<WalletLedgerEntry> RecordReferralAsync(ReferralReward reward, CancellationToken cancellationToken)
+        {
+            if (reward.RewardAmountToman <= 0 || !reward.BalanceBefore.HasValue || !reward.BalanceAfter.HasValue ||
+                (decimal)reward.BalanceBefore.Value + reward.RewardAmountToman != reward.BalanceAfter.Value)
+                throw new InvalidOperationException("Referral reward lacks a consistent wallet balance snapshot.");
+            return RecordAsync(
+                reward.BeneficiaryTelegramUserId,
+                WalletLedgerDirections.Credit,
+                reward.RewardAmountToman,
+                reward.BalanceBefore.Value,
+                reward.BalanceAfter.Value,
+                WalletLedgerReasons.ReferralReward,
+                provider: "referral",
+                referenceType: nameof(ReferralReward),
+                referenceId: reward.Id.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                orderId: reward.SourcePaymentKey,
+                description: reward.RewardKind,
+                counterpartyTelegramUserId: reward.BeneficiaryTelegramUserId == reward.ReferrerTelegramUserId
+                    ? reward.ReferredTelegramUserId
+                    : reward.ReferrerTelegramUserId,
+                botId: reward.BotId,
+                botType: BotInstanceTypes.Owned,
+                idempotencyKey: reward.WalletMutationKey,
+                cancellationToken: cancellationToken);
+        }
+
         /// <summary>
         /// Creates a wallet ledger service backed by the runtime users database.
         /// </summary>

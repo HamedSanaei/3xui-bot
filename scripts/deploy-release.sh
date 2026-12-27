@@ -27,7 +27,7 @@ dotnet restore Adminbot.sln
 dotnet build Adminbot.sln -c Release --no-restore "/p:SourceRevisionId=$commit_sha"
 dotnet test Adminbot.Tests/Adminbot.Tests.csproj -c Release --no-build
 dotnet ef migrations has-pending-model-changes --no-build --project Adminbot.csproj --startup-project Adminbot.csproj --context UserDbContext --configuration Release
-dotnet ef migrations has-pending-model-changes --no-build --project Adminbot.csproj --startup-project Adminbot.csproj --context CredentialsDbContext --configuration Release
+dotnet ef migrations has-pending-model-changes --no-build --project src/Adminbot.Persistence/Adminbot.Persistence.csproj --startup-project Adminbot.csproj --context CredentialsDbContext --configuration Release
 
 releases_root="$install_root/releases"
 staging_dir="$releases_root/$commit_sha.staging.$$"

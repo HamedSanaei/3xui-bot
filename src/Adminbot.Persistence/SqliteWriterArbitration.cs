@@ -12,7 +12,7 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 /// constraints and financial transactions. Admission and active update persistence receive at most eight turns
 /// before a waiting background writer. No SQL, customer payload, network request or timeout policy is changed.
 /// </remarks>
-internal static class SqliteWriterArbitration
+public static class SqliteWriterArbitration
 {
     /// <summary>Canonical database gates; only gate metadata, never contexts or provider connections, is retained.</summary>
     private static readonly ConcurrentDictionary<string, WriterGate> Gates = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
@@ -39,17 +39,17 @@ internal static class SqliteWriterArbitration
     /// <param name="options">The operation-local context options builder; its existing SQLite connection is preserved.</param>
     /// <remarks>Call from OnConfiguring so legacy constructors and factory-created contexts share the same arbitration.</remarks>
     /// <example><code>SqliteWriterArbitration.Configure(optionsBuilder);</code></example>
-    internal static void Configure(DbContextOptionsBuilder options)
+    public static void Configure(DbContextOptionsBuilder options)
         => options.AddInterceptors(CommandInterceptor, SaveInterceptor, TransactionInterceptor, CleanupInterceptor);
 
     /// <summary>Marks a short inbox persistence operation as foreground work.</summary>
     /// <returns>A scope restoring the previous priority when disposed.</returns>
     /// <remarks>Priority is captured only when requesting a writer; it never permits bypassing an active transaction.</remarks>
     /// <example><code>using var priority = SqliteWriterArbitration.Prioritize();</code></example>
-    internal static PriorityScope Prioritize() => new(Foreground.Value);
+    public static PriorityScope Prioritize() => new(Foreground.Value);
 
     /// <summary>Restores the admission caller's asynchronous priority without allocating a disposable object.</summary>
-    internal readonly struct PriorityScope : IDisposable
+    public readonly struct PriorityScope : IDisposable
     {
         /// <summary>Previous asynchronous admission priority, restored without affecting another control flow.</summary>
         private readonly bool _previous;
@@ -61,10 +61,11 @@ internal static class SqliteWriterArbitration
     }
 
     /// <summary>Gets a connection's writer state, normalizing file aliases without logging their paths.</summary>
-    /// <param name="connection">SQLite connection owned by EF; non-SQLite connections return no state.</param>
-    /// <returns>Weakly owned connection metadata, or null for another provider.</returns>
+    /// <param name="connection">Optional EF connection; null or a non-SQLite provider needs no process-local writer gate.</param>
+    /// <returns>Weakly owned connection metadata or null when the connection does not use SQLite.</returns>
     /// <remarks>Private in-memory connections do not share a physical writer; named shared memory uses its datasource key.</remarks>
-    private static ConnectionOwnership Ownership(DbConnection connection)
+    /// <example><code>Ownership(command.Connection)?.Enter(commandId);</code></example>
+    private static ConnectionOwnership? Ownership(DbConnection? connection)
     {
         if (connection is not SqliteConnection sqlite) return null;
         return Connections.GetValue(connection, c =>
@@ -83,7 +84,8 @@ internal static class SqliteWriterArbitration
     /// <param name="connection">The EF provider connection being closed or disposed; null has no ownership.</param>
     /// <returns>Existing weakly owned writer metadata, or null when no writer state was created.</returns>
     /// <remarks>Cleanup must not create a physical-database gate or connection state for ordinary reads.</remarks>
-    private static ConnectionOwnership ExistingOwnership(DbConnection connection)
+    /// <example><code>ExistingOwnership(connection)?.Closed();</code></example>
+    private static ConnectionOwnership? ExistingOwnership(DbConnection? connection)
         => connection != null && Connections.TryGetValue(connection, out var owner) ? owner : null;
 
     /// <summary>Distinguishes SQLite data/schema writes from reader commands without inspecting parameter values.</summary>
@@ -189,6 +191,7 @@ internal static class SqliteWriterArbitration
         /// retained or nested competing contexts cannot turn the bounded three-attempt policy into an indefinite wait.</remarks>
         /// <exception cref="SqliteException">Writer admission exceeds its configured budget; primary error code is 5.</exception>
         /// <exception cref="OperationCanceledException">The original database caller cancels while queued.</exception>
+        /// <example><code>await gate.EnterAsync(foreground, token, timeoutSeconds);</code></example>
         internal async ValueTask EnterAsync(bool foreground, CancellationToken token, int timeoutSeconds)
         {
             token.ThrowIfCancellationRequested();
@@ -212,7 +215,7 @@ internal static class SqliteWriterArbitration
                     waiter = new Waiter(this, foreground, waitingToken);
                     waiter.Node = (foreground ? _foreground : _background).AddLast(waiter);
                 }
-                using var registration = waitingToken.UnsafeRegister(static state => ((Waiter)state).Cancel(), waiter);
+                using var registration = waitingToken.UnsafeRegister(static state => ((Waiter)state!).Cancel(), waiter);
                 await waiter.Completion.Task;
             }
             catch (OperationCanceledException) when (!token.IsCancellationRequested && deadline?.IsCancellationRequested == true)
@@ -223,6 +226,7 @@ internal static class SqliteWriterArbitration
 
         /// <summary>Transfers writer ownership to the oldest eligible waiter without running its continuation under the lock.</summary>
         /// <remarks>At most eight queued foreground turns precede a waiting background turn; canceled nodes are removed immediately.</remarks>
+        /// <example><code>gate.Exit();</code></example>
         internal void Exit()
         {
             Waiter next;
@@ -230,7 +234,7 @@ internal static class SqliteWriterArbitration
             {
                 var queue = _foreground.Count > 0 && (_background.Count == 0 || _foregroundBurst < 8) ? _foreground : _background;
                 if (queue.Count == 0) { _held = false; _foregroundBurst = 0; return; }
-                next = queue.First.Value; queue.RemoveFirst(); next.Node = null;
+                next = queue.First!.Value; queue.RemoveFirst(); next.Node = null;
                 _foregroundBurst = next.Foreground ? Math.Min(_foregroundBurst + 1, 8) : 0;
             }
             _slots.Release();
@@ -262,7 +266,7 @@ internal static class SqliteWriterArbitration
             /// <summary>Original operation token, used when a queued request is removed by cancellation.</summary>
             internal readonly CancellationToken Token = token;
             /// <summary>Removable queue node; null means the turn was transferred or cancellation already removed it.</summary>
-            internal LinkedListNode<Waiter> Node;
+            internal LinkedListNode<Waiter>? Node;
             /// <summary>Requests removal from this waiter's own gate.</summary>
             internal void Cancel() => owner.Cancel(this);
         }
@@ -428,7 +432,7 @@ internal static class SqliteWriterArbitration
     /// <remarks>Only EF's TransactionDisposed event is enabled. EF can dispose its context before its transaction;
     /// cleanup uses weak provider-transaction ownership, never the disposed context. Commit/rollback already release
     /// their turn; disposal is idempotent and removes the transaction metadata.</remarks>
-    private sealed class DisposalObserver : IObserver<DiagnosticListener>, IObserver<KeyValuePair<string, object>>
+    private sealed class DisposalObserver : IObserver<DiagnosticListener>, IObserver<KeyValuePair<string, object?>>
     {
         /// <summary>Registers process-lifetime listener discovery; the static observer outlives every application context.</summary>
         internal DisposalObserver() => DiagnosticListener.AllListeners.Subscribe(this);
@@ -436,7 +440,10 @@ internal static class SqliteWriterArbitration
         public void OnNext(DiagnosticListener listener)
         { if (listener.Name == "Microsoft.EntityFrameworkCore") listener.Subscribe(this, name => name == RelationalEventId.TransactionDisposed.Name); }
         /// <inheritdoc />
-        public void OnNext(KeyValuePair<string, object> value)
+        /// <param name="value">Diagnostic name and optional payload; only an EF transaction disposal releases ownership.</param>
+        /// <remarks>Never read a disposed context; match the weak transaction handle directly.</remarks>
+        /// <example><code>observer.OnNext(diagnostic);</code></example>
+        public void OnNext(KeyValuePair<string, object?> value)
         {
             if (value.Value is TransactionEventData data
                 && TransactionOwners.TryGetValue(data.Transaction, out var owner))

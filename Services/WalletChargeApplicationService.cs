@@ -234,6 +234,7 @@ public sealed class WalletChargeApplicationService(UserWorkflowStore workflow, A
     /// <remarks>The row commits before the non-retried provider create. Uncertain creation must never be automatically repeated.
     /// Required read-only owner funding is refreshed at admission and again before POST. Insufficient funding uses only live central providers regardless of tenant opt-outs.
     /// PaymentPurpose always remains wallet_charge; legitimate settlement continues after approval or funding changes.
+    /// UniquePay and AtlasPay persist a rejection or inquiry-only outcome against the original reserved invoice.
     /// Tetraminator routes are persisted independently and transported together for customer choice; neither route confirms payment.</remarks>
     /// <example><code>var invoice = await charges.CreateTenantAsync(store.Id, sender.Id, chat.Id, amountToman, gateway, token);</code></example>
     public async Task<Invoice> CreateTenantAsync(string botId, long customerId, long chatId, long amount, PaymentGateway gateway, CancellationToken token)
@@ -275,8 +276,18 @@ public sealed class WalletChargeApplicationService(UserWorkflowStore workflow, A
                 var p = UniquePayPaymentInfo.CreateWalletCharge(customerId, chatId, amount, config.UniquePayFeePercent);
                 p.BotId = botId; p.BotUsername = store.Username; p.WalletOriginBotType = BotInstanceTypes.Tenant; p.WalletOriginTelegramBotId = store.TelegramBotId; p.TenantOwnerTelegramUserId = store.OwnerTelegramUserId;
                 workflow.Add(p); await workflow.SaveAsync(token);
-                p.Apply(await CreateUniquePayAsync(p, AppendQuery(config.UniquePayReturnUrl, "hashId", p.HashId),
-                    AppendQuery(config.UniquePayCallbackUrl, "hashId", p.HashId), token));
+                try
+                {
+                    p.Apply(await CreateUniquePayAsync(p, AppendQuery(config.UniquePayReturnUrl, "hashId", p.HashId),
+                        AppendQuery(config.UniquePayCallbackUrl, "hashId", p.HashId), token));
+                }
+                catch (Exception ex) when (p.CreationState == UniquePayCreationStates.Attempting)
+                {
+                    // Caller cancellation does not tell us whether the provider committed the only POST.
+                    p.RecordCreateException(ex, config.UniquePayReconciliationIntervalSeconds, DateTime.UtcNow);
+                    await workflow.SaveAsync(CancellationToken.None);
+                    throw;
+                }
                 p.NextInquiryAtUtc = DateTime.UtcNow.AddSeconds(Math.Clamp(config.UniquePayReconciliationIntervalSeconds, 10, 3600));
                 await workflow.SaveAsync(token);
                 return new(p.PaymentLink, $"upchk_{p.Id}", notice);
@@ -296,7 +307,7 @@ public sealed class WalletChargeApplicationService(UserWorkflowStore workflow, A
                     await workflow.SaveAsync(token);
                     directPayment = AtlasPayCustomerPaymentUi.TryCreateDirectPayment(created);
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (p.CreationState == AtlasPayCreationStates.Attempting)
                 {
                     var apiError = ex as AtlasPayApiException;
                     var definitive = AtlasPay.IsDefinitiveCreateFailure(ex);

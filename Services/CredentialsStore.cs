@@ -1,16 +1,26 @@
+using Adminbot.Application.Wallets;
 using Adminbot.Domain;
+using Adminbot.Domain.Wallets;
+using Adminbot.Persistence.Wallets;
 using Microsoft.EntityFrameworkCore;
 
 /// <summary>Provides operation-local access to global Telegram profiles and wallet receipts.</summary>
-/// <remarks>Singleton-safe: only a factory is retained. Every returned profile is detached; changing it never saves it.</remarks>
+/// <remarks>Singleton-safe adapters open one context per attempt. Returned profiles are detached; changing one never saves it.</remarks>
 public sealed class CredentialsStore
 {
     private readonly CredentialsDbContextFactory _factory;
+    /// <summary>Only this journal may commit a global wallet balance and its immutable receipt.</summary>
+    private readonly IWalletJournal _journal;
 
-    /// <summary>Creates a store sharing immutable options rather than an EF change tracker.</summary>
-    /// <param name="factory">Required factory for the global credentials database.</param>
-    /// <remarks>Global profiles are detached. Each explicit write reloads its own target; wallet changes require a unique business receipt committed atomically with the balance.</remarks>
-    public CredentialsStore(CredentialsDbContextFactory factory) => _factory = factory;
+    /// <summary>Creates the profile adapter with an independent transaction for each wallet posting.</summary>
+    /// <param name="factory">Required factory for the global credentials database shared by all bots.</param>
+    /// <remarks>Construction opens no connections. The ledger and notifications use separately recoverable stores.</remarks>
+    /// <example><code>var store = new CredentialsStore(credentialsFactory);</code></example>
+    public CredentialsStore(CredentialsDbContextFactory factory)
+    {
+        _factory = factory;
+        _journal = new WalletJournal(factory, TimeProvider.System);
+    }
 
     /// <summary>Reads one global user profile without tracking.</summary>
     /// <param name="credUser">Required positive Telegram user id, independent of the active bot.</param>
@@ -66,40 +76,16 @@ public sealed class CredentialsStore
     /// <returns>The detached immutable debit receipt, or null if the user is absent or funds are insufficient. Null creates no receipt or balance change.</returns>
     /// <exception cref="ArgumentException">An identity, amount or operation key is invalid.</exception>
     /// <exception cref="InvalidOperationException">The key already proves a different user, amount or storefront.</exception>
-    /// <remarks>Receipt and balance commit atomically under SQLite's writer transaction. BUSY/LOCKED retries use fresh contexts.
+    /// <remarks>The shared journal commits receipt and balance atomically. BUSY/LOCKED retries use fresh contexts.
     /// No external calls occur inside this transaction. This does not change the legacy overdraft-capable Pay API.</remarks>
     /// <example><code>var receipt = await store.TryDebitWalletIfSufficientAsync(customerId, sale, $"tenant-customer-wallet:{orderId}:debit", tenantId, token);</code></example>
     public Task<WalletOperation> TryDebitWalletIfSufficientAsync(long telegramUserId, long amountToman,
         string operationKey, string botId, CancellationToken cancellationToken = default)
     {
-        if (telegramUserId <= 0 || amountToman <= 0 || string.IsNullOrWhiteSpace(operationKey) || operationKey.Length > 240
-            || string.IsNullOrWhiteSpace(botId))
-            throw new ArgumentException("A positive customer, amount, storefront and stable operation key are required.");
-        return SqliteOperation.RunAsync(async token =>
-        {
-            await using var db = _factory.CreateDbContext();
-            await using var transaction = await db.Database.BeginTransactionAsync(token);
-            var existing = await db.WalletOperations.AsNoTracking().SingleOrDefaultAsync(x => x.OperationKey == operationKey, token);
-            if (existing != null)
-            {
-                if (existing.TelegramUserId != telegramUserId || existing.AmountToman != -amountToman || existing.BotId != botId)
-                    throw new InvalidOperationException("Wallet operation key conflicts with its committed financial parameters.");
-                return existing;
-            }
-            var user = await db.Users.SingleOrDefaultAsync(x => x.TelegramUserId == telegramUserId, token);
-            if (user == null || user.AccountBalance < amountToman) return null;
-            var receipt = new WalletOperation
-            {
-                OperationKey = operationKey, TelegramUserId = telegramUserId, AmountToman = -amountToman,
-                BeforeBalance = user.AccountBalance, AfterBalance = checked(user.AccountBalance - amountToman),
-                BotId = botId, CreatedAtUtc = DateTime.UtcNow, InboxSequence = TelegramUpdateExecutionScope.CurrentSequence
-            };
-            user.AccountBalance = receipt.AfterBalance;
-            db.WalletOperations.Add(receipt);
-            await db.SaveChangesAsync(token);
-            await transaction.CommitAsync(token);
-            return receipt;
-        }, cancellationToken);
+        if (amountToman <= 0) throw new ArgumentException("A positive sale amount is required.", nameof(amountToman));
+        var debit = new WalletPosting(telegramUserId, -amountToman, operationKey, botId,
+            RequireFunds: true, BindOrigin: true, "official", null, TelegramUpdateExecutionScope.CurrentSequence);
+        return SqliteOperation.RunAsync(token => _journal.PostAsync(debit, token), cancellationToken);
     }
 
     /// <summary>Reads the minimal global identity mapping used to route authorized broadcasts.</summary>
@@ -197,6 +183,23 @@ public sealed class CredentialsStore
         return ids.Length;
     });
 
+    /// <summary>Posts the principal of one verified payment and returns its committed receipt without a second lookup.</summary>
+    /// <param name="target">Required provider row projection with global beneficiary, original bot and approved whole-toman principal.</param>
+    /// <param name="token">Cancellation at the local transaction boundary, never a retry of the external verification.</param>
+    /// <param name="administrator">Authorized positive Telegram admin ID for provisional exceptions only; otherwise null.</param>
+    /// <param name="partialToman">Positive verified crypto underpayment in toman only, without provider fees.</param>
+    /// <returns>Detached original receipt, or null if this global profile does not exist. A retry returns the first balance snapshot.</returns>
+    /// <remarks>The credentials transaction commits before the users database projection. Recovery can repair that projection
+    /// after interruption without a second credit. Tenant direct orders and campaign bonuses cannot use this path.</remarks>
+    /// <exception cref="InvalidOperationException">The payment is not a valid wallet top-up or conflicts with committed proof.</exception>
+    /// <example><code>var proof = await store.CreditPaymentAsync(WalletCreditTargets.From(payment), token);</code></example>
+    internal Task<WalletOperation> CreditPaymentAsync(WalletCreditTarget target, CancellationToken token,
+        long? administrator = null, long? partialToman = null)
+    {
+        var posting = target.CreatePosting(TelegramUpdateExecutionScope.CurrentSequence, administrator, partialToman);
+        return SqliteOperation.RunAsync(ct => _journal.PostAsync(posting, ct), token);
+    }
+
     /// <summary>Atomically applies or recovers a uniquely identified global wallet change.</summary>
     /// <param name="telegramUserId">Positive global Telegram user id; not a tenant database id.</param>
     /// <param name="amountToman">Signed nonzero toman amount greater than long.MinValue; negative debits preserve existing overdraft policy.</param>
@@ -208,45 +211,16 @@ public sealed class CredentialsStore
     /// <returns>The detached immutable receipt, including authoritative before/after balances, or null for an absent user.</returns>
     /// <exception cref="ArgumentException">The key or amount is invalid.</exception>
     /// <exception cref="InvalidOperationException">The key was previously used for different financial parameters.</exception>
-    /// <remarks>The receipt and balance share one transaction in credentials.db. A retry after restart returns the receipt without changing the balance.
-    /// The first committed approval evidence is retained when an official provider confirmation follows a provisional approval.</remarks>
+    /// <remarks>The journal commits in credentials.db. A replay with an explicit origin must match the original bot;
+    /// legacy callers with only ambient context still share one wallet and one key. The first approval evidence is retained.</remarks>
     /// <example><code>var receipt = await store.MutateWalletAsync(userId, -priceToman, $"purchase:{orderId}:debit", token);</code></example>
     public Task<WalletOperation> MutateWalletAsync(long telegramUserId, long amountToman, string operationKey, CancellationToken cancellationToken = default, string botId = null,
         string approvalKind = "official", long? approvedByTelegramUserId = null)
     {
-        if (telegramUserId <= 0 || amountToman is 0 or long.MinValue || string.IsNullOrWhiteSpace(operationKey) || operationKey.Length > 240)
-            throw new ArgumentException("A positive Telegram user id, nonzero amount, and stable operation key are required.");
-        if (approvalKind is not ("official" or "provisional" or "partial")
-            || (approvalKind == "provisional" && approvedByTelegramUserId is not > 0))
-            throw new ArgumentException("Wallet approval evidence must identify a supported authority and any provisional administrator.");
-        return SqliteOperation.RunAsync(async token =>
-        {
-            await using var db = _factory.CreateDbContext();
-            // Acquire the writer transaction before reading either receipt or balance; no network calls occur here.
-            await using var transaction = await db.Database.BeginTransactionAsync(token);
-            var existing = await db.WalletOperations.AsNoTracking().SingleOrDefaultAsync(x => x.OperationKey == operationKey, token);
-            if (existing != null)
-            {
-                if (existing.TelegramUserId != telegramUserId || existing.AmountToman != amountToman)
-                    throw new InvalidOperationException("Wallet operation key conflicts with its committed financial parameters.");
-                return existing;
-            }
-            var user = await db.Users.SingleOrDefaultAsync(x => x.TelegramUserId == telegramUserId, token);
-            if (user == null) return null;
-            var receipt = new WalletOperation
-            {
-                OperationKey = operationKey, TelegramUserId = telegramUserId, AmountToman = amountToman,
-                BeforeBalance = user.AccountBalance, AfterBalance = checked(user.AccountBalance + amountToman),
-                BotId = botId ?? BotContextAccessor.CurrentBotId, CreatedAtUtc = DateTime.UtcNow,
-                InboxSequence = TelegramUpdateExecutionScope.CurrentSequence,
-                ApprovalKind = approvalKind, ApprovedByTelegramUserId = approvedByTelegramUserId
-            };
-            user.AccountBalance = receipt.AfterBalance;
-            db.WalletOperations.Add(receipt);
-            await db.SaveChangesAsync(token);
-            await transaction.CommitAsync(token);
-            return receipt;
-        }, cancellationToken);
+        var posting = new WalletPosting(telegramUserId, amountToman, operationKey, botId ?? BotContextAccessor.CurrentBotId,
+            RequireFunds: false, BindOrigin: !string.IsNullOrWhiteSpace(botId), approvalKind,
+            approvedByTelegramUserId, TelegramUpdateExecutionScope.CurrentSequence);
+        return SqliteOperation.RunAsync(token => _journal.PostAsync(posting, token), cancellationToken);
     }
 
     /// <summary>Debits once and refreshes the caller's detached balance snapshot.</summary>

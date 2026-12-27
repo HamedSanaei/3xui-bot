@@ -7,7 +7,8 @@
 [Adminbot.sln](../../Adminbot.sln) contains the root [web application](../../Adminbot.csproj),
 [Domain](../../src/Adminbot.Domain/Adminbot.Domain.csproj), [Application](../../src/Adminbot.Application/Adminbot.Application.csproj),
 [Telegram](../../src/Adminbot.Telegram/Adminbot.Telegram.csproj),
-[Infrastructure](../../src/Adminbot.Infrastructure/Adminbot.Infrastructure.csproj)
+[Infrastructure](../../src/Adminbot.Infrastructure/Adminbot.Infrastructure.csproj),
+[Persistence](../../src/Adminbot.Persistence/Adminbot.Persistence.csproj)
 and the non-publishable [xUnit suite](../../Adminbot.Tests/Adminbot.Tests.csproj). The suite explicitly
 compiles only top-level `*.cs` files. [Shared library defaults](../../src/Directory.Build.props) enable
 nullable analysis without changing the transitional executable. The root `Domain/` still contains
@@ -80,9 +81,17 @@ Phase 10 moves pure payment rules and all five live payment gateway HTTP/wire ad
 - [PaymentController](../../Controllers/PaymentController.cs) is decoupled from `TenantBotService` via the narrow
   [ITenantGatewayOrderFulfiller](../../Services/ITenantGatewayOrderFulfiller.cs) seam, verifies signed HooshPay and
   NOWPayments IPNs fail-closed before saving, and coordinates callback row writes with per-invoice settlement gates.
-- Existing root `Domain/` facades, wallet/ledger settlement services and reconciliation workers remain in the host
-  for Phase 11. Legacy Zibal references (`ZibalAPI`/`ZibalPaymentInfos` used by historical referrals and Telegram
-  handlers) and the live `SwapinoPaymentInfos` EF table remain preserved without removing migrations.
+- The legacy Zibal handlers and live `SwapinoPaymentInfos` table retain their original names and history.
+
+Phase 11 splits the global journal from dependent financial effects:
+- [WalletPosting](../../src/Adminbot.Domain/Wallets/WalletPosting.cs) evaluates replays before current funds.
+  [Application wallet contracts](../../src/Adminbot.Application/Wallets) distinguish signed principal, purpose,
+  origin and authority. A single [journal](../../src/Adminbot.Persistence/Wallets/WalletJournal.cs) owns the
+  balance/receipt commit. The credentials migrations moved with the context; all migration IDs are unchanged.
+- [Gateway settlement adapters](../../Services/Payments) use the resulting immutable receipt. Audit, outbox,
+  [owned promotions](../../src/Adminbot.Domain/Promotions), and tenant owner mirror have separate identities.
+  The host coordinates these SQLite operations without retrying any provider mutation. Historical Zibal is
+  read in rial and projected in toman; missing invoices remain unresolved even with a receipt-only audit.
 See [PaymentGatewayContractTests](../../Adminbot.Tests/PaymentGatewayContractTests.cs) and
 [ArchitectureTests](../../Adminbot.Tests/ArchitectureTests.cs).
 

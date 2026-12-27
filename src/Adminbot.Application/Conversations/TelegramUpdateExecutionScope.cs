@@ -1,6 +1,7 @@
 /// <summary>Links durable business operations to an inbox execution without storing Telegram payloads or clients.</summary>
 public static class TelegramUpdateExecutionScope
 {
+    /// <summary>Execution-local evidence only; null outside a durable inbox dispatch.</summary>
     private static readonly AsyncLocal<long?> Sequence = new();
     /// <summary>Current users.db inbox sequence, or null for independent webhook and background work.</summary>
     public static long? CurrentSequence => Sequence.Value;

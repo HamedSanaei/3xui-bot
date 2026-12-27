@@ -2,7 +2,7 @@ using Adminbot.Domain;
 using Microsoft.EntityFrameworkCore;
 
 /// <summary>Operation-local EF context for global Telegram profiles and wallet receipts.</summary>
-/// <remarks>Never share this context between callers. Use CredentialsStore or CredentialsDbContextFactory and dispose each operation.</remarks>
+/// <remarks>Never share a context between callers. The journal commits a receipt with the balance in one local transaction.</remarks>
 public class CredentialsDbContext : DbContext
 {
     /// <summary>Global profiles keyed by Telegram user id, including the shared wallet balance.</summary>

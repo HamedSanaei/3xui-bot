@@ -86,10 +86,10 @@ public sealed class ReferralRelationship
     public long ReferredTelegramUserId { get; set; }
 
     /// <summary>Owned bot id where the referral payload was first accepted, retained only for attribution.</summary>
-    public string AttributionBotId { get; set; }
+    public required string AttributionBotId { get; set; }
 
     /// <summary>Stable referral code decoded from the owned-bot <c>/start ref_...</c> payload.</summary>
-    public string ReferralCode { get; set; }
+    public required string ReferralCode { get; set; }
 
     /// <summary>UTC time when the immutable relationship was persisted.</summary>
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
@@ -111,19 +111,19 @@ public sealed class ReferralPaymentEvent
     public long ReferralRelationshipId { get; set; }
 
     /// <summary>Globally stable provider/payment-type/provider-id idempotency key.</summary>
-    public string SourcePaymentKey { get; set; }
+    public required string SourcePaymentKey { get; set; }
 
     /// <summary>Normalized real payment provider name, for example <c>hooshpay</c>.</summary>
-    public string Provider { get; set; }
+    public required string Provider { get; set; }
 
     /// <summary>Normalized payment type; referral settlement currently accepts only <c>wallet_charge</c>.</summary>
-    public string PaymentType { get; set; }
+    public required string PaymentType { get; set; }
 
     /// <summary>Provider-owned payment, invoice, or track identifier without secrets.</summary>
-    public string ProviderPaymentId { get; set; }
+    public required string ProviderPaymentId { get; set; }
 
     /// <summary>Owned bot id that accepted the source payment, retained for attribution only.</summary>
-    public string BotId { get; set; }
+    public required string BotId { get; set; }
 
     /// <summary>Numeric Telegram user id whose successful wallet charge caused this event.</summary>
     public long ReferredTelegramUserId { get; set; }
@@ -144,7 +144,7 @@ public sealed class ReferralPaymentEvent
     public int AttemptCount { get; set; }
 
     /// <summary>Last non-secret processing error retained for admin diagnostics.</summary>
-    public string LastError { get; set; }
+    public string? LastError { get; set; }
 
     /// <summary>UTC provider settlement time used to reject payments predating the relationship.</summary>
     public DateTime SourceSettledAtUtc { get; set; }
@@ -179,7 +179,7 @@ public sealed class ReferralReward
     public long ReferralRelationshipId { get; set; }
 
     /// <summary>Stable source payment key copied from the parent event.</summary>
-    public string SourcePaymentKey { get; set; }
+    public required string SourcePaymentKey { get; set; }
 
     /// <summary>Numeric Telegram user id whose bot wallet receives the reward.</summary>
     public long BeneficiaryTelegramUserId { get; set; }
@@ -191,10 +191,10 @@ public sealed class ReferralReward
     public long ReferredTelegramUserId { get; set; }
 
     /// <summary>Owned bot id retained for attribution and notification routing.</summary>
-    public string BotId { get; set; }
+    public required string BotId { get; set; }
 
     /// <summary>Reward classification from <see cref="ReferralRewardKinds"/>.</summary>
-    public string RewardKind { get; set; }
+    public required string RewardKind { get; set; }
 
     /// <summary>Positive reward amount in Iranian toman.</summary>
     public long RewardAmountToman { get; set; }
@@ -215,7 +215,7 @@ public sealed class ReferralReward
     public string Status { get; set; } = ReferralProcessingStatuses.Pending;
 
     /// <summary>Stable users.db ledger/idempotency key for this reward.</summary>
-    public string WalletMutationKey { get; set; }
+    public required string WalletMutationKey { get; set; }
 
     /// <summary>Optional users.db wallet ledger row linked after successful audit persistence.</summary>
     public int? WalletLedgerEntryId { get; set; }
@@ -230,7 +230,7 @@ public sealed class ReferralReward
     public int AttemptCount { get; set; }
 
     /// <summary>Last non-secret failure retained for reconciliation diagnostics.</summary>
-    public string LastError { get; set; }
+    public string? LastError { get; set; }
 
     /// <summary>UTC time when the reward plan was created.</summary>
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
@@ -327,7 +327,7 @@ public enum ReferralRegistrationStatus
 /// <param name="Relationship">Persisted relationship when one exists; otherwise <c>null</c>.</param>
 public sealed record ReferralRegistrationResult(
     ReferralRegistrationStatus Status,
-    ReferralRelationship Relationship);
+    ReferralRelationship? Relationship);
 
 /// <summary>
 /// Describes a final owned-bot wallet payment presented to referral settlement.

@@ -75,6 +75,12 @@
   detail payment ID; never accept a conflicting order/invoice. HooshPay and NOWPayments exception
   text excludes provider bodies and URLs. UniquePay malformed successes, redirects and unknown
   local errors stay inquiry-only; only explicit preflight rejection or definitive 4xx can close creation.
+- Phase 11: `WalletPosting` + `IWalletJournal` → `Adminbot.Persistence/Wallets/WalletJournal` commit the global balance
+  and immutable receipt together. `Services/Payments` maps five gateway rows and legacy Zibal for `WalletCreditTarget`;
+  reject purpose/origin/amount conflicts before attributing a ledger, notice, gift or tenant mirror. A missing row
+  permits only an orphan audit. Recovery pages pending receipts by (commit UTC, key). Never mirror a provisional
+  tenant credit without persisted provider confirmation. Owned promotions in `src/Adminbot.Domain/Promotions`
+  retain independent keys. See `WalletJournalTests` and `TenantCustomerWalletTopUpTests`.
 
 - Issues #9/#11 connection guide: `ConnectionGuideFlow` renders the shared Android/v2rayNG, iOS/V2Box and Windows/v2rayN
   chooser for owned and tenant home menus, legacy installation entries and new-purchase delivery. The guide opens a
@@ -443,7 +449,8 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
   `dotnet build Adminbot.sln --configuration Release --no-restore`. The repo-local manifest pins `dotnet-ef` to the
   same 10.0.8 release as EF runtime/design packages.
 - Before publish, CI and deployment run `dotnet ef migrations has-pending-model-changes` independently for
-  `UserDbContext` and `CredentialsDbContext`. Publish then targets a new directory and the exact published `Adminbot
+  `UserDbContext` (host) and `CredentialsDbContext` (`--project src/Adminbot.Persistence/Adminbot.Persistence.csproj`,
+  same host startup project). Publish then targets a new directory and the exact published `Adminbot
   --migration-check` executable validates fresh databases and SQLite online-backup copies; this mode starts no host,
   HTTP listener, Telegram receiver, hosted worker, or remote logger. The same non-serving shape is used by
   `--recover-missed-tenant-card-receipts` (see the tenant receipt recovery notes below).
@@ -479,7 +486,7 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
 ## Data Stores
 
 - `Data/UserDbContext.cs`: bot state, tenant bot settings, payment records, broadcast jobs, wallet ledger, global referral relationships/events/rewards, tenant orders, Gozargah sync outbox, owned-wallet settlement-notification outbox, weekly usage-report dispatch leases, durable XUI volume-reminder cycles/claims, the durable Telegram update inbox (`TelegramUpdateInbox`), and XUI creation reservations (`XuiV3CreationOperations`).
-- `Data/CredentialsDbContex.cs`: shared user wallet/profile data plus the append-only durable `WalletOperations`
+- `src/Adminbot.Persistence/Wallets/CredentialsDbContext.cs`: shared user wallet/profile data plus the append-only durable `WalletOperations`
   receipt table (balance mutation + receipt commit atomically in one credentials.db transaction; see the Wallet
   Operations section). Referral must not add tables, columns, or models to this database.
 - `Data/configuration.json`: app-level settings and owned bot configs. Secrets live here locally and must not be copied into docs.
@@ -947,7 +954,7 @@ and the main menu.
 - `Data/SqliteOperation.cs`: retries ONLY SQLite BUSY/LOCKED (5/6), at most 3 attempts, fresh context per attempt,
   bounded 50/150ms + 0-50ms jitter backoff, never network inside the delegate. Both databases run WAL with a 5s busy
   timeout and private cache; connections are per-operation and short.
-  `Data/SqliteWriterArbitration.cs` moves competing process-local writes out of native synchronous busy waits.
+  `src/Adminbot.Persistence/SqliteWriterArbitration.cs` moves competing process-local writes out of native synchronous busy waits.
   Both EF contexts install command/transaction/cleanup interception; reads bypass it. Per-database cancellable
   queues cap metadata at 256 waiters, prefer inbox/active-handler persistence for at most eight turns, then serve
   background work. Owned transactions/readers retain their turn through cleanup; SQLite remains authoritative.

@@ -21,7 +21,7 @@ a seam to test before moving it; it does not certify every branch.
    `BotUserState` to the legacy `User` view. In partial updates null preserves an old field; use the
    defined clear/reset transition. `XuiV3PurchaseSessionStore` is not a durable receipt.
 4. [UserDbContext](../../Data/UserDbContext.cs) stores workflow, attempts, orders, inbox, projections and
-   delivery records. [CredentialsDbContext](../../Data/CredentialsDbContex.cs) stores global users and
+   delivery records. [CredentialsDbContext](../../src/Adminbot.Persistence/Wallets/CredentialsDbContext.cs) stores global users and
    wallet operations. SQLite transactions do not span those files or an HTTP request. Use immutable
    receipt keys to repair missing projections. Never infer a successful effect from the UI step.
 

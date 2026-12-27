@@ -141,6 +141,8 @@ public sealed partial class ConcurrencyTests
         Assert.Equal(123, notification.ChatId); Assert.Equal(1, posts);
     }
 
+    /// <summary>An explicit AtlasPay rejection is final and preserves its safe reason.</summary>
+    /// <returns>Completes when exactly one failed invoice attempt is visible after reopening the database.</returns>
     [Fact]
     public async Task TenantCustomerWallet_AtlasPay_400_persists_provider_reason_without_retry()
     {
@@ -158,23 +160,7 @@ public sealed partial class ConcurrencyTests
             Interlocked.Increment(ref posts);
             return Task.FromResult(JsonResponse(HttpStatusCode.BadRequest, "{\"error\":\"fixture invalid amount\"}"));
         });
-        HttpClient Client() => new(handler, disposeHandler: false);
-        var availability = new GatewayAvailabilityProbe();
-        var policy = new TenantCustomerWalletPolicy(
-            databases.Users,
-            config.Get<AppConfig>()!,
-            NullLogger<TenantCustomerWalletPolicy>.Instance);
-        var charges = new WalletChargeApplicationService(
-            new UserWorkflowStore(databases.Users),
-            config.Get<AppConfig>()!,
-            availability,
-            policy,
-            TenantWalletFundingAccess(databases, config),
-            new HooshPay(config, Client()),
-            new Tetraminator(config, Client()),
-            new UniquePay(config, Client()),
-            new AtlasPay(config, Client()),
-            new NowPayments(config, Client(), new TenantWalletQuote()));
+        var charges = TestWalletCharges(databases, config, handler);
 
         var ex = await Assert.ThrowsAsync<AtlasPayApiException>(() =>
             charges.CreateTenantAsync("tenant-a", 123, 123, 50_000, PaymentGateway.AtlasPay, default));
@@ -190,6 +176,89 @@ public sealed partial class ConcurrencyTests
         Assert.Contains("fixture invalid amount", payment.ErrorMessage);
     }
 
+    /// <summary>Tenant customer top-ups must persist the same one-POST classification as owned and order checkout.</summary>
+    /// <param name="status">Synthetic HTTP response, either an explicit rejection or an ambiguous gateway outage.</param>
+    /// <param name="rejected">Whether the reservation is closed rather than eligible for read-only inquiry.</param>
+    /// <returns>Completes after reopening the persisted attempt and verifying no balance, outbox or order was created by the failed request.</returns>
+    /// <remarks>A later UI failure cannot convert a successful invoice to an ambiguous attempt or clear a provider link.</remarks>
+    [Theory]
+    [InlineData(HttpStatusCode.BadRequest, true)]
+    [InlineData(HttpStatusCode.InternalServerError, false)]
+    public async Task TenantCustomerWallet_UniquePay_failure_records_one_post_without_losing_its_inquiry_key(
+        HttpStatusCode status, bool rejected)
+    {
+        using var databases = new Databases();
+        var (wallet, _, _) = await SeedCustomerWalletOrderAsync(databases);
+        await wallet.AddEmptyUser(456);
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["uniquePayBusinessToken"] = "test-only", ["uniquePayApiBaseUrl"] = "https://unique.example/",
+            ["uniquePayReturnUrl"] = "https://merchant.example/return", ["uniquePayCallbackUrl"] = "https://merchant.example/callback"
+        }).Build();
+        var posts = 0;
+        var handler = new AtlasHttpHandler((_, _, _, _) =>
+        {
+            Interlocked.Increment(ref posts);
+            return Task.FromResult(JsonResponse(status, "opaque-provider-body"));
+        });
+        var charges = TestWalletCharges(databases, config, handler);
+        await Assert.ThrowsAsync<UniquePayApiException>(() =>
+            charges.CreateTenantAsync("tenant-a", 123, 123, 100_000, PaymentGateway.UniquePay, default));
+
+        await using var db = databases.Users.CreateDbContext();
+        var payment = await db.UniquePayPaymentInfos.AsNoTracking().SingleAsync();
+        Assert.Equal(1, posts);
+        Assert.Equal(1, payment.CreationAttemptCount);
+        Assert.False(string.IsNullOrWhiteSpace(payment.HashId));
+        Assert.Equal(rejected ? UniquePayCreationStates.Failed : UniquePayCreationStates.Ambiguous, payment.CreationState);
+        Assert.Equal(rejected ? UniquePayStatuses.Failed : UniquePayStatuses.Pending, payment.PaymentStatus);
+        Assert.Equal(!rejected, payment.NextInquiryAtUtc.HasValue);
+        Assert.DoesNotContain("opaque-provider-body", payment.ErrorMessage);
+        Assert.False(payment.IsAddedToBalance);
+        Assert.Null(payment.TenantBotOrderId);
+        Assert.Empty(await db.PaymentSettlementNotifications.ToListAsync());
+        Assert.Equal(500_000, await wallet.GetAccountBalance(123));
+        Assert.Equal(0, await wallet.GetAccountBalance(456));
+
+        // Detached synthetic success simulates a read-only inquiry resolving a prior timeout.
+        if (!rejected)
+        {
+            payment.Apply(new UniquePayCreateInvoiceResponse { RefIdValue = "test", PaymentLink = "https://invoice.example/1" });
+            Assert.Throws<InvalidOperationException>(() => payment.RecordCreateException(new TimeoutException(), 60, DateTime.UtcNow));
+            Assert.Equal(UniquePayCreationStates.Created, payment.CreationState);
+        }
+    }
+
+    /// <summary>Wires both tenant wallet failure scenarios to the real gateway adapters and an in-memory transport.</summary>
+    /// <param name="databases">Isolated pair of SQLite stores seeded with one customer and storefront.</param>
+    /// <param name="config">Only synthetic URLs and settings for the provider under test.</param>
+    /// <param name="handler">Required fake HTTP handler that counts calls without network access.</param>
+    /// <returns>A charge coordinator whose persistence is scoped to this test and whose provider calls cannot leave the process.</returns>
+    /// <example><code>var charges = TestWalletCharges(databases, config, handler);</code></example>
+    private static WalletChargeApplicationService TestWalletCharges(Databases databases, IConfiguration config, HttpMessageHandler handler)
+    {
+        HttpClient Client() => new(handler, disposeHandler: false);
+        var availability = new GatewayAvailabilityProbe();
+        var policy = new TenantCustomerWalletPolicy(
+            databases.Users,
+            config.Get<AppConfig>()!,
+            NullLogger<TenantCustomerWalletPolicy>.Instance);
+        return new WalletChargeApplicationService(
+            new UserWorkflowStore(databases.Users),
+            config.Get<AppConfig>()!,
+            availability,
+            policy,
+            TenantWalletFundingAccess(databases, config),
+            new HooshPay(config, Client()),
+            new Tetraminator(config, Client()),
+            new UniquePay(config, Client()),
+            new AtlasPay(config, Client()),
+            new NowPayments(config, Client(), new TenantWalletQuote()));
+    }
+
+    /// <summary>A temporary customer credit must not implicitly fund a tenant owner on restart.</summary>
+    /// <returns>Completes after restart repair, durable official confirmation and two callbacks result in one credit per distinct wallet.</returns>
+    /// <remarks>The first recovery sees only an administrator exception. The second simulates interruption after official confirmation but before its mirror.</remarks>
     [Fact]
     public async Task TenantCustomerWallet_HooshPay_provisional_credit_mirrors_owner_only_after_official_confirmation()
     {
@@ -224,6 +293,19 @@ public sealed partial class ConcurrencyTests
         Assert.Equal(600_000, await wallet.GetAccountBalance(123));
         Assert.Equal(0, await wallet.GetAccountBalance(456));
 
+        var principalKey = $"payment:hooshpay:{payment.Id}:credit";
+        await using (var db = databases.Credentials.CreateDbContext())
+            await db.WalletOperations.Where(x => x.OperationKey == principalKey)
+                .ExecuteUpdateAsync(set => set.SetProperty(x => x.CreatedAtUtc, DateTime.UtcNow.AddHours(-1)));
+        await using var recoveryScope = provider.CreateAsyncScope();
+        using var recovery = new WalletOperationReconciliationService(databases.Credentials, databases.Users,
+            recoveryScope.ServiceProvider.GetRequiredService<WalletLedgerService>(),
+            recoveryScope.ServiceProvider.GetRequiredService<TenantWalletOwnerTopUpMirrorService>(),
+            NullLogger<WalletOperationReconciliationService>.Instance);
+        await recovery.ReconcileAsync();
+        Assert.Equal(0, await wallet.GetAccountBalance(456));
+        Assert.Null((await wallet.GetWalletOperationAsync(principalKey)).ReconciledAtUtc);
+
         HooshPayPaymentInfo official;
         await using (var db = databases.Users.CreateDbContext())
         {
@@ -237,6 +319,10 @@ public sealed partial class ConcurrencyTests
         {
             var settlement = scope.ServiceProvider.GetRequiredService<HooshPaySettlementService>();
             Assert.True(await settlement.RecordProviderConfirmationAfterProvisionalAsync(official, "fixture-official"));
+            // No foreground mirror ran between official confirmation and this recovery scan.
+            await recovery.ReconcileAsync();
+            Assert.Equal(100_000, await wallet.GetAccountBalance(456));
+            Assert.NotNull((await wallet.GetWalletOperationAsync(principalKey)).ReconciledAtUtc);
             Assert.Equal(NowPaymentsSettlementStatus.AlreadyAdded,
                 (await settlement.ApplyFinishedPaymentAsync(official, "fixture-official")).Status);
             Assert.Equal(NowPaymentsSettlementStatus.AlreadyAdded,
