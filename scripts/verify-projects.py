@@ -9,9 +9,11 @@ HOST = Path("Adminbot.csproj")
 DOMAIN = Path("src/Adminbot.Domain/Adminbot.Domain.csproj")
 APPLICATION = Path("src/Adminbot.Application/Adminbot.Application.csproj")
 TELEGRAM = Path("src/Adminbot.Telegram/Adminbot.Telegram.csproj")
+INFRASTRUCTURE = Path("src/Adminbot.Infrastructure/Adminbot.Infrastructure.csproj")
 LEGACY_TESTS = Path("Adminbot.Tests/Adminbot.Tests.csproj")
 ALLOWED = {
-    HOST: {APPLICATION, DOMAIN, TELEGRAM},
+    HOST: {APPLICATION, DOMAIN, TELEGRAM, INFRASTRUCTURE},
+    INFRASTRUCTURE: set(),
     TELEGRAM: {APPLICATION},
     APPLICATION: {DOMAIN},
     DOMAIN: set(),
@@ -61,6 +63,11 @@ def verify():
                     pkg["Identity"] not in TELEGRAM_ALLOWED_PACKAGES for pkg in items["PackageReference"]) or any(
                     ref["Identity"] != "Microsoft.NETCore.App" for ref in items["FrameworkReference"])):
                 raise ValueError("Telegram layer may reference only the pinned Telegram.Bot package")
+            if project == INFRASTRUCTURE and (any(
+                    (pkg["Identity"], pkg.get("Version")) != ("Newtonsoft.Json", "13.0.4")
+                    for pkg in items["PackageReference"]) or any(
+                    ref["Identity"] != "Microsoft.NETCore.App" for ref in items["FrameworkReference"])):
+                raise ValueError("XUI adapter may reference only the existing pinned JSON package")
             for reference in items["ProjectReference"]:
                 target = Path(reference["FullPath"]).resolve().relative_to(root)
                 if target not in ALLOWED[project]:

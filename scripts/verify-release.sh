@@ -49,7 +49,8 @@ verify_release() {
     run_bounded 900 dotnet publish Adminbot.csproj -c Release -f net10.0 -r linux-x64 --self-contained false \
       "/p:SourceRevisionId=$sha" -o "$canonical_output/publish" || exit $?
     assert_tutorial_assets "$canonical_output/publish" || exit $?
-    [[ -s "$canonical_output/publish/Adminbot.Domain.dll" && -s "$canonical_output/publish/Adminbot.Application.dll" && -s "$canonical_output/publish/Adminbot.Telegram.dll" ]] \
+    [[ -s "$canonical_output/publish/Adminbot.Domain.dll" && -s "$canonical_output/publish/Adminbot.Application.dll" &&
+       -s "$canonical_output/publish/Adminbot.Telegram.dll" && -s "$canonical_output/publish/Adminbot.Infrastructure.dll" ]] \
       || fail "published host is missing a required layer library."
     run_bounded 180 "$canonical_output/publish/Adminbot" --migration-check || exit $?
     local identity

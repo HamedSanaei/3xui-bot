@@ -45,6 +45,11 @@
   Tenant management checks recorded account origin; external renewal is not ownership. In `TenantCustomerWalletFunding`
   recover committed debit evidence **before** new-spend checks; re-granting a store to a different owner cannot
   fund the old owner's unpaid order. See `StorefrontIdentityTests.cs` and `StorefrontAdmissionTests.cs`.
+- Phase 8: `src/Adminbot.Infrastructure/Xui` owns `XuiTransport` (v3 HTTP, read allowlist, retry and
+  legacy cookie client writes), `XuiWire` (acknowledgements, detail, links and update mapping) and wire contracts.
+  `Services/ApiServicev3.cs` supplies host settings, routes and timing. `Services/ApiService.cs` retains v2 login
+  and lookups. Keep authorization, reservations and reconciliation in the existing workflows.
+  See `XuiPanelContractTests.cs`. Linux publish requires `Adminbot.Infrastructure.dll`.
 
 - Issues #9/#11 connection guide: `ConnectionGuideFlow` renders the shared Android/v2rayNG, iOS/V2Box and Windows/v2rayN
   chooser for owned and tenant home menus, legacy installation entries and new-purchase delivery. The guide opens a
@@ -952,9 +957,8 @@ provider-oriented external I/O (60 s per-attempt timeout x retry budget) and an 
   resolved by `ApiServicev3.ResolveForegroundReadOverallBudget`, clamped to a hard 15 s cap and to a 1 ms floor; expiry
   raises `XuiV3ForegroundReadTimeoutException` and starts no further retry. Foreground call sites: user account list,
   account search, detail reload, renewal target discovery (`Services/XuiV3BotFlowService.cs`). Reminder scans,
-  reconciliation, and recovery workers keep `BackgroundRead`. **Mutation safety is unchanged:** explicit retry modes
-  still win, `NoAutomaticRetry` still performs exactly one POST, and a timeout never makes an ambiguous mutation
-  replayable (a regression test asserts one POST against a transient status).
+  reconciliation, and recovery workers keep `BackgroundRead`. All writes are single-attempt, including legacy
+  `IdempotentMutation` calls. A no-retry hint also restricts foreground reads.
   Previously omitted owned-id, search-proof, preview/confirmation and pre-snapshot readers now use that policy.
   Email direct/fallback reads share one linked lifetime and never fall back after cancellation. My-accounts
   renders its authorized snapshot rather than fetching the complete list twice; each later navigation update stays fresh.
@@ -1394,11 +1398,13 @@ provider-oriented external I/O (60 s per-attempt timeout x retry budget) and an 
   locked in ManualReview. A new operation stores a credential-free pre-mutation snapshot; at least three exact pre-state
   GETs spanning ten minutes may mark it Failed/NotApplied, leave settlement untouched, clear the lock, and allow a fresh
   renewal. Rows without that snapshot can never auto-unlock this way. Recovery never replays or recomputes UpdateClient.
-- XUI v3 API calls use bounded retry/backoff for transient TLS/socket/timeouts and HTTP `408/429/502/503/504/520-527`; retry settings live beside `xuiV3RequestTimeoutSeconds` in `Data/configuration.json`. Read-only and idempotent-mutation endpoints keep that retry policy; every non-idempotent create (`/clients/add`, `/clients/bulkCreate`, inbound add/import, node add, geo-source add, client-group create, API-token create, DB import, backup-to-Telegram) is sent exactly once with `NoAutomaticRetry` because a timeout can hide a committed side effect. The current transport creates/disposes one handler per attempt, sends exact HTTP/1.1 with `Connection: close`, and therefore never reuses a failed TLS connection. Private error diagnostics record request/response-version availability, reuse/handler policy, retry mode, and a sanitized bad-record-MAC classifier; a mutation failure is still never replayed.
+- XUI v3 retries transient TLS/socket/timeouts and HTTP `408/429/502/503/504/520-527` only on reads.
+  Each attempt uses a new handler, exact HTTP/1.1 and `Connection: close`. Writes never follow redirects.
 - XUI v3 account creation treats generated email as the idempotency key. `addClient` is never replayed: if the add or the follow-up client/link read fails ambiguously, the bot re-reads the panel by email and returns the recovered panel UUID/subId when the account exists instead of creating a duplicate.
 - XUI v3 failures must never expose panel URLs, root paths, endpoints, responses, tokens, or cookies in Telegram.
-  `XuiV3ApiException.Message` is redacted and `XuiV3UserSafeError` owns fixed user-facing creation errors; complete
-  endpoint diagnostics are restricted to the private daily error file.
+  The adapter discards provider bodies and paths from exceptions and diagnostics. Only fixed message categories,
+  HTTP status, retry counters and transport flags leave the boundary. Preserve the exact absence check and
+  the three validation suffixes. A duplicate hint permits a read only.
 - XUI v3 link changes use a durable users.db saga shared by owned and tenant bots. The first `ach/asch` click only
   creates a ten-minute confirmation; an atomic callback claim, filtered unique `PanelKey + ClientId` index, and
   renewable lease ensure only one processor can rename a physical client. Snapshot and replacement email/UUID/subId

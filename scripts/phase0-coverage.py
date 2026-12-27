@@ -86,7 +86,7 @@ def main():
     if args.with_core:
         required.add("Adminbot.Application.dll")
     # Coverlet can omit an assembly containing only enums because there are no executable probes.
-    permitted = required | {"Adminbot.Domain.dll", "Adminbot.Telegram.dll"} if args.with_core else required
+    permitted = required | {"Adminbot.Domain.dll", "Adminbot.Telegram.dll", "Adminbot.Infrastructure.dll"} if args.with_core else required
     if not required <= set(modules) <= permitted:
         parser.error("Coverage modules do not match the requested scope")
     groups = measure(modules["Adminbot.dll"])

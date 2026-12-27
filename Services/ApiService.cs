@@ -5,29 +5,32 @@ using System.Net.Http;
 using System.Net.Http.Json;
 using System.Threading.Tasks;
 using Adminbot.Domain;
+using Adminbot.Infrastructure.Xui;
 using Adminbot.Utils;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Query;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
-
+/// <summary>Bridges legacy cookie login, authorized panel operations and bot-scoped delivery state.</summary>
+/// <remarks>Credentials, panel responses and URLs must never be logged. Client writes have one attempt.</remarks>
 public class ApiService
 {
     /// <summary>
     /// Logs a non-fatal legacy panel login failure without throwing into Telegram update handlers.
     /// </summary>
-    /// <param name="message">Short diagnostic message describing the failed login step.</param>
+    /// <param name="message">Fixed failure label or numeric status only. Never include a URL, cookie or provider text.</param>
     /// <param name="exception">Optional exception raised by URL parsing, HTTP, cookie parsing, or database access.</param>
     /// <remarks>
     /// The legacy account-creation flow treats a null cookie as a recoverable login failure. Logging here is
     /// intentionally console-based because this static service does not own an <c>ILogger</c> instance.
     /// </remarks>
+    /// <example><code>LogLoginCookieFailure("Missing session cookie.");</code></example>
     private static void LogLoginCookieFailure(string message, Exception exception = null)
     {
         Console.WriteLine(exception == null
             ? $"[ApiService] Login cookie failure: {message}"
-            : $"[ApiService] Login cookie failure: {message}. {exception.GetType().Name}: {exception.Message}");
+            : $"[ApiService] Login cookie failure: {message}. {exception.GetType().Name}");
     }
 
     /// <summary>
@@ -60,7 +63,7 @@ public class ApiService
     /// <returns><c>true</c> when login can be attempted; otherwise <c>false</c>.</returns>
     /// <remarks>
     /// Invalid configuration is handled as a login failure instead of an exception so Telegram account creation
-    /// can return a normal failure message to the user.
+    /// can return a normal failure message to the user. Diagnostics never copy the configured URL.
     /// </remarks>
     private static bool TryValidateLoginServer(ServerInfo serverInfo, out Uri baseUri)
     {
@@ -80,7 +83,7 @@ public class ApiService
         if (!Uri.TryCreate(serverInfo.Url.TrimEnd('/'), UriKind.Absolute, out baseUri) ||
             (baseUri.Scheme != Uri.UriSchemeHttp && baseUri.Scheme != Uri.UriSchemeHttps))
         {
-            LogLoginCookieFailure($"ServerInfo.Url is invalid: {serverInfo.Url}");
+            LogLoginCookieFailure("Invalid panel address.");
             baseUri = null;
             return false;
         }
@@ -106,8 +109,9 @@ public class ApiService
     /// TLS negotiation is delegated to <see cref="HttpClient" /> and the operating system so obsolete global
     /// <see cref="ServicePointManager" /> settings cannot weaken or misrepresent the connection policy.
     /// Only the actual awaited login HTTP boundary is attributed to xui_read; local cookie persistence is excluded.
-    /// Telemetry never retains server URLs, cookies, credentials, or provider response data.
+    /// The login POST never follows redirects. Only fixed labels and numeric HTTP statuses are logged.
     /// </remarks>
+    /// <example><code>var cookie = await LoginAndGetSessionCookie(server);</code></example>
     public static async Task<string> LoginAndGetSessionCookie(ServerInfo serverInfo)
 
     {
@@ -116,7 +120,7 @@ public class ApiService
             if (!TryValidateLoginServer(serverInfo, out var baseUri))
                 return null;
 
-            using HttpClient httpClient = new HttpClient();
+            using var httpClient = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
             string username = serverInfo.Username;
             string password = serverInfo.Password;
             string apiUrl = baseUri.ToString().TrimEnd('/');
@@ -165,13 +169,13 @@ public class ApiService
                     }
                     else
                     {
-                        LogLoginCookieFailure($"Login response did not include Set-Cookie. Url={apiUrl}");
+                        LogLoginCookieFailure("Login response did not include Set-Cookie.");
                         return null;
                     }
 
                     if (string.IsNullOrWhiteSpace(completeSessionCookie))
                     {
-                        LogLoginCookieFailure($"Login Set-Cookie did not include session or 3x-ui cookie. Url={apiUrl}");
+                        LogLoginCookieFailure("Login response did not include a session cookie.");
                         return null;
                     }
 
@@ -180,7 +184,7 @@ public class ApiService
                     var purecookie = GetSessionCookie(completeSessionCookie);
                     if (string.IsNullOrWhiteSpace(purecookie))
                     {
-                        LogLoginCookieFailure($"Extracted session cookie is empty. Url={apiUrl}");
+                        LogLoginCookieFailure("Extracted session cookie is empty.");
                         return null;
                     }
 
@@ -202,7 +206,7 @@ public class ApiService
                 else
                 {
                     // Handle the case where the request was not successful
-                    LogLoginCookieFailure($"Login HTTP failed. Url={apiUrl}, Status={response.StatusCode}, Reason={response.ReasonPhrase}");
+                    LogLoginCookieFailure($"Login HTTP status {(int)response.StatusCode}.");
                 }
             }
             return GetSessionCookie(completeSessionCookie);
@@ -309,31 +313,16 @@ public class ApiService
     /// <returns>True for proven creation and saved state; false for a handled panel/HTTP failure.</returns>
     /// <remarks>Panel I/O is outside SQLite writes. VMess templates are copied before customer-specific mutation.
     /// Legacy HTTP uses its request timeout; interrupted scheduler executions must be reviewed, never replayed wholesale.
-    /// Only the actual awaited HTTP/response parsing boundary is attributed to xui_write; subsequent state persistence is excluded and credentials are never telemetry.</remarks>
+    /// Only the actual awaited HTTP/response parsing boundary is attributed to xui_write; subsequent state persistence is excluded and credentials are never telemetry.
+    /// The adapter never follows redirects or retries a write. Reconcile uncertain outcomes by reading the panel.</remarks>
+    /// <exception cref="XuiV3ApiException">Malformed acknowledgement. Do not resubmit the change.</exception>
+    /// <exception cref="OperationCanceledException">The request timed out before acknowledgement.</exception>
+    /// <example><code>var applied = await CreateUserAccount(accountDto);</code></example>
     public static async Task<bool> CreateUserAccount(AccountDto accountDto)
     {
         string sessionCookie = accountDto.SessionCookie;
         string selectedCountry = accountDto.SelectedCountry;
         string selectedPeriod = accountDto.SelectedPeriod;
-
-        // Create an HttpClientHandler
-        var handler = new HttpClientHandler();
-
-        // Create a CookieContainer and add your cookie
-        var cookieContainer = new CookieContainer();
-
-        // var xff = "MTcxODIxMTY2OXxEWDhFQVFMX2dBQUJFQUVRQUFCMV80QUFBUVp6ZEhKcGJtY01EQUFLVEU5SFNVNWZWVk5GVWhoNExYVnBMMlJoZEdGaVlYTmxMMjF2WkdWc0xsVnpaWExfZ1FNQkFRUlZjMlZ5QWYtQ0FBRUVBUUpKWkFFRUFBRUlWWE5sY201aGJXVUJEQUFCQ0ZCaGMzTjNiM0prQVF3QUFRdE1iMmRwYmxObFkzSmxkQUVNQUFBQUd2LUNGd0VDQVFkaGJXbHljMkZ1QVFsNlpXUmlZWHBwT0RnQXzzRIGYIgPo8voWj8dpPkOlMdk5tAmN8SxAzg0YmKHqWg==";
-        // cookieContainer.Add(new Uri(accountDto.ServerInfo.Url), new Cookie("session", xff));
-        cookieContainer.Add(new Uri(accountDto.ServerInfo.Url), new Cookie("session", accountDto.SessionCookie));
-        cookieContainer.Add(new Uri(accountDto.ServerInfo.Url), new Cookie("3x-ui", accountDto.SessionCookie));
-
-        // Assign the CookieContainer to the handler
-        handler.CookieContainer = cookieContainer;
-
-        // Create the HttpClient with the custom handler
-        using var httpClient = new HttpClient(handler);
-
-        // Now you can use the httpClient to make requests with the specified cookie
 
         // Create the request body
         var inboundId = accountDto.ServerInfo.Inbounds.FirstOrDefault(i => i.Type == accountDto.AccType);
@@ -365,17 +354,11 @@ public class ApiService
         {
             // Send the POST request with the JSON body
             using var latency = TelegramUpdateLatencyScope.Current?.Measure(TelegramUpdateStage.XuiMutation) ?? default;
-            HttpResponseMessage response = await httpClient.PostAsJsonAsync(apiUrl, requestBody);
-            string responseBody = await response.Content.ReadAsStringAsync();
-            AddClientResult result = JsonConvert.DeserializeObject<AddClientResult>(responseBody);
+            var applied = await XuiTransport.PostLegacyClientAsync(apiUrl, sessionCookie, requestBody);
             latency.Dispose();
-
-
-            // Check if the request was successful
-            if (response.IsSuccessStatusCode && result.Success)
+            if (applied)
             {
-                // Account created successfully
-                // Read and print the response content
+                // Only acknowledged creation can update the active bot's private delivery state.
                 if (accountDto.AccType == "tunnel")
                 {
 
@@ -383,7 +366,6 @@ public class ApiService
                     configLink.Ps += client.Email;
                     configLink.Id = client.Id;
 
-                    //Console.WriteLine(responseBody);
                     var _userStateStore = UserStateStore.ForConfiguredDatabase();
 
                     await _userStateStore.SaveUserStatus(new User { Id = accountDto.TelegramUserId, ConfigLink = configLink.ToVMessLink(), Email = client.Email, SubLink = accountDto.ServerInfo.SubLinkUrl + client.Email });
@@ -404,15 +386,13 @@ public class ApiService
             }
             else
             {
-                Console.WriteLine($"Error: {response.StatusCode} - {response.ReasonPhrase}");
-                Console.WriteLine($"Server Message:  isSuccessful:{result.Success} - {result.Msg}");
+                Console.WriteLine("[ApiService] Client change was not acknowledged.");
                 return false;
             }
         }
-        catch (HttpRequestException ex)
+        catch (HttpRequestException)
         {
-            Console.WriteLine($"HttpRequestException: {ex.Message}");
-
+            Console.WriteLine("[ApiService] Client change outcome unknown.");
         }
         return false;
     }
@@ -420,28 +400,16 @@ public class ApiService
     /// <summary>Updates a legacy v2 account and stores the resulting delivery state for the active bot.</summary>
     /// <param name="accountDto">Required private panel request, current client, and Telegram owner; do not log cookies or links.</param>
     /// <returns>True when the panel update and state persistence succeed; false for handled transport failures.</returns>
-    /// <remarks>Uses a private VMess template copy and short factory-backed state writes after HTTP completes. Only awaited HTTP/response parsing is attributed to xui_write, not the subsequent state writes; no account or credential metadata is recorded.</remarks>
+    /// <remarks>Uses a private VMess template copy and short factory-backed state writes after HTTP completes. Only awaited HTTP/response parsing is attributed to xui_write, not the subsequent state writes; no account or credential metadata is recorded.
+    /// The adapter never follows redirects or retries a write. Reconcile uncertain outcomes by reading the panel.</remarks>
+    /// <exception cref="XuiV3ApiException">Malformed acknowledgement. Do not resubmit the change.</exception>
+    /// <exception cref="OperationCanceledException">The request timed out before acknowledgement.</exception>
+    /// <example><code>var applied = await UpdateUserAccount(accountDto);</code></example>
     public static async Task<bool> UpdateUserAccount(AccountDtoUpdate accountDto)
     {
         string sessionCookie = accountDto.SessionCookie;
         string selectedCountry = accountDto.SelectedCountry;
         string selectedPeriod = accountDto.SelectedPeriod;
-
-        // Create an HttpClientHandler
-        var handler = new HttpClientHandler();
-
-        // Create a CookieContainer and add your cookie
-        var cookieContainer = new CookieContainer();
-        cookieContainer.Add(new Uri(accountDto.ServerInfo.Url), new Cookie("session", accountDto.SessionCookie));
-        cookieContainer.Add(new Uri(accountDto.ServerInfo.Url), new Cookie("3x-ui", accountDto.SessionCookie));
-
-        // Assign the CookieContainer to the handler
-        handler.CookieContainer = cookieContainer;
-
-        // Create the HttpClient with the custom handler
-        using var httpClient = new HttpClient(handler);
-
-        // Now you can use the httpClient to make requests with the specified cookie
 
         // Create the request body
         var inboundId = accountDto.ServerInfo.Inbounds.FirstOrDefault(i => i.Type == accountDto.AccType);
@@ -462,17 +430,11 @@ public class ApiService
         {
             // Send the POST request with the JSON body
             using var latency = TelegramUpdateLatencyScope.Current?.Measure(TelegramUpdateStage.XuiMutation) ?? default;
-            HttpResponseMessage response = await httpClient.PostAsJsonAsync(apiUrl, requestBody);
-            string responseBody = await response.Content.ReadAsStringAsync();
-            AddClientResult result = JsonConvert.DeserializeObject<AddClientResult>(responseBody);
+            var applied = await XuiTransport.PostLegacyClientAsync(apiUrl, sessionCookie, requestBody);
             latency.Dispose();
-
-
-            // Check if the request was successful
-            if (response.IsSuccessStatusCode && result.Success)
+            if (applied)
             {
-                // Account created successfully
-                // Read and print the response content
+                // Preserve the existing delivery format only after the panel acknowledges the update.
                 if (accountDto.AccType == "tunnel")
                 {
 
@@ -480,7 +442,6 @@ public class ApiService
                     configLink.Ps += client.Email;
                     configLink.Id = client.Id;
 
-                    //Console.WriteLine(responseBody);
                     var _userStateStore = UserStateStore.ForConfiguredDatabase();
 
                     await _userStateStore.SaveUserStatus(new User { Id = accountDto.TelegramUserId, SubLink = accountDto.ServerInfo.SubLinkUrl + client.Email, ConfigLink = configLink.ToVMessLink(), Email = client.Email });
@@ -507,19 +468,23 @@ public class ApiService
             }
             else
             {
-                Console.WriteLine($"Error: {response.StatusCode} - {response.ReasonPhrase}");
-                Console.WriteLine($"Server Message:  isSuccessful:{result.Success} - {result.Msg}");
+                Console.WriteLine("[ApiService] Client change was not acknowledged.");
                 return false;
             }
         }
-        catch (HttpRequestException ex)
+        catch (HttpRequestException)
         {
-            Console.WriteLine($"HttpRequestException: {ex.Message}");
-
+            Console.WriteLine("[ApiService] Client change outcome unknown.");
         }
         return false;
     }
 
+    /// <summary>Extracts the legacy cache expiry without logging any part of the cookie.</summary>
+    /// <param name="cookie">Required private Set-Cookie value returned by the selected panel.</param>
+    /// <param name="expirationDate">Six-hour estimate for 3x-ui, parsed expiry or UTC fallback for Expires, otherwise MinValue.</param>
+    /// <returns>True only for the existing 3x-ui shortcut. Other formats still populate the output when possible.</returns>
+    /// <remarks>The cache uses the output even when the legacy return flag is false.</remarks>
+    /// <example><code>TryExtractExpirationDate(header, out var expires);</code></example>
     private static bool TryExtractExpirationDate(string cookie, out DateTimeOffset expirationDate)
     {
         expirationDate = DateTimeOffset.MinValue; // Default value if extraction fails
@@ -537,12 +502,6 @@ public class ApiService
 
             var expirationDateString2 = cookie.Substring(expirationDateIndex + "Expires=".Length).Trim();
 
-            Console.WriteLine("=================================");
-            Console.WriteLine("This is expirationDateString :");
-            Console.WriteLine(expirationDateString2);
-            Console.WriteLine("=================================");
-
-
             string dateString = expirationDateString2;
 
             string[] dateParts = dateString.Split(';');
@@ -557,7 +516,6 @@ public class ApiService
             if (DateTimeOffset.TryParseExact(expirationDateString, "ddd, dd MMM yyyy HH:mm:ss 'GMT'", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out expirationDateeee))
             {
                 // Successfully parsed, use the expirationDate
-                Console.WriteLine($"Expiration Date: {expirationDateeee}");
                 expirationDate = expirationDateeee;
             }
             else
@@ -989,7 +947,11 @@ public class ApiService
     /// <param name="telegramUserId">Existing global account owner checked before the panel mutation.</param>
     /// <param name="enable">Existing requested activation state, passed unchanged.</param>
     /// <returns>True for the original proven panel success; false for existing lookup, ownership, or handled transport failure.</returns>
-    /// <remarks>Only awaited mutation HTTP/response parsing is attributed to xui_write. No ownership, financial, activation, retry, or timeout behavior changes.</remarks>
+    /// <remarks>Only the awaited panel call is attributed to xui_write. This does not change ownership or balances.
+    /// The adapter never follows redirects or retries a write. Reconcile uncertain outcomes by reading the panel.</remarks>
+    /// <exception cref="XuiV3ApiException">Malformed acknowledgement. Do not resubmit the change.</exception>
+    /// <exception cref="OperationCanceledException">The request timed out before acknowledgement.</exception>
+    /// <example><code>var applied = await AccountActivating(email, telegramUserId, enable);</code></example>
     internal static async Task<bool> AccountActivating(string email, long telegramUserId, bool enable)
     {
         var res = await FetchClientByEmail(email, telegramUserId);
@@ -1013,24 +975,6 @@ public class ApiService
         var sessionCookie = await LoginAndGetSessionCookie(serverInfo);
         // if (sessionCookie == null) throw new Exception("Error in login and get session cookie");
         if (sessionCookie == null) return false;
-
-
-        // Create an HttpClientHandler
-        var handler = new HttpClientHandler();
-
-        // Create a CookieContainer and add your cookie
-        var cookieContainer = new CookieContainer();
-        cookieContainer.Add(new Uri(serverInfo.Url), new Cookie("session", sessionCookie));
-        cookieContainer.Add(new Uri(serverInfo.Url), new Cookie("3x-ui", sessionCookie));
-
-        // Assign the CookieContainer to the handler
-        handler.CookieContainer = cookieContainer;
-
-        // Create the HttpClient with the custom handler
-        using var httpClient = new HttpClient(handler);
-
-        // Now you can use the httpClient to make requests with the specified cookie
-
         // Create the request body
         var inboundId = serverInfo.Inbounds.FirstOrDefault(i => i.Type == "tunnel");
         if (inboundId == null) return false;
@@ -1049,41 +993,14 @@ public class ApiService
         {
             // Send the POST request with the JSON body
             using var latency = TelegramUpdateLatencyScope.Current?.Measure(TelegramUpdateStage.XuiMutation) ?? default;
-            HttpResponseMessage response = await httpClient.PostAsJsonAsync(apiUrl, requestBody);
-            string responseBody = await response.Content.ReadAsStringAsync();
-            AddClientResult result = JsonConvert.DeserializeObject<AddClientResult>(responseBody);
+            var applied = await XuiTransport.PostLegacyClientAsync(apiUrl, sessionCookie, requestBody);
             latency.Dispose();
-
-
-            // Check if the request was successful
-            if (response.IsSuccessStatusCode && result.Success)
-            {
-                // Account created successfully
-                // Read and print the response content
-
-                // var configLink = serverInfo.VmessTemplate;
-                // configLink.Ps += client.Email;
-                // configLink.Id = client.Id;
-
-                // //Console.WriteLine(responseBody);
-                // UserDbContext _userDbContext = new UserDbContext();
-
-                // await _userStateStore.SaveUserStatus(new User { Id = telegramUserId, SubLink = accountDto.ServerInfo.SubLinkUrl + client.Email, ConfigLink = configLink.ToVMessLink(), Email = client.Email });
-                // await _userDbContext.SaveChangesAsync();
-                return true;
-
-            }
-            else
-            {
-                Console.WriteLine($"Error: {response.StatusCode} - {response.ReasonPhrase}");
-                Console.WriteLine($"Server Message:  isSuccessful:{result.Success} - {result.Msg}");
-                return false;
-            }
+            if (!applied) Console.WriteLine("[ApiService] Client change was not acknowledged.");
+            return applied;
         }
-        catch (HttpRequestException ex)
+        catch (HttpRequestException)
         {
-            Console.WriteLine($"HttpRequestException: {ex.Message}");
-
+            Console.WriteLine("[ApiService] Client change outcome unknown.");
         }
         return false;
     }

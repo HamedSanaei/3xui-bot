@@ -1,9 +1,7 @@
-using System.Net;
-using System.Net.Http.Headers;
-using System.Net.Sockets;
 using System.Text;
 using Adminbot.Domain;
 using Adminbot.Domain.Logging;
+using Adminbot.Infrastructure.Xui;
 using Adminbot.Utils;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
@@ -11,116 +9,15 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
 /// <summary>
-/// Selects retry semantics for one XUI v3 HTTP request.
-/// </summary>
-public enum XuiV3RequestRetryMode
-{
-    /// <summary>Retry transient failures because the request only reads panel state and has no side effect.</summary>
-    ReadOnly,
-
-    /// <summary>Retry only when the caller guarantees that replaying the same mutation is provider-idempotent.</summary>
-    IdempotentMutation,
-
-    /// <summary>Send exactly once because a timeout may hide a committed non-idempotent panel mutation.</summary>
-    NoAutomaticRetry
-}
-
-/// <summary>
-/// Classifies one XUI v3 logical operation so the transport can decide whether an interactive Telegram lane needs a
-/// bounded overall wall-clock budget in addition to the provider-oriented per-attempt timeout and retry policy.
-/// </summary>
-/// <remarks>
-/// <para>
-/// <see cref="ForegroundRead"/> designates user-facing read-only panel operations where the Telegram user is waiting
-/// (account lists, account search, account detail reloads, navigation reads, safe renewal target discovery before any
-/// mutation). Such requests receive ONE overall wall-clock budget that spans every attempt, every backoff delay, and
-/// response reading. When the budget expires no further retry starts and the request fails with a typed
-/// <see cref="XuiV3ForegroundReadTimeoutException"/> so the caller can release the Telegram lane with a short retry
-/// message.
-/// </para>
-/// <para>
-/// <see cref="BackgroundRead"/> is the default for ordinary read-only calls (expiry/reminder scans, reconciliation,
-/// recovery workers, maintenance). Those keep the existing provider-oriented timeout and transient retry budget
-/// because a background lane is not waiting interactively.
-/// </para>
-/// <para>
-/// <see cref="IdempotentMutation"/> and <see cref="NoAutomaticRetryMutation"/> document mutation callers. Neither
-/// receives this foreground-read budget or makes a non-idempotent mutation retryable. Durable creation may opt into
-/// the separate <see cref="XuiV3CreateAccountOptions.ForegroundNetworkBudget"/> lifetime; its POST still has exactly
-/// one attempt and any unresolved expiry remains non-replayable.
-/// </para>
-/// </remarks>
-public enum XuiV3RequestExecutionPolicy
-{
-    /// <summary>
-    /// Read-only background/recovery call with the provider-oriented timeout and transient retry policy unchanged.
-    /// </summary>
-    BackgroundRead,
-
-    /// <summary>
-    /// Read-only user-facing call bounded by one overall wall-clock budget across all attempts and backoff.
-    /// </summary>
-    ForegroundRead,
-
-    /// <summary>
-    /// Mutating call that may retry only when replaying the same mutation is provider-idempotent.
-    /// </summary>
-    IdempotentMutation,
-
-    /// <summary>
-    /// Mutating call sent exactly once because a timeout may hide a committed non-idempotent panel mutation.
-    /// </summary>
-    NoAutomaticRetryMutation
-}
-
-/// <summary>
-/// Raised when a <see cref="XuiV3RequestExecutionPolicy.ForegroundRead"/> XUI v3 logical request exhausts its overall
-/// wall-clock budget before a successful response. The Telegram lane is released when this escapes to the handler.
-/// </summary>
-/// <remarks>
-/// This type extends <see cref="TimeoutException"/> so generic Telegram handlers classify it as an external timeout
-/// and show a user-safe retry message. It deliberately carries no panel URL, token, endpoint, response body, or stack
-/// details, so rendering this exception to Telegram can never leak provider secrets.
-/// </remarks>
-public sealed class XuiV3ForegroundReadTimeoutException : TimeoutException
-{
-    /// <summary>
-    /// Creates the typed foreground timeout with the overall budget that expired.
-    /// </summary>
-    /// <param name="budget">
-    /// The overall wall-clock budget in effect for the read. Exposed only as a duration, never as a panel secret.
-    /// </param>
-    public XuiV3ForegroundReadTimeoutException(TimeSpan budget)
-        : base($"XUI v3 foreground read exceeded its overall {budget.TotalSeconds:0} second budget.")
-    {
-        Budget = budget;
-    }
-
-    /// <summary>Gets the overall wall-clock budget that expired for this foreground read.</summary>
-    public TimeSpan Budget { get; }
-}
-
-/// <summary>
 /// Provides authenticated XUI v3 panel operations and normalized bot-facing account results.
 /// </summary>
 /// <remarks>
 /// Public API methods receive server credentials from trusted runtime configuration. Panel URLs, bearer tokens,
-/// request paths containing email/SubId, response bodies, and returned proxy configurations are sensitive. Callers
-/// that deliver configurations must opt out of identifier-bearing retry logs and must never expose these values in
-/// Telegram callbacks or customer-visible logs.
+/// request paths containing email/SubId, response bodies, and returned proxy configurations are sensitive.
+/// The adapter excludes them from diagnostics. Never forward them to Telegram callbacks or logs.
 /// </remarks>
 public class ApiServicev3
 {
-    private const int DefaultXuiV3TimeoutSeconds = 60;
-    private const int DefaultXuiV3TransientRetryCount = 3;
-    private const int DefaultXuiV3TransientRetryBaseDelayMs = 1500;
-    private const int DefaultXuiV3TransientRetryMaxDelayMs = 12000;
-
-    private static readonly JsonSerializerSettings JsonSettings = new JsonSerializerSettings
-    {
-        NullValueHandling = NullValueHandling.Ignore
-    };
-
     /// <summary>
     /// Recommended overall wall-clock budget for one foreground XUI v3 read. The whole logical request — every
     /// attempt, all backoff, and response reading — must finish inside this window. Production default: 12 seconds.
@@ -326,7 +223,9 @@ public class ApiServicev3
     /// <param name="cancellationToken">Caller cancellation; it is not cancelled merely because the local network budget expires.</param>
     /// <param name="networkCancellationToken">One cooperative deadline shared by POST, read-back and optional links; never used to discard authoritative local proof.</param>
     /// <returns>Verified creation or a safe ambiguous/failed result; callers must not blindly retry creation.</returns>
-    /// <remarks>NoAutomaticRetry remains the addClient transport boundary. Expired network work is awaited before returning; only GETs resolve uncertainty and positive proof survives optional read failures.</remarks>
+    /// <remarks>NoAutomaticRetry remains the addClient transport boundary. Expired network work is awaited before returning.
+    /// Only GETs resolve uncertainty. A duplicate hint from either HTTP or JSON never proves application.
+    /// Existing durable claims and positive proof survive optional read failures.</remarks>
     /// <example><code>var result = await CreateUserAccountCoreAsync(request, configuration, options, reservedClient, callerToken, networkToken);</code></example>
     /// <exception cref="OperationCanceledException">The caller cancels; durable uncertainty is preserved by the outer wrapper.</exception>
     private static async Task<XuiV3AccountCreationResult> CreateUserAccountCoreAsync(
@@ -367,7 +266,7 @@ public class ApiServicev3
 
             return recovered ?? BuildTransientCreationFailure(configuration, client.Email, ex);
         }
-        catch (XuiV3ApiException ex) when (CouldIndicateExistingClient(ex))
+        catch (XuiV3ApiException ex) when (ex.PossibleDuplicate)
         {
             var recovered = await TryRecoverCreatedClientAsync(
                 accountDto,
@@ -393,7 +292,7 @@ public class ApiServicev3
             // messages (including duplicate and internal errors) are not proof that no partial commit occurred.
             if (IsDefinitiveCreationRejection(response.Msg) && options.OperationStore != null && !string.IsNullOrWhiteSpace(options.OperationKey))
                 await options.OperationStore.MarkFailureAsync(options.OperationKey, XuiV3CreationOutcome.DefinitiveRejected, cancellationToken);
-            if (CouldIndicateExistingClient(response.Msg))
+            if (response.PossibleDuplicate)
             {
                 var recovered = await TryRecoverCreatedClientAsync(
                     accountDto,
@@ -806,50 +705,13 @@ public class ApiServicev3
         };
     }
 
-    /// <summary>
-    /// Checks whether an add-client response may mean the previous ambiguous attempt already created the same email.
-    /// </summary>
-    /// <param name="exception">XUI v3 API exception thrown by the add-client endpoint.</param>
-    /// <returns>
-    /// <c>true</c> when the response status/body looks like a duplicate-client response that should be verified by
-    /// reading the client by email; otherwise <c>false</c>.
-    /// </returns>
-    /// <remarks>
-    /// This is not a retry rule. It is an idempotency guard used only after add-client returns an existing-client style
-    /// response, which can happen when a previous transport failure hid a successful server-side creation.
-    /// </remarks>
-    private static bool CouldIndicateExistingClient(XuiV3ApiException exception)
-    {
-        if (exception == null)
-            return false;
-
-        return exception.StatusCode == 409 || CouldIndicateExistingClient(exception.ResponseBody);
-    }
-
-    /// <summary>
-    /// Checks whether a panel message appears to describe an already existing client/email.
-    /// </summary>
-    /// <param name="message">Response message or body returned by 3x-ui.</param>
-    /// <returns><c>true</c> when the message contains common duplicate-client wording; otherwise <c>false</c>.</returns>
-    private static bool CouldIndicateExistingClient(string message)
-    {
-        if (string.IsNullOrWhiteSpace(message))
-            return false;
-
-        return message.Contains("already", StringComparison.OrdinalIgnoreCase) ||
-               message.Contains("exist", StringComparison.OrdinalIgnoreCase) ||
-               message.Contains("duplicate", StringComparison.OrdinalIgnoreCase) ||
-               message.Contains("重复", StringComparison.OrdinalIgnoreCase) ||
-               message.Contains("تکراری", StringComparison.OrdinalIgnoreCase);
-    }
 
     /// <summary>Recognizes only explicit pre-mutation validation failures, never duplicate or arbitrary API failure text.</summary>
     /// <param name="message">Private provider response used only for classification; never logged.</param>
     /// <returns>True for the narrowly supported validation responses; all unrecognized errors stay ambiguous.</returns>
     /// <remarks>Transport status alone, absence, timeout and elapsed time are never proof of rejection.</remarks>
-    internal static bool IsDefinitiveCreationRejection(string message) => message != null && new[] { "empty payload", "client email is required", "at least one inbound is required" }
-            .Any(validation => message.Trim().Equals(validation, StringComparison.Ordinal)
-                || message.Trim().EndsWith(": " + validation, StringComparison.Ordinal));
+    /// <example><code>var rejected = !response.Success &amp;&amp; IsDefinitiveCreationRejection(response.Msg);</code></example>
+    internal static bool IsDefinitiveCreationRejection(string message) => XuiWire.CreationRejection(message) != null;
 
     /// <summary>Verifies recovered identity without treating an unrelated same-email client as this creation.</summary>
     /// <param name="reserved">Required private identity persisted before POST.</param>
@@ -1046,7 +908,7 @@ public class ApiServicev3
     /// </param>
     /// <param name="cancellationToken">Token that cancels the authenticated detail request and permitted retry delay.</param>
     /// <param name="suppressIdentifierBearingRetryLogs">
-    /// <c>true</c> to issue one GET attempt without shared retry diagnostics because the URI contains a private email;
+    /// <c>true</c> to issue one GET attempt even when transient read retries are configured.
     /// <c>false</c> to retain the existing bounded read-only retries for established callers.
     /// </param>
     /// <returns>
@@ -1089,102 +951,10 @@ public class ApiServicev3
                 ? XuiV3RequestRetryMode.NoAutomaticRetry
                 : XuiV3RequestRetryMode.ReadOnly);
 
-        return NormalizeClientDetailResponse(response);
-    }
-
-    /// <summary>
-    /// Normalizes direct and nested 3x-ui client-detail envelopes into one detached client snapshot.
-    /// </summary>
-    /// <param name="response">
-    /// Authenticated response returned by <c>GET /panel/api/clients/get/{email}</c>. Its object may be either the
-    /// client itself or a wrapper containing <c>client</c> plus top-level <c>inboundIds</c>. The response can contain
-    /// UUID, SubId, comment, and other private account data and must never be logged or exposed directly.
-    /// </param>
-    /// <returns>
-    /// A new response envelope whose object is the normalized client. An unsuccessful panel envelope stays
-    /// unsuccessful. A successful but malformed payload becomes an unsuccessful, identifier-free result with no
-    /// client so callers fail closed instead of comparing an empty object with an authorized list row.
-    /// </returns>
-    /// <remarks>
-    /// Current 3x-ui releases return <c>obj.client</c> and keep inbound membership in <c>obj.inboundIds</c>, while
-    /// older compatible deployments may return the client directly in <c>obj</c>. This method performs no HTTP call,
-    /// panel mutation, persistence, wallet operation, tenant operation, or logging. Numeric id, email, UUID, and SubId
-    /// are not synthesized; downstream identity checks remain authoritative. Local JSON conversion is timed as
-    /// xui_response_parse separately from HTTP, without recording any response content.
-    /// </remarks>
-    /// <example>
-    /// <code>
-    /// var normalized = NormalizeClientDetailResponse(rawResponse);
-    /// if (normalized.Success)
-    ///     use(normalized.Obj);
-    /// </code>
-    /// </example>
-    internal static XuiV3ApiResponse<XuiV3Client> NormalizeClientDetailResponse(
-        XuiV3ApiResponse<JToken> response)
-    {
         using var parsing = TelegramUpdateLatencyScope.Current?.Measure(TelegramUpdateStage.XuiResponseParsing) ?? default;
-        if (response?.Success != true)
-        {
-            return new XuiV3ApiResponse<XuiV3Client>
-            {
-                Success = false,
-                Msg = response?.Msg
-            };
-        }
-
-        var payload = response.Obj;
-        XuiV3Client client = null;
-        try
-        {
-            if (payload is JObject wrapper &&
-                wrapper.GetValue("client", StringComparison.OrdinalIgnoreCase) is JObject nestedClient)
-            {
-                client = nestedClient.ToObject<XuiV3Client>();
-                if (client != null &&
-                    wrapper.GetValue("inboundIds", StringComparison.OrdinalIgnoreCase) is JArray inboundIds)
-                {
-                    client.InboundIds = inboundIds
-                        .Values<int>()
-                        .Where(id => id > 0)
-                        .Distinct()
-                        .ToList();
-                }
-
-                if (client != null &&
-                    client.Traffic == null &&
-                    wrapper.GetValue("traffic", StringComparison.OrdinalIgnoreCase) is JObject traffic)
-                {
-                    client.Traffic = traffic.ToObject<XuiV3ClientTraffic>();
-                }
-            }
-            else if (payload != null && payload.Type is not JTokenType.Null and not JTokenType.Undefined)
-            {
-                client = payload.ToObject<XuiV3Client>();
-            }
-        }
-        catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException or FormatException or OverflowException)
-        {
-            // Parsing failures are intentionally collapsed into the identifier-free malformed result below. Raw panel
-            // payloads and embedded client credentials must never appear in operational or Telegram logs.
-            client = null;
-        }
-
-        if (client == null || string.IsNullOrWhiteSpace(client.Email))
-        {
-            return new XuiV3ApiResponse<XuiV3Client>
-            {
-                Success = false,
-                Msg = "Client detail response did not contain a client identity."
-            };
-        }
-
-        return new XuiV3ApiResponse<XuiV3Client>
-        {
-            Success = true,
-            Msg = response.Msg,
-            Obj = client
-        };
+        return XuiWire.NormalizeClientDetailResponse(response);
     }
+
 
     /// <summary>
     /// POST /panel/api/clients/add. Creates a client and attaches it to one or more inbounds.
@@ -1260,8 +1030,7 @@ public class ApiServicev3
     /// A token that cancels the XUI HTTP request when the Telegram update or background operation is stopped.
     /// </param>
     /// <param name="retryMode">
-    /// Retry semantics selected by the caller. Link identity changes must pass
-    /// <see cref="XuiV3RequestRetryMode.NoAutomaticRetry"/> because a timeout can hide a committed update.
+    /// Legacy caller hint. The adapter sends once for every value because a timeout can hide a committed update.
     /// </param>
     /// <returns>
     /// The panel response after the update attempt. A failed response means the panel rejected or could not process the
@@ -1295,216 +1064,11 @@ public class ApiServicev3
             configuration,
             HttpMethod.Post,
             $"/panel/api/clients/update/{EscapePath(email)}",
-            PrepareClientUpdatePayload(client),
+            XuiWire.PrepareClientUpdatePayload(client),
             true,
             cancellationToken,
             retryMode: retryMode);
 
-    /// <summary>
-    /// Creates an isolated v3 update payload using the request contract expected by 3x-ui 3.4.x and normalizes a
-    /// legacy <c>allowedIPs</c> extension value into the required JSON string-array shape.
-    /// </summary>
-    /// <param name="client">
-    /// The source client payload built from an XUI panel response. It may contain arbitrary panel extension data;
-    /// a null value is allowed only to preserve the prior API behavior of sending a null request body.
-    /// </param>
-    /// <returns>
-    /// A detached JSON object suitable for the update endpoint, or null when <paramref name="client"/> is null.
-    /// The UUID is emitted as <c>id</c>, while response-only aliases such as <c>uuid</c> are omitted. The source payload
-    /// and its extension-data dictionary remain unchanged.
-    /// </returns>
-    /// <remarks>
-    /// The global clients read API returns a database record whose protocol UUID is named <c>uuid</c>, but the update
-    /// controller binds the request to 3x-ui's wire client model where that same protocol UUID is named <c>id</c>.
-    /// Sending <c>uuid</c> therefore causes 3x-ui 3.4.x to preserve the old credential. This boundary deliberately
-    /// separates those two contracts. The copy also retains password, auth/security extension fields, Telegram id,
-    /// subId, flow, group, reverse, and access-control data so updates do not erase unrelated account settings.
-    /// </remarks>
-    /// <example>
-    /// <code>
-    /// var requestBody = PrepareClientUpdatePayload(client);
-    /// // requestBody["id"] contains the protocol UUID; requestBody has no "uuid" property.
-    /// </code>
-    /// </example>
-    private static JObject PrepareClientUpdatePayload(XuiV3ClientPayload client)
-    {
-        if (client == null)
-            return null;
-
-        var extra = client.Extra == null
-            ? null
-            : client.Extra.ToDictionary(
-                pair => pair.Key,
-                pair => pair.Value?.DeepClone(),
-                StringComparer.Ordinal);
-
-        NormalizeAllowedIpsExtension(extra);
-
-        // `id` is the protocol UUID in model.Client request bodies. It is not the numeric ClientRecord id returned
-        // by GET /clients/get and /clients/list. Remove stale response aliases before adding the credential value.
-        RemoveExtensionKey(extra, "id");
-        RemoveExtensionKey(extra, "uuid");
-
-        var detached = new XuiV3ClientPayload
-        {
-            Email = client.Email,
-            Password = client.Password,
-            TotalGB = client.TotalGB,
-            ExpiryTime = client.ExpiryTime,
-            TgId = client.TgId,
-            LimitIp = client.LimitIp,
-            Enable = client.Enable,
-            SubId = client.SubId,
-            Flow = client.Flow,
-            Comment = client.Comment,
-            Group = client.Group,
-            Reverse = client.Reverse?.DeepClone(),
-            Extra = extra
-        };
-
-        var requestBody = JObject.FromObject(detached, JsonSerializer.Create(JsonSettings));
-        requestBody.Remove("uuid");
-        if (!string.IsNullOrWhiteSpace(client.Uuid))
-            requestBody["id"] = client.Uuid.Trim();
-        return requestBody;
-    }
-
-    /// <summary>
-    /// Removes every extension-data entry whose name matches a typed or transport-only JSON property.
-    /// </summary>
-    /// <param name="extra">
-    /// Detached extension data copied from a panel response. Null is allowed and results in no operation.
-    /// </param>
-    /// <param name="key">
-    /// Case-insensitive JSON property name to remove. The value must be a known typed or response-only field and must
-    /// never be derived from untrusted user text.
-    /// </param>
-    /// <remarks>
-    /// Json.NET extension data can otherwise emit duplicate identity properties. For client updates this is especially
-    /// dangerous because response <c>id</c> is numeric while request <c>id</c> is the protocol UUID.
-    /// </remarks>
-    private static void RemoveExtensionKey(IDictionary<string, JToken> extra, string key)
-    {
-        if (extra == null || string.IsNullOrWhiteSpace(key))
-            return;
-
-        foreach (var matchingKey in extra.Keys
-                     .Where(candidate => string.Equals(candidate, key, StringComparison.OrdinalIgnoreCase))
-                     .ToList())
-        {
-            extra.Remove(matchingKey);
-        }
-    }
-
-    /// <summary>
-    /// Normalizes the optional XUI <c>allowedIPs</c> extension in a detached payload dictionary.
-    /// </summary>
-    /// <param name="extra">
-    /// Detached extension data copied from an XUI client payload. The dictionary may be null or may contain arbitrary
-    /// keys returned by different 3x-ui versions. This method only changes keys whose name equals
-    /// <c>allowedIPs</c> without regard to casing.
-    /// </param>
-    /// <remarks>
-    /// Current 3x-ui parses <c>allowedIPs</c> as <c>[]string</c>. A previous panel may return a comma-separated string
-    /// or a JSON-array string, so this method removes every casing variant and writes one canonical JSON array. Keeping
-    /// the conversion at the outgoing API boundary avoids changing the historical panel object held by renewal logic.
-    /// </remarks>
-    private static void NormalizeAllowedIpsExtension(IDictionary<string, JToken> extra)
-    {
-        if (extra == null)
-            return;
-
-        var matchingKeys = extra.Keys
-            .Where(key => string.Equals(key, "allowedIPs", StringComparison.OrdinalIgnoreCase))
-            .ToList();
-        if (matchingKeys.Count == 0)
-            return;
-
-        var source = matchingKeys
-            .Select(key => extra[key])
-            .FirstOrDefault(token => token != null && token.Type != JTokenType.Null);
-
-        foreach (var key in matchingKeys)
-            extra.Remove(key);
-
-        // 3x-ui 3.4.x unmarshals this field into Go []string, so a legacy raw string must never be forwarded.
-        extra["allowedIPs"] = new JArray(ReadAllowedIpValues(source));
-    }
-
-    /// <summary>
-    /// Extracts individual IP or CIDR entries from an XUI extension token without validating the network syntax.
-    /// </summary>
-    /// <param name="source">
-    /// The raw <c>allowedIPs</c> token returned by a panel. It may be a JSON array, a JSON-array string, a
-    /// comma/newline/semicolon-separated string, or null when the legacy field was empty.
-    /// </param>
-    /// <returns>
-    /// Distinct non-empty textual entries in their original order. The collection can be empty, which serializes as
-    /// an empty JSON array and means the panel receives no explicit IP restrictions from this field.
-    /// </returns>
-    /// <remarks>
-    /// This helper deliberately preserves values rather than attempting to decide whether they are valid IPv4, IPv6,
-    /// or CIDR expressions. The panel remains the authority for semantic validation; the bot only fixes the JSON type
-    /// mismatch that otherwise rejects renewals before panel validation can run.
-    /// </remarks>
-    private static IReadOnlyList<string> ReadAllowedIpValues(JToken source)
-    {
-        if (source == null || source.Type == JTokenType.Null)
-            return Array.Empty<string>();
-
-        IEnumerable<string> values;
-        if (source is JArray array)
-        {
-            values = array
-                .Where(item => item != null && item.Type != JTokenType.Null)
-                .Select(item => item.ToString().Trim());
-        }
-        else
-        {
-            var raw = source.ToString().Trim();
-            if (raw.StartsWith("[", StringComparison.Ordinal))
-            {
-                try
-                {
-                    var parsed = JArray.Parse(raw);
-                    values = parsed
-                        .Where(item => item != null && item.Type != JTokenType.Null)
-                        .Select(item => item.ToString().Trim());
-                }
-                catch (JsonReaderException)
-                {
-                    values = SplitAllowedIpValues(raw);
-                }
-            }
-            else
-            {
-                values = SplitAllowedIpValues(raw);
-            }
-        }
-
-        return values
-            .Where(value => !string.IsNullOrWhiteSpace(value))
-            .Distinct(StringComparer.Ordinal)
-            .ToList();
-    }
-
-    /// <summary>
-    /// Splits a legacy textual allowed-IP value into its individual entries.
-    /// </summary>
-    /// <param name="raw">
-    /// The raw string returned by an older panel response. It may contain comma, semicolon, carriage-return, or
-    /// newline separators and may be empty.
-    /// </param>
-    /// <returns>
-    /// Candidate IP or CIDR entries with surrounding whitespace removed. The result can be empty.
-    /// </returns>
-    /// <remarks>
-    /// This method is used only after a JSON-array parse was not applicable. It keeps the normalizer compatible with
-    /// legacy panel values such as <c>1.2.3.4, 5.6.7.8</c> without changing their contents.
-    /// </remarks>
-    private static IEnumerable<string> SplitAllowedIpValues(string raw)
-        => (raw ?? string.Empty).Split(new[] { ',', ';', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
-            .Select(value => value.Trim());
 
     /// <summary>Fetches a client, changes its enable flag, then updates it through the v3 API.</summary>
     public static Task<XuiV3ApiResponse<JToken>> SetClientEnabledAsync(
@@ -1756,14 +1320,14 @@ public class ApiServicev3
     /// substitute for it on a panel that receives master-pushed global traffic or hosts remote nodes, because those rows
     /// survive a counter write and are re-overlaid onto reads.</item>
     /// </list>
-    /// The operation is value-idempotent: replaying it after an ambiguous response converges on the same zeroed, enabled
-    /// state and cannot double-count usage.
+    /// Usage can change after the reset. A lost response requires reconciliation by reading counters,
+    /// never a second automatic reset that might erase new traffic.
     /// </remarks>
     /// <example>
     /// <code>
     /// var reset = await ApiServicev3.ResetClientTrafficAsync(serverInfo, configuration, email, cancellationToken);
     /// if (!reset.Success)
-    ///     return; // no Telegram request was made by this call; safe to retry later
+    ///     return; // leave ambiguous state for reconciliation
     ///
     /// var traffic = await ApiServicev3.GetClientTrafficAsync(serverInfo, configuration, email, cancellationToken);
     /// // Up == 0 and Down == 0 prove counters were cleared; the client is enabled by contract.
@@ -1867,8 +1431,7 @@ public class ApiServicev3
     /// </param>
     /// <param name="cancellationToken">Token that cancels the authenticated panel request and bounded retries.</param>
     /// <param name="suppressIdentifierBearingRetryLogs">
-    /// <c>true</c> to perform one attempt without the shared retry diagnostics because the path contains a private
-    /// email; <c>false</c> to preserve the existing read-only retry behavior used by account-creation recovery.
+    /// True for a single attempt. False retains bounded read retries. Neither mode logs identifiers.
     /// </param>
     /// <returns>
     /// A normalized response envelope whose object is an ordered list of raw VLESS, VMess, Trojan, Shadowsocks,
@@ -1922,8 +1485,7 @@ public class ApiServicev3
     /// </param>
     /// <param name="cancellationToken">Token that cancels the authenticated panel request and bounded retries.</param>
     /// <param name="suppressIdentifierBearingRetryLogs">
-    /// <c>true</c> to perform one attempt without the shared retry diagnostics because the path contains private SubId;
-    /// <c>false</c> to allow the normal read-only retry diagnostics.
+    /// True for a single attempt. False retains bounded read retries. Neither mode logs identifiers.
     /// </param>
     /// <returns>
     /// A normalized response envelope whose object is an ordered list of protocol URLs matching the subscription.
@@ -1974,15 +1536,14 @@ public class ApiServicev3
     /// </param>
     /// <param name="cancellationToken">Token that cancels the authenticated HTTP read.</param>
     /// <param name="suppressIdentifierBearingRetryLogs">
-    /// Whether to disable automatic retries whose shared diagnostics would include <paramref name="relativePath"/>.
+    /// Whether to restrict this sensitive read to one attempt.
     /// </param>
     /// <returns>
     /// A normalized successful envelope for a raw JSON array, or the panel-provided envelope when the response uses
     /// the standard <c>success/msg/obj</c> shape. The returned URLs remain sensitive customer configuration data.
     /// </returns>
     /// <remarks>
-    /// Configuration-delivery callers set <paramref name="suppressIdentifierBearingRetryLogs"/> to <c>true</c> because
-    /// the shared retry pipeline writes request URIs to private diagnostics, while this path contains email/SubId.
+    /// Configuration delivery requests one attempt. All diagnostics exclude paths and payloads.
     /// Existing account-creation callers retain read-only retries for backward compatibility.
     /// </remarks>
     /// <exception cref="InvalidDataException">
@@ -2008,72 +1569,13 @@ public class ApiServicev3
         CancellationToken cancellationToken,
         bool suppressIdentifierBearingRetryLogs)
     {
-        var raw = await SendRawAsync(
-            serverInfo,
-            configuration,
-            HttpMethod.Get,
-            relativePath,
-            body: null,
-            authenticate: true,
-            cancellationToken: cancellationToken,
-            query: null,
-            retryMode: suppressIdentifierBearingRetryLogs
+        var raw = await SendPanelAsync(serverInfo, configuration, HttpMethod.Get, relativePath, null, true,
+            cancellationToken, ReadTextAsync, retryMode: suppressIdentifierBearingRetryLogs
                 ? XuiV3RequestRetryMode.NoAutomaticRetry
                 : XuiV3RequestRetryMode.ReadOnly);
-
-        return ParseSensitiveStringListResponse(raw);
+        return XuiWire.ParseLinks(raw);
     }
 
-    /// <summary>
-    /// Parses a successful sensitive string-list response without retaining its body in an exception message.
-    /// </summary>
-    /// <param name="raw">
-    /// Raw UTF-8 JSON returned by the authenticated links or subLinks endpoint. It may be a direct string array or a
-    /// standard XUI response envelope and must never be logged.
-    /// </param>
-    /// <returns>
-    /// A normalized successful envelope for a raw array, or the deserialized provider envelope for object responses.
-    /// URL order and casing are preserved for later owner-only delivery.
-    /// </returns>
-    /// <remarks>
-    /// This parser does not trim or deduplicate URLs; presentation code owns that policy. Invalid data produces only a
-    /// fixed diagnostic message so configuration content cannot leak through exception rendering.
-    /// </remarks>
-    /// <exception cref="InvalidDataException">
-    /// Thrown when <paramref name="raw"/> is invalid JSON or uses an unsupported top-level shape.
-    /// </exception>
-    /// <example>
-    /// <code>
-    /// var response = ParseSensitiveStringListResponse("[\"vless://sample\"]");
-    /// </code>
-    /// </example>
-    private static XuiV3ApiResponse<List<string>> ParseSensitiveStringListResponse(string raw)
-    {
-        JToken token;
-        try
-        {
-            token = JToken.Parse(raw);
-        }
-        catch (JsonException ex)
-        {
-            throw new InvalidDataException("XUI v3 string-list response was not valid JSON.", ex);
-        }
-
-        if (token.Type == JTokenType.Array)
-        {
-            return new XuiV3ApiResponse<List<string>>
-            {
-                Success = true,
-                Obj = token.ToObject<List<string>>() ?? new List<string>()
-            };
-        }
-
-        if (token.Type != JTokenType.Object)
-            throw new InvalidDataException("XUI v3 string-list response did not use a supported JSON shape.");
-
-        return token.ToObject<XuiV3ApiResponse<List<string>>>()
-               ?? throw new InvalidDataException("XUI v3 string-list response envelope was empty.");
-    }
 
     /// <summary>GET /panel/api/clients/groups. Lists client groups with member counts.</summary>
     public static Task<XuiV3ApiResponse<List<XuiV3ClientGroup>>> GetClientGroupsAsync(ServerInfo serverInfo, IConfiguration configuration, CancellationToken cancellationToken = default)
@@ -2224,8 +1726,16 @@ public class ApiServicev3
         => SendAsync<JToken>(serverInfo, configuration, HttpMethod.Get, "/panel/api/server/getConfigJson", null, true, cancellationToken);
 
     /// <summary>GET /panel/api/server/getDb. Downloads the SQLite database as bytes.</summary>
+    /// <param name="serverInfo">Required private panel descriptor with backup access.</param>
+    /// <param name="configuration">Host authentication fallback and read budget settings.</param>
+    /// <param name="cancellationToken">Caller cancellation covering download and backoff.</param>
+    /// <returns>Private database bytes that must never enter logs or a public response.</returns>
+    /// <remarks>Only transient read failures qualify for retries.</remarks>
+    /// <exception cref="XuiV3ApiException">The panel refused the download.</exception>
+    /// <example><code>var bytes = await GetDatabaseBackupAsync(server, configuration, token);</code></example>
     public static Task<byte[]> GetDatabaseBackupAsync(ServerInfo serverInfo, IConfiguration configuration, CancellationToken cancellationToken = default)
-        => SendBytesAsync(serverInfo, configuration, HttpMethod.Get, "/panel/api/server/getDb", null, true, cancellationToken);
+        => SendPanelAsync(serverInfo, configuration, HttpMethod.Get, "/panel/api/server/getDb", null, true,
+            cancellationToken, (content, token) => content.ReadAsByteArrayAsync(token));
 
     /// <summary>GET /panel/api/server/getNewUUID. Generates a UUID v4.</summary>
     public static Task<XuiV3ApiResponse<JToken>> GetNewUuidAsync(ServerInfo serverInfo, IConfiguration configuration, CancellationToken cancellationToken = default)
@@ -2307,10 +1817,12 @@ public class ApiServicev3
     /// Restoring a database overwrites panel state and is non-idempotent, so the upload is sent exactly once with
     /// <see cref="XuiV3RequestRetryMode.NoAutomaticRetry"/>; a timeout must never trigger a blind second import.
     /// </remarks>
+    /// <exception cref="XuiV3ApiException">HTTP failure or invalid import acknowledgement.</exception>
+    /// <example><code>var result = await ImportDatabaseAsync(panel, configuration, approvedFile, token);</code></example>
     public static async Task<XuiV3ApiResponse<JToken>> ImportDatabaseAsync(ServerInfo serverInfo, IConfiguration configuration, string dbFilePath, CancellationToken cancellationToken = default)
     {
         var fileName = Path.GetFileName(dbFilePath);
-        var raw = await SendRawWithRetryAsync(
+        var raw = await SendPanelAsync(
             serverInfo,
             configuration,
             HttpMethod.Post,
@@ -2323,10 +1835,9 @@ public class ApiServicev3
             },
             true,
             cancellationToken,
-            query: null,
-            requestBodyForLog: "<multipart-db-content>",
+            ReadTextAsync,
             retryMode: XuiV3RequestRetryMode.NoAutomaticRetry);
-        return JsonConvert.DeserializeObject<XuiV3ApiResponse<JToken>>(raw) ?? new XuiV3ApiResponse<JToken>();
+        return XuiWire.ParseEnvelope<JToken>(raw);
     }
 
     /// <summary>GET /panel/api/server/xrayMetricsState. Returns whether Xray metrics are enabled and reachable.</summary>
@@ -2408,13 +1919,25 @@ public class ApiServicev3
         => SendAsync<JToken>(serverInfo, configuration, HttpMethod.Get, "/panel/xray/getXrayResult", null, true, cancellationToken);
 
     /// <summary>POST /panel/xray/update. Saves Xray JSON config and optional outbound test URL as form fields.</summary>
-    public static Task<XuiV3ApiResponse<JToken>> UpdateXrayConfigAsync(ServerInfo serverInfo, IConfiguration configuration, string xraySetting, string outboundTestUrl = null, CancellationToken cancellationToken = default)
+    /// <param name="serverInfo">Required target panel for this administrative write.</param>
+    /// <param name="configuration">Host authentication fallback and timeout settings.</param>
+    /// <param name="xraySetting">Private configuration JSON. Null submits the legacy empty field.</param>
+    /// <param name="outboundTestUrl">Optional private URL. Blank values are omitted.</param>
+    /// <param name="cancellationToken">Caller token for the single HTTP attempt.</param>
+    /// <returns>Private acknowledgement. Check success before reporting application.</returns>
+    /// <remarks>Never replay a form submission after an inconclusive response.</remarks>
+    /// <exception cref="XuiV3ApiException">HTTP failure or malformed acknowledgement.</exception>
+    /// <example><code>var result = await UpdateXrayConfigAsync(panel, configuration, settings);</code></example>
+    public static async Task<XuiV3ApiResponse<JToken>> UpdateXrayConfigAsync(ServerInfo serverInfo, IConfiguration configuration, string xraySetting, string outboundTestUrl = null, CancellationToken cancellationToken = default)
     {
         var fields = new Dictionary<string, string> { ["xraySetting"] = xraySetting ?? "" };
         if (!string.IsNullOrWhiteSpace(outboundTestUrl))
             fields["outboundTestUrl"] = outboundTestUrl;
 
-        return SendFormAsync<JToken>(serverInfo, configuration, "/panel/xray/update", fields, cancellationToken);
+        var raw = await SendPanelAsync(serverInfo, configuration, HttpMethod.Post, "/panel/xray/update",
+            _ => Task.FromResult<HttpContent>(new FormUrlEncodedContent(fields)), true, cancellationToken,
+            ReadTextAsync, retryMode: XuiV3RequestRetryMode.NoAutomaticRetry);
+        return XuiWire.ParseEnvelope<JToken>(raw);
     }
 
     /// <summary>POST /panel/xray/warp/{action}. Runs Warp action: data, del, config, reg or license.</summary>
@@ -2438,10 +1961,18 @@ public class ApiServicev3
         => SendSubscriptionRawAsync(serverInfo, subPath, subId, "text/plain", cancellationToken);
 
     /// <summary>GET /{jsonPath}{subid}. Returns JSON subscription array from the subscription server.</summary>
+    /// <param name="serverInfo">Required private subscription server descriptor.</param>
+    /// <param name="subId">Authorized client's private subscription identifier.</param>
+    /// <param name="jsonPath">Configured relative JSON path, defaulting to json/.</param>
+    /// <param name="cancellationToken">Caller token for the single read.</param>
+    /// <returns>Private subscription data for authorized delivery only.</returns>
+    /// <remarks>Never logs credentials or the private JSON on failure.</remarks>
+    /// <exception cref="XuiV3ApiException">HTTP error or malformed JSON.</exception>
+    /// <example><code>var json = await GetJsonSubscriptionAsync(server, subId);</code></example>
     public static async Task<JToken> GetJsonSubscriptionAsync(ServerInfo serverInfo, string subId, string jsonPath = "json/", CancellationToken cancellationToken = default)
     {
         var raw = await SendSubscriptionRawAsync(serverInfo, jsonPath, subId, "application/json", cancellationToken);
-        return JToken.Parse(raw);
+        return XuiWire.ParseSubscription(raw);
     }
 
     /// <summary>GET /{clashPath}{subid}. Returns Clash/Mihomo YAML subscription from the subscription server.</summary>
@@ -2449,9 +1980,13 @@ public class ApiServicev3
         => SendSubscriptionRawAsync(serverInfo, clashPath, subId, "text/yaml", cancellationToken);
 
     /// <summary>GET /ws. Builds the websocket URI. Bearer auth is not supported by this endpoint; use session cookie auth.</summary>
+    /// <param name="serverInfo">Required private server address and optional root.</param>
+    /// <returns>Private socket URI without credentials for the selected panel.</returns>
+    /// <remarks>Constructs the URI without opening a connection.</remarks>
+    /// <example><code>var uri = BuildWebSocketUri(server);</code></example>
     public static Uri BuildWebSocketUri(ServerInfo serverInfo)
     {
-        var panelUri = BuildPanelUri(serverInfo, "/ws", null);
+        var panelUri = XuiTransport.PanelUri(serverInfo.Url, serverInfo.RootPath, "/ws", null);
         var builder = new UriBuilder(panelUri)
         {
             Scheme = panelUri.Scheme == "https" ? "wss" : "ws"
@@ -2475,16 +2010,19 @@ public class ApiServicev3
     /// <param name="executionPolicy">
     /// Execution boundary for the logical request. <see cref="XuiV3RequestExecutionPolicy.ForegroundRead"/> applies one
     /// overall wall-clock budget across every attempt, backoff, and response read and raises
-    /// <see cref="XuiV3ForegroundReadTimeoutException"/> on expiry. <see cref="XuiV3RequestExecutionPolicy.IdempotentMutation"/>
-    /// and <see cref="XuiV3RequestExecutionPolicy.NoAutomaticRetryMutation"/> derive the retry mode when no explicit
-    /// <paramref name="retryMode"/> is supplied. The default respects the supplied <paramref name="retryMode"/>.
+    /// <see cref="XuiV3ForegroundReadTimeoutException"/> on expiry. Mutation policies prohibit replay.
+    /// No policy makes a write eligible for read retries.
     /// </param>
     /// <returns>The deserialized XUI response envelope.</returns>
     /// <remarks>
     /// A successful HTTP status can still contain <c>success=false</c>; callers remain responsible for checking the
-    /// panel envelope. Exceptions retain endpoint detail only for private diagnostics and must not be shown to users.
-    /// JSON conversion is measured independently as xui_response_parse; network retry and mutation policies are unchanged.
+    /// panel envelope. Reconcile ambiguous writes through the original workflow using read-only evidence.
+    /// JSON conversion is measured independently as xui_response_parse after the transport has finished.
     /// </remarks>
+    /// <exception cref="XuiV3ApiException">HTTP failure or invalid acknowledgement.</exception>
+    /// <exception cref="HttpRequestException">Transport failed without a usable response.</exception>
+    /// <exception cref="OperationCanceledException">The caller cancelled or the attempt timed out.</exception>
+    /// <example><code>var result = await SendAsync&lt;JToken&gt;(panel, config, HttpMethod.Get, "/panel/api/clients/list");</code></example>
     public static async Task<XuiV3ApiResponse<T>> SendAsync<T>(
         ServerInfo serverInfo,
         IConfiguration configuration,
@@ -2497,274 +2035,63 @@ public class ApiServicev3
         XuiV3RequestRetryMode retryMode = XuiV3RequestRetryMode.ReadOnly,
         XuiV3RequestExecutionPolicy executionPolicy = XuiV3RequestExecutionPolicy.BackgroundRead)
     {
-        var raw = await SendRawAsync(serverInfo, configuration, method, relativePath, body, authenticate, cancellationToken, query, EffectiveRetryMode(retryMode, executionPolicy), executionPolicy);
+        var raw = await SendPanelAsync(serverInfo, configuration, method, relativePath,
+            _ => Task.FromResult(XuiWire.BuildContent(body)), authenticate, cancellationToken,
+            ReadTextAsync, query, body is HttpContent ? XuiV3RequestRetryMode.NoAutomaticRetry : retryMode, executionPolicy);
         using var parsing = TelegramUpdateLatencyScope.Current?.Measure(TelegramUpdateStage.XuiResponseParsing) ?? default;
-        var result = JsonConvert.DeserializeObject<XuiV3ApiResponse<T>>(raw);
-        if (result == null)
-            throw new XuiV3ApiException(method.ToString(), BuildPanelUri(serverInfo, relativePath, query).ToString(), 0, raw, null);
-
-        return result;
+        return XuiWire.ParseEnvelope<T>(raw);
     }
 
-    private static async Task<XuiV3ApiResponse<T>> SendFormAsync<T>(
-        ServerInfo serverInfo,
-        IConfiguration configuration,
-        string relativePath,
-        IDictionary<string, string> fields,
-        CancellationToken cancellationToken,
-        XuiV3RequestExecutionPolicy executionPolicy = XuiV3RequestExecutionPolicy.BackgroundRead)
-    {
-        var safeFields = fields ?? new Dictionary<string, string>();
-        var raw = await SendRawWithRetryAsync(
-            serverInfo,
-            configuration,
-            HttpMethod.Post,
-            relativePath,
-            _ => Task.FromResult<HttpContent>(new FormUrlEncodedContent(safeFields)),
-            true,
-            cancellationToken,
-            query: null,
-            requestBodyForLog: "<form-content>",
-            executionPolicy: executionPolicy);
-        return JsonConvert.DeserializeObject<XuiV3ApiResponse<T>>(raw) ?? new XuiV3ApiResponse<T>();
-    }
+    /// <summary>Buffers private text for decoding after the transport finishes.</summary>
+    /// <param name="content">Required successful response owned by the adapter.</param>
+    /// <param name="token">Effective attempt token including any interactive deadline.</param>
+    /// <returns>Possibly empty sensitive text for local parsing only.</returns>
+    /// <remarks>Does not dispose the adapter's response or log its contents.</remarks>
+    /// <example><code>var raw = await ReadTextAsync(content, token);</code></example>
+    private static Task<string> ReadTextAsync(HttpContent content, CancellationToken token)
+        => content.ReadAsStringAsync(token);
 
-    private static async Task<byte[]> SendBytesAsync(
-        ServerInfo serverInfo,
-        IConfiguration configuration,
-        HttpMethod method,
-        string relativePath,
-        object body,
-        bool authenticate,
-        CancellationToken cancellationToken,
-        XuiV3RequestExecutionPolicy executionPolicy = XuiV3RequestExecutionPolicy.BackgroundRead)
-    {
-        var uri = BuildPanelUri(serverInfo, relativePath, null);
-        return await SendWithRetryAsync(
-            configuration,
-            method,
-            uri,
-            async (attemptToken) =>
-            {
-                using var httpClient = CreateHttpClient(configuration);
-                using var content = BuildContent(body);
-                using var request = BuildRequest(method, uri, content, serverInfo, configuration, authenticate);
-                using var response = await httpClient.SendAsync(request, attemptToken);
-                var bytes = await response.Content.ReadAsByteArrayAsync(attemptToken);
-
-                if (!response.IsSuccessStatusCode)
-                {
-                    var text = Encoding.UTF8.GetString(bytes);
-                    throw new XuiV3ApiException(method.ToString(), uri.ToString(), (int)response.StatusCode, text, SerializeBodyForLog(body));
-                }
-
-                return bytes;
-            },
-            cancellationToken,
-            XuiV3RequestRetryMode.ReadOnly,
-            executionPolicy);
-    }
-
-    /// <summary>
-    /// Sends one XUI v3 request and retries transient transport or gateway failures with bounded backoff.
-    /// </summary>
-    /// <param name="serverInfo">Target XUI panel configuration that provides base URL, root path, and bearer token.</param>
-    /// <param name="configuration">Application configuration containing timeout and retry settings.</param>
-    /// <param name="method">HTTP method used by the XUI endpoint.</param>
-    /// <param name="relativePath">Panel-relative path, without duplicating the root path.</param>
-    /// <param name="contentFactory">
-    /// Factory that creates a fresh HTTP content object for each attempt. This is required because <see cref="HttpContent"/>
-    /// instances cannot be safely re-sent after a failed attempt.
-    /// </param>
-    /// <param name="authenticate">Whether the request should include the XUI v3 bearer token.</param>
-    /// <param name="cancellationToken">Cancellation token for the active Telegram update or background operation.</param>
-    /// <param name="query">Optional query string values for endpoints that support filtering or paging.</param>
-    /// <param name="requestBodyForLog">Sanitized request body label used only in exceptions; never include tokens here.</param>
-    /// <param name="retryMode">Replay policy that limits transient retries for ambiguous mutations.</param>
-    /// <returns>The response body as UTF-8 text when the panel returns a successful status code.</returns>
-    /// <remarks>
-    /// HTTP 400/401/403/404/422 responses are treated as panel/business failures and are not retried. HTTP 429 and
-    /// gateway 5xx responses are retried because 3x-ui 3.4.x panels can temporarily stall under account creation load.
-    /// </remarks>
-    private static Task<string> SendRawWithRetryAsync(
-        ServerInfo serverInfo,
-        IConfiguration configuration,
-        HttpMethod method,
-        string relativePath,
-        Func<CancellationToken, Task<HttpContent>> contentFactory,
-        bool authenticate,
-        CancellationToken cancellationToken,
-        IDictionary<string, string> query = null,
-        string requestBodyForLog = null,
+    /// <summary>Bridges host settings and ambient update timing to one infrastructure operation.</summary>
+    /// <typeparam name="T">Buffered response type for the selected endpoint.</typeparam>
+    /// <param name="server">Required private panel resolved for the current owned or tenant operation.</param>
+    /// <param name="configuration">Optional host settings for timeouts and fallback authentication.</param>
+    /// <param name="method">Required HTTP verb.</param>
+    /// <param name="path">Required route with private identifiers escaped as individual segments.</param>
+    /// <param name="content">Optional per-attempt request body factory.</param>
+    /// <param name="authenticate">Whether to use the server token or its configured fallback.</param>
+    /// <param name="token">Current request or worker cancellation.</param>
+    /// <param name="read">Required buffer reader with no business effects.</param>
+    /// <param name="query">Optional private query fields, encoded by the adapter.</param>
+    /// <param name="retryMode">Caller restriction on transient read retries.</param>
+    /// <param name="executionPolicy">Timing and mutation constraints of the host operation.</param>
+    /// <returns>Private response buffered once for the calling endpoint.</returns>
+    /// <remarks>Captures settings once per operation. Both bot types keep their own caller-supplied server
+    /// and timing scopes. No authorization, persistence or financial decisions are made here.</remarks>
+    /// <exception cref="XuiV3ApiException">Panel returned an HTTP failure.</exception>
+    /// <exception cref="HttpRequestException">No usable response after the permitted attempts.</exception>
+    /// <example><code>var raw = await SendPanelAsync(server, config, HttpMethod.Get, path, null, true, token, ReadTextAsync);</code></example>
+    private static async Task<T> SendPanelAsync<T>(ServerInfo server, IConfiguration configuration, HttpMethod method,
+        string path, Func<CancellationToken, Task<HttpContent>> content, bool authenticate, CancellationToken token,
+        Func<HttpContent, CancellationToken, Task<T>> read, IDictionary<string, string> query = null,
         XuiV3RequestRetryMode retryMode = XuiV3RequestRetryMode.ReadOnly,
         XuiV3RequestExecutionPolicy executionPolicy = XuiV3RequestExecutionPolicy.BackgroundRead)
     {
-        var uri = BuildPanelUri(serverInfo, relativePath, query);
-        return SendWithRetryAsync(
-            configuration,
-            method,
-            uri,
-            async (attemptToken) =>
-            {
-                using var httpClient = CreateHttpClient(configuration);
-                using var content = contentFactory == null ? null : await contentFactory(attemptToken);
-                using var request = BuildRequest(method, uri, content, serverInfo, configuration, authenticate);
-                using var response = await httpClient.SendAsync(request, attemptToken);
-                var responseText = await response.Content.ReadAsStringAsync(attemptToken);
+        ArgumentNullException.ThrowIfNull(server);
+        var stage = XuiTransport.IsRead(method, path) ? TelegramUpdateStage.XuiRead : TelegramUpdateStage.XuiMutation;
+        using var latency = TelegramUpdateLatencyScope.Current?.Measure(stage) ?? default;
+        using var timing = XuiOperationTiming.BeginCurrentPanelCall();
+        var config = configuration?.Get<AppConfig>() ?? new AppConfig();
+        var transport = new XuiTransport(config.XuiV3RequestTimeoutSeconds, config.XuiV3TransientRetryCount,
+            config.XuiV3TransientRetryBaseDelayMs, config.XuiV3TransientRetryMaxDelayMs, ResolveForegroundReadOverallBudget(config));
 
-                if (!response.IsSuccessStatusCode)
-                    throw new XuiV3ApiException(method.ToString(), uri.ToString(), (int)response.StatusCode, responseText, requestBodyForLog);
-
-                return responseText;
-            },
-            cancellationToken,
-            retryMode,
-            executionPolicy);
+        // Never substitute another panel's credential for an explicit per-server token.
+        var bearer = string.IsNullOrWhiteSpace(server.ApiToken) ? config.XuiV3ApiToken : server.ApiToken;
+        return await transport.SendAsync(server.Url, server.RootPath, method, path, query, authenticate ? bearer : null,
+            content, read, retryMode, executionPolicy,
+            (retry, safe) => DailyErrorFileLoggerProvider.WriteExternalDiagnostic(configuration,
+                retry ? LogLevel.Warning : LogLevel.Error, nameof(ApiServicev3), safe), token);
     }
 
-    /// <summary>
-    /// Executes an XUI v3 HTTP operation with retry semantics shared by JSON, form, and byte-response endpoints.
-    /// </summary>
-    /// <typeparam name="T">Response type produced by the supplied HTTP operation.</typeparam>
-    /// <param name="configuration">Application configuration that supplies retry count and delay settings.</param>
-    /// <param name="method">HTTP method being sent, used for retry diagnostics.</param>
-    /// <param name="uri">Fully built XUI panel request URI. It must not include bearer tokens or other secrets.</param>
-    /// <param name="operation">
-    /// Factory that sends exactly one HTTP attempt and returns the parsed response data.
-    /// </param>
-    /// <param name="cancellationToken">Cancellation token that stops retries when the Telegram update is cancelled.</param>
-    /// <param name="retryMode">Replay policy; <c>NoAutomaticRetry</c> forces exactly one HTTP attempt.</param>
-    /// <param name="executionPolicy">
-    /// Execution boundary. <see cref="XuiV3RequestExecutionPolicy.ForegroundRead"/> adds ONE overall wall-clock budget
-    /// spanning all attempts, all backoff, and response reading; on expiry a typed
-    /// <see cref="XuiV3ForegroundReadTimeoutException"/> is raised and no further retry starts.
-    /// </param>
-    /// <returns>The value returned by the first successful HTTP attempt.</returns>
-    /// <remarks>
-    /// Retry attempts stay out of the private Telegram logger channel, but are written with full exception details to
-    /// the daily diagnostic file so transient panel problems remain reviewable without channel noise.
-    /// When an <see cref="XuiOperationTiming"/> scope is active, the complete logical request—including retry attempts
-    /// and configured backoff—is accumulated as panel API time. Calls outside an operation scope retain their
-    /// previous behavior. All logical reads and writes also contribute to the update latency scope when one exists,
-    /// regardless of foreground/background execution policy. Only a closed read/write category is recorded,
-    /// never the URI or body.
-    ///
-    /// Foreground budget shape:
-    /// The budget is NOT per attempt. The whole logical request (attempt + backoff + response read) must finish inside
-    /// one window, so a 12-second budget with four configured retries cannot turn into 48 seconds of lane stall. The
-    /// effective budget is clamped to <see cref="ForegroundReadOverallHardCap"/> so deployment configuration can never
-    /// raise an interactive read above 15 seconds.
-    /// </remarks>
-    private static async Task<T> SendWithRetryAsync<T>(
-        IConfiguration configuration,
-        HttpMethod method,
-        Uri uri,
-        Func<CancellationToken, Task<T>> operation,
-        CancellationToken cancellationToken,
-        XuiV3RequestRetryMode retryMode = XuiV3RequestRetryMode.ReadOnly,
-        XuiV3RequestExecutionPolicy executionPolicy = XuiV3RequestExecutionPolicy.BackgroundRead)
-    {
-        // The complete awaited logical operation includes existing attempts, response reading, and backoff. HTTP
-        // verb plus a compile-time read-route allowlist classify POST lookups without changing retry authorization.
-        var latencyScope = TelegramUpdateLatencyScope.Current;
-        using var stageMeasurement = latencyScope?.Measure(ClassifyLatencyStage(method, uri)) ?? default;
-
-        // One measurement covers the complete logical request, including every retry and retry delay. The ambient
-        // operation scope is bot-update-local, so concurrent customer operations cannot mix their API durations.
-        using var panelMeasurement = XuiOperationTiming.BeginCurrentPanelCall();
-        var appConfig = configuration?.Get<AppConfig>() ?? new AppConfig();
-        var retryCount = appConfig.XuiV3TransientRetryCount < 0
-            ? DefaultXuiV3TransientRetryCount
-            : appConfig.XuiV3TransientRetryCount;
-        var maxAttempts = retryMode == XuiV3RequestRetryMode.NoAutomaticRetry
-            ? 1
-            : Math.Max(1, retryCount + 1);
-        Exception lastException = null;
-        using var foregroundBudget = executionPolicy == XuiV3RequestExecutionPolicy.ForegroundRead
-            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
-            : null;
-        if (foregroundBudget != null)
-            foregroundBudget.CancelAfter(ResolveForegroundReadOverallBudget(appConfig));
-
-        try
-        {
-            for (var attempt = 1; attempt <= maxAttempts; attempt++)
-            {
-                var attemptToken = foregroundBudget?.Token ?? cancellationToken;
-                attemptToken.ThrowIfCancellationRequested();
-                try
-                {
-                    return await operation(attemptToken);
-                }
-                catch (Exception ex) when (ShouldRetryXuiRequest(ex, attemptToken, attempt, maxAttempts))
-                {
-                    lastException = ex;
-                    var delay = GetXuiRetryDelay(appConfig, attempt);
-                    var transport = BuildTransportDiagnostic(ex, retryMode);
-                    Console.WriteLine(
-                        $"[XUIv3] transient API failure; retrying. attempt={attempt}/{maxAttempts}, method={method}, uri={uri}, delayMs={delay.TotalMilliseconds:0}, error={ex.Message}");
-                    DailyErrorFileLoggerProvider.WriteExternalDiagnostic(
-                        configuration,
-                        LogLevel.Warning,
-                        nameof(ApiServicev3),
-                        $"XUI v3 transient request failure; retrying. attempt={attempt}/{maxAttempts}, method={method}, uri={uri}, delayMs={delay.TotalMilliseconds:0}, {transport}",
-                        ex);
-                    await Task.Delay(delay, attemptToken);
-                }
-                catch (Exception ex)
-                {
-                    var transport = BuildTransportDiagnostic(ex, retryMode);
-                    // The Telegram-facing exception message is intentionally redacted. Keep the full endpoint and
-                    // provider details only in the private daily diagnostic file. Every attempt owns and disposes its
-                    // handler, and Connection: close disables reuse, so a TLS record-integrity failure already discards
-                    // the failed connection. NoAutomaticRetry mutations still surface after this one attempt.
-                    DailyErrorFileLoggerProvider.WriteExternalDiagnostic(
-                        configuration,
-                        LogLevel.Error,
-                        nameof(ApiServicev3),
-                        $"XUI v3 request failed after retry policy. attempt={attempt}/{maxAttempts}, method={method}, uri={uri}, {transport}",
-                        ex);
-                    throw;
-                }
-            }
-
-            throw lastException ?? new InvalidOperationException("XUI v3 request failed without an exception.");
-        }
-        catch (OperationCanceledException) when (IsForegroundReadBudgetExpired(foregroundBudget, cancellationToken))
-        {
-            // The overall foreground window expired while the caller's own lane token is still live: surface the typed
-            // outcome so the handler stops retrying and releases the Telegram lane with a user-safe retry message.
-            throw new XuiV3ForegroundReadTimeoutException(ResolveForegroundReadOverallBudget(appConfig));
-        }
-    }
-
-    /// <summary>Classifies XUI requests without exposing endpoint, subscription, email, or request data.</summary>
-    /// <param name="method">Existing HTTP verb; GET and HEAD are reads.</param>
-    /// <param name="uri">Existing request URI inspected only for compile-time read endpoint patterns, never retained or emitted.</param>
-    /// <returns>A closed XUI read/write category; unrecognized POST routes are conservatively writes.</returns>
-    /// <remarks>Classification is diagnostics only and must never determine retries or authorize financial mutation.</remarks>
-    private static TelegramUpdateStage ClassifyLatencyStage(HttpMethod method, Uri uri)
-    {
-        if (method == HttpMethod.Get || method == HttpMethod.Head) return TelegramUpdateStage.XuiRead;
-        var path = uri.AbsolutePath.AsSpan().TrimEnd('/');
-        if (path.EndsWith("/getTwoFactorEnable", StringComparison.Ordinal)
-            || path.Contains("/panel/api/clients/ips/", StringComparison.Ordinal)
-            || path.EndsWith("/panel/api/clients/onlines", StringComparison.Ordinal)
-            || path.EndsWith("/panel/api/clients/onlinesByNode", StringComparison.Ordinal)
-            || path.EndsWith("/panel/api/clients/lastOnline", StringComparison.Ordinal)
-            || path.EndsWith("/panel/api/clients/activeInbounds", StringComparison.Ordinal)
-            || path.Contains("/panel/api/server/logs/", StringComparison.Ordinal)
-            || path.Contains("/panel/api/server/xraylogs/", StringComparison.Ordinal)
-            || path.EndsWith("/panel/setting/all", StringComparison.Ordinal)
-            || path.EndsWith("/panel/setting/defaultSettings", StringComparison.Ordinal)
-            || path.EndsWith("/panel/xray", StringComparison.Ordinal)
-            || path.EndsWith("/panel/xray/warp/data", StringComparison.Ordinal)
-            || path.EndsWith("/panel/xray/nord/data", StringComparison.Ordinal)
-            || path.EndsWith("/panel/xray/nord/countries", StringComparison.Ordinal)
-            || path.EndsWith("/panel/xray/nord/servers", StringComparison.Ordinal))
-            return TelegramUpdateStage.XuiRead;
-        return TelegramUpdateStage.XuiMutation;
-    }
 
     /// <summary>
     /// Resolves the configured overall foreground XUI read budget, clamped to the documented hard cap.
@@ -2789,84 +2116,6 @@ public class ApiServicev3
         return TimeSpan.FromMilliseconds(clamped);
     }
 
-    /// <summary>
-    /// Detects whether a foreground-read budget, and not the caller's own cancellation, triggered a cancellation.
-    /// </summary>
-    /// <param name="foregroundBudget">Nullable linked source created only for <see cref="XuiV3RequestExecutionPolicy.ForegroundRead"/>.</param>
-    /// <param name="callerToken">The caller's own lane token; its state distinguishes budget expiry from shutdown.</param>
-    /// <returns>
-    /// <c>true</c> only when the foreground budget source exists, its token is cancelled, and the caller's own token
-    /// is still live; otherwise <c>false</c> so the original cancellation propagates.
-    /// </returns>
-    private static bool IsForegroundReadBudgetExpired(CancellationTokenSource foregroundBudget, CancellationToken callerToken)
-        => foregroundBudget != null && foregroundBudget.Token.IsCancellationRequested && !callerToken.IsCancellationRequested;
-
-    /// <summary>
-    /// Derives the transport retry mode implied by an execution policy when the caller did not supply an explicit mode.
-    /// </summary>
-    /// <param name="retryMode">Explicit retry mode supplied by the caller.</param>
-    /// <param name="executionPolicy">Execution policy governing the logical request.</param>
-    /// <returns>
-    /// The explicit <paramref name="retryMode"/> for the default policy, otherwise the retry mode implied by
-    /// <paramref name="executionPolicy"/>.
-    /// </returns>
-    /// <remarks>
-    /// <see cref="XuiV3RequestExecutionPolicy.ForegroundRead"/> and <see cref="XuiV3RequestExecutionPolicy.BackgroundRead"/>
-    /// both imply <c>ReadOnly</c>; <see cref="XuiV3RequestExecutionPolicy.IdempotentMutation"/> implies
-    /// <c>IdempotentMutation</c>; <see cref="XuiV3RequestExecutionPolicy.NoAutomaticRetryMutation"/> implies
-    /// <c>NoAutomaticRetry</c>. Existing mutable callers that pass an explicit <paramref name="retryMode"/> and keep the
-    /// default policy keep their current semantics exactly.
-    /// </remarks>
-    private static XuiV3RequestRetryMode EffectiveRetryMode(XuiV3RequestRetryMode retryMode, XuiV3RequestExecutionPolicy executionPolicy)
-    {
-        if (executionPolicy == XuiV3RequestExecutionPolicy.BackgroundRead)
-            return retryMode;
-        return executionPolicy == XuiV3RequestExecutionPolicy.IdempotentMutation
-            ? XuiV3RequestRetryMode.IdempotentMutation
-            : executionPolicy == XuiV3RequestExecutionPolicy.NoAutomaticRetryMutation
-                ? XuiV3RequestRetryMode.NoAutomaticRetry
-                : XuiV3RequestRetryMode.ReadOnly;
-    }
-
-    /// <summary>
-    /// Serializes an optional JSON body and delegates one raw XUI request to the central retry transport.
-    /// </summary>
-    /// <param name="serverInfo">Target XUI panel descriptor.</param>
-    /// <param name="configuration">Runtime timeout and retry settings.</param>
-    /// <param name="method">HTTP method for the endpoint.</param>
-    /// <param name="relativePath">Panel-relative API path.</param>
-    /// <param name="body">Optional object serialized as JSON for each attempt.</param>
-    /// <param name="authenticate">Whether authentication headers are required.</param>
-    /// <param name="cancellationToken">Token that cancels the request.</param>
-    /// <param name="query">Optional query values.</param>
-    /// <param name="retryMode">Replay policy; ambiguous link mutations use <c>NoAutomaticRetry</c>.</param>
-    /// <param name="executionPolicy">Execution boundary that may add an overall budget for interactive reads.</param>
-    /// <returns>Successful UTF-8 response body.</returns>
-    private static async Task<string> SendRawAsync(
-        ServerInfo serverInfo,
-        IConfiguration configuration,
-        HttpMethod method,
-        string relativePath,
-        object body,
-        bool authenticate,
-        CancellationToken cancellationToken,
-        IDictionary<string, string> query = null,
-        XuiV3RequestRetryMode retryMode = XuiV3RequestRetryMode.ReadOnly,
-        XuiV3RequestExecutionPolicy executionPolicy = XuiV3RequestExecutionPolicy.BackgroundRead)
-    {
-        return await SendRawWithRetryAsync(
-            serverInfo,
-            configuration,
-            method,
-            relativePath,
-            _ => Task.FromResult(BuildContent(body)),
-            authenticate,
-            cancellationToken,
-            query,
-            SerializeBodyForLog(body),
-            retryMode,
-            executionPolicy);
-    }
 
     /// <summary>
     /// Downloads one raw subscription representation while contributing its HTTP duration to the current XUI audit.
@@ -2888,7 +2137,9 @@ public class ApiServicev3
     /// without retaining its subscription identifier or endpoint.
     /// </remarks>
     /// <exception cref="ArgumentException">Thrown when the configured base URL or path cannot form a valid URI.</exception>
-    /// <exception cref="HttpRequestException">Thrown when the subscription endpoint returns an unsuccessful response.</exception>
+    /// <exception cref="XuiV3ApiException">The endpoint returned an unsuccessful status.</exception>
+    /// <exception cref="HttpRequestException">The subscription read failed before a response arrived.</exception>
+    /// <example><code>var raw = await SendSubscriptionRawAsync(server, "sub/", subId, "text/plain", token);</code></example>
     private static async Task<string> SendSubscriptionRawAsync(
         ServerInfo serverInfo,
         string pathPrefix,
@@ -2902,56 +2153,12 @@ public class ApiServicev3
             ? serverInfo.Url
             : serverInfo.SubLinkUrl;
 
-        var normalizedBase = baseUrl.TrimEnd('/') + "/";
-        var normalizedPath = (pathPrefix ?? "sub/").Trim('/');
-        var uri = new Uri(normalizedBase + normalizedPath + "/" + EscapePath(subId));
-
-        using var httpClient = new HttpClient();
-        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
-        request.Headers.TryAddWithoutValidation("Accept", accept);
-        using var response = await httpClient.SendAsync(request, cancellationToken);
-        var raw = await response.Content.ReadAsStringAsync(cancellationToken);
-        if (!response.IsSuccessStatusCode)
-            throw new XuiV3ApiException("GET", uri.ToString(), (int)response.StatusCode, raw, null);
-
-        return raw;
-    }
-
-    private static HttpClient CreateHttpClient(IConfiguration configuration)
-    {
-        var appConfig = configuration?.Get<AppConfig>() ?? new AppConfig();
-        var timeoutSeconds = appConfig.XuiV3RequestTimeoutSeconds <= 0 ? DefaultXuiV3TimeoutSeconds : appConfig.XuiV3RequestTimeoutSeconds;
-        return new HttpClient { Timeout = TimeSpan.FromSeconds(timeoutSeconds) };
-    }
-
-    /// <summary>
-    /// Determines whether a failed XUI v3 HTTP attempt is safe to retry.
-    /// </summary>
-    /// <param name="exception">
-    /// Exception thrown by one HTTP attempt. It may be a provider response wrapped in <see cref="XuiV3ApiException"/>
-    /// or a transport exception such as <see cref="HttpRequestException"/>.
-    /// </param>
-    /// <param name="cancellationToken">
-    /// Cancellation token for the active Telegram update. Cancelled shutdown operations are not treated as retryable.
-    /// </param>
-    /// <param name="attempt">The 1-based attempt number that just failed.</param>
-    /// <param name="maxAttempts">Maximum number of attempts allowed for this request.</param>
-    /// <returns>
-    /// <c>true</c> when another attempt should be made; otherwise <c>false</c> so the original error is surfaced.
-    /// </returns>
-    /// <remarks>
-    /// HTTP 429 and gateway 5xx errors are retryable. Normal 3x-ui API validation/auth/not-found errors are not,
-    /// because retrying them can hide a real configuration or business-rule problem.
-    /// </remarks>
-    private static bool ShouldRetryXuiRequest(Exception exception, CancellationToken cancellationToken, int attempt, int maxAttempts)
-    {
-        if (attempt >= maxAttempts || cancellationToken.IsCancellationRequested)
-            return false;
-
-        if (exception is XuiV3ApiException apiException)
-            return IsTransientXuiStatusCode(apiException.StatusCode);
-
-        return IsTransientXuiTransportException(exception, cancellationToken);
+        // Subscription reads use the original 100-second HttpClient default and never carry a panel token.
+        var transport = new XuiTransport(100, 0, 0, 0, DefaultForegroundReadOverallBudget);
+        var path = "/" + (pathPrefix ?? "sub/").Trim('/') + "/" + EscapePath(subId);
+        return await transport.SendAsync(baseUrl, null, HttpMethod.Get, path, null, null, null, ReadTextAsync,
+            XuiV3RequestRetryMode.NoAutomaticRetry, XuiV3RequestExecutionPolicy.BackgroundRead,
+            static (_, _) => { }, cancellationToken, accept);
     }
 
     /// <summary>
@@ -2967,40 +2174,9 @@ public class ApiServicev3
     /// 3x-ui 3.4.x panels can be slow after add-client operations. Treating these failures as transient prevents one
     /// failed panel read from escaping to Telegram polling and stopping an owned or tenant bot receiver.
     /// </remarks>
+    /// <example><code>var transient = IsTransientXuiTransportException(error, token);</code></example>
     public static bool IsTransientXuiTransportException(Exception exception, CancellationToken cancellationToken = default)
-    {
-        if (exception == null || cancellationToken.IsCancellationRequested)
-            return false;
-
-        if (exception is TimeoutException or TaskCanceledException or OperationCanceledException)
-            return true;
-
-        if (exception is XuiV3ApiException apiException)
-            return IsTransientXuiStatusCode(apiException.StatusCode);
-
-        foreach (var current in FlattenExceptionChain(exception))
-        {
-            if (current is HttpRequestException httpRequestException)
-            {
-                if (httpRequestException.StatusCode.HasValue &&
-                    IsTransientXuiStatusCode((int)httpRequestException.StatusCode.Value))
-                {
-                    return true;
-                }
-
-                return true;
-            }
-
-            if (current is IOException or SocketException)
-                return true;
-
-            var message = current.Message ?? string.Empty;
-            if (ContainsTransientXuiTransportMarker(message))
-                return true;
-        }
-
-        return false;
-    }
+        => XuiTransport.IsTransientXuiTransportException(exception, cancellationToken);
 
     /// <summary>
     /// Detects the OpenSSL TLS record-integrity failure observed on XUI add/update responses.
@@ -3014,239 +2190,7 @@ public class ApiServicev3
     /// </remarks>
     /// <example><code>if (ApiServicev3.IsTlsRecordIntegrityFailure(ex)) markOutcomeAmbiguous();</code></example>
     public static bool IsTlsRecordIntegrityFailure(Exception exception)
-    {
-        return FlattenExceptionChain(exception).Any(current =>
-        {
-            var message = current.Message ?? string.Empty;
-            return message.Contains("decryption failed", StringComparison.OrdinalIgnoreCase) ||
-                   message.Contains("bad record mac", StringComparison.OrdinalIgnoreCase) ||
-                   message.Contains("SSL_ERROR_SSL", StringComparison.OrdinalIgnoreCase) &&
-                   message.Contains("decrypt", StringComparison.OrdinalIgnoreCase);
-        });
-    }
-
-    /// <summary>Builds a sanitized transport-policy diagnostic for private failure logs.</summary>
-    /// <param name="exception">Failed HTTP attempt exception.</param>
-    /// <param name="retryMode">Replay policy controlling whether another logical attempt is permitted.</param>
-    /// <returns>
-    /// Protocol, reuse, handler-lifetime, retry-policy, and TLS-integrity labels without URL, token, body, or identity.
-    /// </returns>
-    /// <remarks>
-    /// A TLS record failure occurs before an HTTP response version exists; other exceptions report not-captured.
-    /// The caller separately logs the sanitized endpoint path under existing private diagnostics policy.
-    /// </remarks>
-    private static string BuildTransportDiagnostic(Exception exception, XuiV3RequestRetryMode retryMode)
-    {
-        var tlsRecordIntegrityFailure = IsTlsRecordIntegrityFailure(exception);
-        return string.Join(", ", new[]
-        {
-            "requestVersion=1.1",
-            "versionPolicy=exact",
-            "responseVersion=" + (tlsRecordIntegrityFailure ? "unavailable-before-http" : "not-captured"),
-            "connectionReuse=false",
-            "connectionClose=true",
-            "handlerScope=single-attempt",
-            "failedHandlerDisposed=true",
-            "tlsRecordIntegrityFailure=" + tlsRecordIntegrityFailure.ToString().ToLowerInvariant(),
-            "retryMode=" + retryMode
-        });
-    }
-
-    /// <summary>
-    /// Checks whether an HTTP status code represents a temporary panel or gateway failure.
-    /// </summary>
-    /// <param name="statusCode">Numeric HTTP status code returned by 3x-ui or the proxy in front of it.</param>
-    /// <returns>
-    /// <c>true</c> for HTTP 408, 429, 502, 503, 504, and Cloudflare 520-527 gateway failures; otherwise
-    /// <c>false</c>. Business 4xx errors are intentionally excluded.
-    /// </returns>
-    private static bool IsTransientXuiStatusCode(int statusCode)
-    {
-        return statusCode == 408 ||
-               statusCode == 429 ||
-               statusCode == 502 ||
-               statusCode == 503 ||
-               statusCode == 504 ||
-               statusCode is >= 520 and <= 527;
-    }
-
-    /// <summary>
-    /// Looks for common transport error fragments emitted by .NET, OpenSSL, proxies, and Telegram-hosted Linux builds.
-    /// </summary>
-    /// <param name="message">Exception message from any level of the exception chain.</param>
-    /// <returns><c>true</c> when the text describes a retryable transport failure.</returns>
-    private static bool ContainsTransientXuiTransportMarker(string message)
-    {
-        if (string.IsNullOrWhiteSpace(message))
-            return false;
-
-        return message.Contains("HttpClient.Timeout", StringComparison.OrdinalIgnoreCase) ||
-               message.Contains("request timed out", StringComparison.OrdinalIgnoreCase) ||
-               message.Contains("timed out", StringComparison.OrdinalIgnoreCase) ||
-               message.Contains("decryption failed", StringComparison.OrdinalIgnoreCase) ||
-               message.Contains("bad record mac", StringComparison.OrdinalIgnoreCase) ||
-               message.Contains("SSL_ERROR_SSL", StringComparison.OrdinalIgnoreCase) ||
-               message.Contains("connection reset", StringComparison.OrdinalIgnoreCase) ||
-               message.Contains("forcibly closed", StringComparison.OrdinalIgnoreCase) ||
-               message.Contains("broken pipe", StringComparison.OrdinalIgnoreCase) ||
-               message.Contains("No such host", StringComparison.OrdinalIgnoreCase) ||
-               message.Contains("Name or service not known", StringComparison.OrdinalIgnoreCase) ||
-               message.Contains("Bad Gateway", StringComparison.OrdinalIgnoreCase) ||
-               message.Contains("gateway timeout", StringComparison.OrdinalIgnoreCase) ||
-               message.Contains("service unavailable", StringComparison.OrdinalIgnoreCase);
-    }
-
-    /// <summary>
-    /// Calculates the bounded exponential backoff delay for a retry attempt.
-    /// </summary>
-    /// <param name="appConfig">Runtime configuration containing XUI v3 retry delay settings.</param>
-    /// <param name="failedAttempt">The 1-based attempt number that just failed.</param>
-    /// <returns>A delay between the configured base and maximum retry delay.</returns>
-    private static TimeSpan GetXuiRetryDelay(AppConfig appConfig, int failedAttempt)
-    {
-        var baseDelay = appConfig.XuiV3TransientRetryBaseDelayMs <= 0
-            ? DefaultXuiV3TransientRetryBaseDelayMs
-            : appConfig.XuiV3TransientRetryBaseDelayMs;
-        var maxDelay = appConfig.XuiV3TransientRetryMaxDelayMs <= 0
-            ? DefaultXuiV3TransientRetryMaxDelayMs
-            : appConfig.XuiV3TransientRetryMaxDelayMs;
-        var multiplier = Math.Pow(2, Math.Max(0, failedAttempt - 1));
-        var delayMs = Math.Min(maxDelay, baseDelay * multiplier);
-        return TimeSpan.FromMilliseconds(delayMs);
-    }
-
-    /// <summary>
-    /// Enumerates an exception and all nested inner exceptions from outermost to innermost.
-    /// </summary>
-    /// <param name="exception">Root exception caught from an XUI v3 request or Telegram update handler.</param>
-    /// <returns>An enumerable containing the root exception followed by its inner exceptions.</returns>
-    private static IEnumerable<Exception> FlattenExceptionChain(Exception exception)
-    {
-        for (var current = exception; current != null; current = current.InnerException)
-            yield return current;
-    }
-
-    /// <summary>
-    /// Creates fresh HTTP content for a request attempt from a JSON body or prebuilt content.
-    /// </summary>
-    /// <param name="body">
-    /// Request body object. JSON objects are serialized into a new <see cref="StringContent"/> for every attempt.
-    /// Prebuilt <see cref="HttpContent"/> values should only be used by non-retried legacy callers.
-    /// </param>
-    /// <returns>A disposable HTTP content object, or <c>null</c> for body-less requests.</returns>
-    private static HttpContent BuildContent(object body)
-    {
-        if (body is HttpContent httpContent)
-            return httpContent;
-
-        return body == null
-            ? null
-            : new StringContent(SerializeBody(body), Encoding.UTF8, "application/json");
-    }
-
-    /// <summary>
-    /// Serializes a request body for exception diagnostics without exposing bearer tokens.
-    /// </summary>
-    /// <param name="body">The request body object passed to an XUI v3 API helper.</param>
-    /// <returns>A JSON string, a content placeholder, or <c>null</c> when no body was sent.</returns>
-    private static string SerializeBodyForLog(object body)
-    {
-        return body is HttpContent ? "<http-content>" : SerializeBody(body);
-    }
-
-    /// <summary>Builds one authenticated HTTP/1.1 request with connection reuse explicitly disabled.</summary>
-    /// <param name="method">Panel endpoint HTTP method.</param>
-    /// <param name="uri">Fully resolved panel URI; it may contain an account path and must remain private.</param>
-    /// <param name="content">Fresh per-attempt content, or null for a bodyless request.</param>
-    /// <param name="serverInfo">Panel descriptor containing the bearer-token source.</param>
-    /// <param name="configuration">Fallback bearer-token configuration.</param>
-    /// <param name="authenticate">Whether to attach panel authentication.</param>
-    /// <returns>A caller-owned request that must be disposed after its single send.</returns>
-    /// <remarks>
-    /// Exact HTTP/1.1 plus <c>Connection: close</c> makes connection behavior deterministic for the affected reverse
-    /// proxy and prevents a TLS record-integrity failure from leaving a reusable connection in the application.
-    /// </remarks>
-    private static HttpRequestMessage BuildRequest(
-        HttpMethod method,
-        Uri uri,
-        HttpContent content,
-        ServerInfo serverInfo,
-        IConfiguration configuration,
-        bool authenticate)
-    {
-        var request = new HttpRequestMessage(method, uri);
-        request.Version = HttpVersion.Version11;
-        request.VersionPolicy = HttpVersionPolicy.RequestVersionExact;
-        request.Headers.ConnectionClose = true;
-
-        if (authenticate)
-        {
-            var token = ResolveBearerToken(serverInfo, configuration);
-            if (!string.IsNullOrWhiteSpace(token))
-                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", StripBearerPrefix(token));
-        }
-
-        if (content != null)
-            request.Content = content;
-
-        return request;
-    }
-
-    private static Uri BuildPanelUri(ServerInfo serverInfo, string relativePath, IDictionary<string, string> query)
-    {
-        if (serverInfo == null)
-            throw new ArgumentNullException(nameof(serverInfo));
-        if (string.IsNullOrWhiteSpace(serverInfo.Url))
-            throw new InvalidOperationException("ServerInfo.Url is required.");
-
-        var baseUrl = serverInfo.Url.TrimEnd('/');
-        var rootPath = (serverInfo.RootPath ?? "").Trim('/');
-        var path = string.IsNullOrWhiteSpace(relativePath) ? "/" : relativePath;
-        if (!path.StartsWith("/"))
-            path = "/" + path;
-
-        if (!string.IsNullOrWhiteSpace(rootPath) &&
-            !path.StartsWith("/" + rootPath + "/", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(path, "/" + rootPath, StringComparison.OrdinalIgnoreCase))
-        {
-            path = "/" + rootPath + path;
-        }
-
-        var queryString = BuildQueryString(query);
-        return new Uri(baseUrl + path + queryString);
-    }
-
-    private static string BuildQueryString(IDictionary<string, string> query)
-    {
-        if (query == null || query.Count == 0)
-            return "";
-
-        var parts = query
-            .Where(kv => kv.Value != null)
-            .Select(kv => $"{Uri.EscapeDataString(kv.Key)}={Uri.EscapeDataString(kv.Value)}");
-        return "?" + string.Join("&", parts);
-    }
-
-    private static string ResolveBearerToken(ServerInfo serverInfo, IConfiguration configuration)
-    {
-        var appConfig = configuration?.Get<AppConfig>();
-        return !string.IsNullOrWhiteSpace(serverInfo.ApiToken)
-            ? serverInfo.ApiToken
-            : appConfig?.XuiV3ApiToken;
-    }
-
-    private static string StripBearerPrefix(string token)
-    {
-        const string prefix = "Bearer ";
-        return token.Trim().StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
-            ? token.Trim().Substring(prefix.Length)
-            : token.Trim();
-    }
-
-    private static string SerializeBody(object body)
-    {
-        return body == null ? null : JsonConvert.SerializeObject(body, JsonSettings);
-    }
+        => XuiTransport.IsTlsRecordIntegrityFailure(exception);
 
     private static string EscapePath(string value)
     {
@@ -3391,70 +2335,6 @@ public enum XuiPanelApiVersion
     V3 = 3
 }
 
-public class XuiV3ApiResponse<T>
-{
-    [JsonProperty("success")]
-    public bool Success { get; set; }
-
-    [JsonProperty("msg")]
-    public string Msg { get; set; }
-
-    [JsonProperty("obj")]
-    public T Obj { get; set; }
-}
-
-/// <summary>
-/// Represents a failed XUI v3 HTTP request while keeping its public exception message free of panel secrets.
-/// </summary>
-/// <remarks>
-/// <see cref="RequestUri"/>, <see cref="ResponseBody"/>, and <see cref="RequestBody"/> are internal diagnostic data
-/// and must never be sent to Telegram users. The base <see cref="Exception.Message"/> deliberately contains only
-/// the status code and method so accidental user-facing exception rendering cannot disclose the private panel host,
-/// root path, endpoint, response, token, cookie, or request payload.
-/// </remarks>
-public class XuiV3ApiException : Exception
-{
-    /// <summary>HTTP method used by the failed panel request.</summary>
-    public string RequestMethod { get; }
-
-    /// <summary>
-    /// Full private panel request URI retained only for internal diagnostics. Never expose this value to Telegram.
-    /// </summary>
-    public string RequestUri { get; }
-
-    /// <summary>Numeric HTTP status code, or zero when no HTTP response was received.</summary>
-    public int StatusCode { get; }
-
-    /// <summary>Raw panel/proxy response retained only for internal diagnostics.</summary>
-    public string ResponseBody { get; }
-
-    /// <summary>Sanitized request body snapshot retained only for internal diagnostics.</summary>
-    public string RequestBody { get; }
-
-    /// <summary>
-    /// Creates a redacted XUI v3 request exception with separate internal diagnostic properties.
-    /// </summary>
-    /// <param name="requestMethod">HTTP method used for the failed request.</param>
-    /// <param name="requestUri">
-    /// Full private panel URI. It is required for internal diagnostics but must never be displayed to Telegram users.
-    /// </param>
-    /// <param name="statusCode">HTTP response status, or zero for a transport failure without a response.</param>
-    /// <param name="responseBody">Raw provider response retained internally; it may be empty.</param>
-    /// <param name="requestBody">Sanitized request snapshot retained internally; it may be empty.</param>
-    /// <remarks>
-    /// Log diagnostic properties only to trusted operational sinks. User-facing code must call
-    /// <see cref="XuiV3UserSafeError.ForAccountCreation(Exception)"/> instead of rendering this exception.
-    /// </remarks>
-    public XuiV3ApiException(string requestMethod, string requestUri, int statusCode, string responseBody, string requestBody)
-        : base($"XUI v3 request failed with HTTP status {statusCode} for {requestMethod}.")
-    {
-        RequestMethod = requestMethod;
-        RequestUri = requestUri;
-        StatusCode = statusCode;
-        ResponseBody = responseBody;
-        RequestBody = requestBody;
-    }
-}
 
 /// <summary>Resolved provisioning inputs and private persistence dependencies for one XUI v3 account.</summary>
 /// <remarks>
@@ -3600,103 +2480,6 @@ public class XuiV3AccountCreationResult
     public JToken RawResponse { get; set; }
 }
 
-public class XuiV3ClientCreateRequest
-{
-    [JsonProperty("client")]
-    public XuiV3ClientPayload Client { get; set; }
-
-    [JsonProperty("inboundIds")]
-    public List<int> InboundIds { get; set; } = new List<int>();
-}
-
-public class XuiV3ClientPayload
-{
-    [JsonProperty("email")]
-    public string Email { get; set; }
-
-    /// <summary>
-    /// Protocol UUID read from the global clients API's <c>uuid</c> response property.
-    /// </summary>
-    /// <remarks>
-    /// This is an internal canonical property. Before an update request is sent,
-    /// <see cref="ApiServicev3.UpdateClientAsync"/> maps it to the 3x-ui wire-client property <c>id</c>; it must not be
-    /// serialized directly as <c>uuid</c> in an update body.
-    /// </remarks>
-    [JsonProperty("uuid")]
-    public string Uuid { get; set; }
-
-    [JsonProperty("password")]
-    public string Password { get; set; }
-
-    [JsonProperty("totalGB")]
-    public long TotalGB { get; set; }
-
-    [JsonProperty("expiryTime")]
-    public long ExpiryTime { get; set; }
-
-    [JsonProperty("tgId")]
-    public long TgId { get; set; }
-
-    [JsonProperty("limitIp")]
-    public int LimitIp { get; set; }
-
-    [JsonProperty("enable")]
-    public bool Enable { get; set; } = true;
-
-    [JsonProperty("subId")]
-    public string SubId { get; set; }
-
-    [JsonProperty("flow")]
-    public string Flow { get; set; }
-
-    [JsonProperty("comment")]
-    public string Comment { get; set; }
-
-    [JsonProperty("group")]
-    public string Group { get; set; }
-
-    [JsonProperty("reverse")]
-    public JToken Reverse { get; set; }
-
-    [JsonExtensionData]
-    public IDictionary<string, JToken> Extra { get; set; }
-}
-
-public class XuiV3Client : XuiV3ClientPayload
-{
-    [JsonProperty("id")]
-    public int Id { get; set; }
-
-    [JsonProperty("inboundIds")]
-    public List<int> InboundIds { get; set; } = new List<int>();
-
-    [JsonProperty("traffic")]
-    public XuiV3ClientTraffic Traffic { get; set; }
-}
-
-public class XuiV3ClientTraffic
-{
-    [JsonProperty("email")]
-    public string Email { get; set; }
-
-    [JsonProperty("up")]
-    public long Up { get; set; }
-
-    [JsonProperty("down")]
-    public long Down { get; set; }
-
-    [JsonProperty("total")]
-    public long Total { get; set; }
-
-    [JsonProperty("totalGB")]
-    public long TotalGB { get; set; }
-
-    [JsonProperty("expiryTime")]
-    public long ExpiryTime { get; set; }
-
-    [JsonProperty("enable")]
-    public bool Enable { get; set; }
-}
 
 public class XuiV3ClientPageQuery
 {
@@ -3923,27 +2706,4 @@ public class XuiV3ApiTokenCreated : XuiV3ApiTokenInfo
 {
     [JsonProperty("token")]
     public string Token { get; set; }
-}
-
-/// <summary>
-/// Exact JSON body accepted by <c>POST /panel/api/clients/updateTraffic/{email}</c>.
-/// </summary>
-/// <remarks>
-/// Proved against upstream 3x-ui v3.7.0/v3.4.2 <c>ClientController.updateTrafficByEmail</c>, which binds struct
-/// fields tagged <c>json:"upload"</c> and <c>json:"download"</c>. Every property carries an explicit
-/// <see cref="JsonPropertyAttribute" /> so a future C# rename cannot silently change the wire contract: the panel ignores
-/// unknown fields and would answer HTTP 200 while storing zero, which is data loss rather than an error.
-///
-/// Both values are absolute counters, not deltas, and this endpoint changes nothing except the single shared
-/// <c>client_traffics</c> row selected by email.
-/// </remarks>
-internal sealed class XuiV3TrafficUpdateRequest
-{
-    /// <summary>Absolute uploaded byte counter to store in <c>client_traffics.up</c>.</summary>
-    [JsonProperty("upload")]
-    public long Upload { get; set; }
-
-    /// <summary>Absolute downloaded byte counter to store in <c>client_traffics.down</c>.</summary>
-    [JsonProperty("download")]
-    public long Download { get; set; }
 }

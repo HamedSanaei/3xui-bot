@@ -110,6 +110,7 @@ public sealed class XuiV3TrafficContractTests
         var readBack = await ApiServicev3.GetClientTrafficAsync(
             panel.ServerInfo, configuration, "cust-global");
         Assert.True(readBack.Success, readBack.Msg);
+        Assert.NotNull(readBack.Obj);
 
         // The local row is zero, but the offline overlay still reports the consumed usage.
         Assert.Equal(0, panel.ReadTraffic("cust-global")["up"]!.Value<long>());
@@ -144,6 +145,7 @@ public sealed class XuiV3TrafficContractTests
         var readBack = await ApiServicev3.GetClientTrafficAsync(
             panel.ServerInfo, configuration, "cust-reset");
         Assert.True(readBack.Success, readBack.Msg);
+        Assert.NotNull(readBack.Obj);
 
         // Every usage source is cleared, including the sources a counter write cannot reach.
         Assert.Equal(0, readBack.Obj.Up);
@@ -182,6 +184,7 @@ public sealed class XuiV3TrafficContractTests
         var readBack = await ApiServicev3.GetClientTrafficAsync(
             panel.ServerInfo, configuration, "cust-replay");
         Assert.True(readBack.Success, readBack.Msg);
+        Assert.NotNull(readBack.Obj);
         Assert.Equal(0, readBack.Obj.Up);
         Assert.Equal(0, readBack.Obj.Down);
         Assert.True(readBack.Obj.Enable);
@@ -299,6 +302,7 @@ public sealed class XuiV3TrafficContractTests
 
         var traffic = await ApiServicev3.GetClientTrafficAsync(panel.ServerInfo, configuration, "cust-quota");
         Assert.True(traffic.Success, traffic.Msg);
+        Assert.NotNull(traffic.Obj);
 
         // Exact ordered entitlement, with zero provisional usage deducted from it.
         Assert.Equal(OneGibBytes * 50, traffic.Obj.TotalGB);
@@ -342,6 +346,7 @@ public sealed class XuiV3TrafficContractTests
         var readBack = await ApiServicev3.GetClientTrafficAsync(
             panel.ServerInfo, configuration, "cust-barrier");
         Assert.True(readBack.Success, readBack.Msg);
+        Assert.NotNull(readBack.Obj);
 
         // The reset still does its job: every usage source is cleared.
         Assert.Equal(0, readBack.Obj.Up);
@@ -380,6 +385,7 @@ public sealed class XuiV3TrafficContractTests
         var readBack = await ApiServicev3.GetClientTrafficAsync(
             panel.ServerInfo, configuration, "cust-readmit");
         Assert.True(readBack.Success, readBack.Msg);
+        Assert.NotNull(readBack.Obj);
 
         Assert.True(readBack.Obj.Enable);
         Assert.Equal(1, panel.EnableMutationCount);
@@ -433,6 +439,7 @@ public sealed class XuiV3TrafficContractTests
         var before = await ApiServicev3.GetClientTrafficAsync(
             panel.ServerInfo, configuration, "cust-preserve");
         Assert.True(before.Success, before.Msg);
+        Assert.NotNull(before.Obj);
         var preservedUp = before.Obj.Up;
         var preservedDown = before.Obj.Down;
         Assert.NotEqual(0, preservedUp);
@@ -458,6 +465,7 @@ public sealed class XuiV3TrafficContractTests
         var after = await ApiServicev3.GetClientTrafficAsync(
             panel.ServerInfo, configuration, "cust-preserve");
         Assert.True(after.Success, after.Msg);
+        Assert.NotNull(after.Obj);
 
         // With the corrected body these round-trip; with the old `up`/`down` body both reads were zero.
         Assert.Equal(preservedUp, after.Obj.Up);

@@ -6,7 +6,8 @@
 
 [Adminbot.sln](../../Adminbot.sln) contains the root [web application](../../Adminbot.csproj),
 [Domain](../../src/Adminbot.Domain/Adminbot.Domain.csproj), [Application](../../src/Adminbot.Application/Adminbot.Application.csproj),
-[Telegram](../../src/Adminbot.Telegram/Adminbot.Telegram.csproj)
+[Telegram](../../src/Adminbot.Telegram/Adminbot.Telegram.csproj),
+[Infrastructure](../../src/Adminbot.Infrastructure/Adminbot.Infrastructure.csproj)
 and the non-publishable [xUnit suite](../../Adminbot.Tests/Adminbot.Tests.csproj). The suite explicitly
 compiles only top-level `*.cs` files. [Shared library defaults](../../src/Directory.Build.props) enable
 nullable analysis without changing the transitional executable. The root `Domain/` still contains
@@ -44,6 +45,18 @@ projects single-action snapshots for [StorefrontAccess](../../src/Adminbot.Appli
 Owner UI, funding reads and new wallet admission use those decisions. The host still authenticates updates,
 reloads rows, checks revisions inside existing writes and reconciles immutable receipts before new spend.
 No schema change, new context, grant cache or second wallet writer is involved.
+
+For phase 8, [XUI Infrastructure](../../src/Adminbot.Infrastructure/Xui) builds and sends v3 requests,
+normalizes client detail and update formats, and translates failures into status codes and fixed messages.
+It also owns cookie-authenticated legacy client writes. The [v3 facade](../../Services/ApiServicev3.cs)
+adapts host settings, endpoint selection and timing. [Legacy login](../../Services/ApiService.cs), cookie
+persistence and v2 lookups remain in the host. Existing workflows own authorization, creation claims,
+read-back and settlement. No panel DTO enters Application or Domain.
+
+Only GET, HEAD and the explicit read-only POST routes can retry transient failures. A single-attempt
+hint always wins. No write follows redirects, even with a legacy idempotent hint. A missing or conflicting
+acknowledgement never proves rejection. Reconcile against the original identity before resolving a claim.
+See the [contract tests](../../Adminbot.Tests/XuiPanelContractTests.cs) for request counts and redaction.
 
 For pricing, [the catalog adapter](../../Services/XuiV3PurchaseService.cs) resolves eligibility and
 two rates from one catalog. [Domain pricing](../../src/Adminbot.Domain/Pricing) handles unit arithmetic;
