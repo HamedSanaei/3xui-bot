@@ -34,7 +34,7 @@ printf '%s\n' "$step" >> "$TEST_ROOT/gate.log"
 [[ "${MOCK_FAIL:-}" != "$step" ]] || exit 23
 if [[ "$step" == sln ]]; then
   printf '%s\n' Adminbot.csproj src/Adminbot.Domain/Adminbot.Domain.csproj src/Adminbot.Application/Adminbot.Application.csproj \
-    Adminbot.Tests/Adminbot.Tests.csproj tests/Secondary/Secondary.csproj
+    src/Adminbot.Telegram/Adminbot.Telegram.csproj Adminbot.Tests/Adminbot.Tests.csproj tests/Secondary/Secondary.csproj
 elif [[ "$step" == msbuild ]]; then
   kind=Library
   test_project=false
@@ -47,6 +47,10 @@ elif [[ "$step" == msbuild ]]; then
     src/Adminbot.Domain/*)
       if [[ "${MOCK_FAIL:-}" == outward ]]; then references='{"FullPath":"Adminbot.csproj"}'; fi
       if [[ "${MOCK_FAIL:-}" == domain-sdk ]]; then packages='{"Identity":"Telegram.Bot"}'; fi ;;
+    src/Adminbot.Telegram/*)
+      if [[ "${MOCK_FAIL:-}" == telegram-outward ]]; then references='{"FullPath":"Adminbot.csproj"}'; fi
+      if [[ "${MOCK_FAIL:-}" == telegram-domain ]]; then references='{"FullPath":"src/Adminbot.Domain/Adminbot.Domain.csproj"}'; fi
+      if [[ "${MOCK_FAIL:-}" == telegram-ef ]]; then packages='{"Identity":"Microsoft.EntityFrameworkCore"}'; fi ;;
   esac
   if [[ "${MOCK_FAIL:-}" == duplicate && "$2" == src/* ]]; then sources='{"FullPath":"shared.cs"}'; fi
   printf '{"Properties":{"OutputType":"%s","IsTestProject":"%s","IsPublishable":"false"},"Items":{"Compile":[%s],"ProjectReference":[%s],"PackageReference":[%s],"FrameworkReference":[],"Content":[],"None":[],"EmbeddedResource":[]}}\n' \
@@ -75,6 +79,7 @@ elif [[ "$step" == publish ]]; then
   cp -r "$TEST_ROOT/fixtures/publish/." "$output/"
   [[ "${MOCK_FAIL:-}" != missingexec ]] || rm "$output/Adminbot"
   [[ "${MOCK_FAIL:-}" != missinglib ]] || rm "$output/Adminbot.Domain.dll"
+  [[ "${MOCK_FAIL:-}" != missingtelegramlib ]] || rm "$output/Adminbot.Telegram.dll"
   [[ "${MOCK_FAIL:-}" != extrahost ]] || touch "$output/Second.runtimeconfig.json"
   [[ "${MOCK_FAIL:-}" != testdep ]] || touch "$output/xunit.core.dll"
 fi
@@ -104,7 +109,7 @@ if [[ "$#" -gt 1 ]]; then
 fi
 SH
 chmod +x "$test_root/fixtures/publish/Adminbot"
-for file in Adminbot.dll Adminbot.deps.json Adminbot.runtimeconfig.json Adminbot.Domain.dll Adminbot.Application.dll; do
+for file in Adminbot.dll Adminbot.deps.json Adminbot.runtimeconfig.json Adminbot.Domain.dll Adminbot.Application.dll Adminbot.Telegram.dll; do
   printf 'runtime\n' > "$test_root/fixtures/publish/$file"
 done
 cat > "$test_root/fixtures/complete.trx" <<'XML'
@@ -115,8 +120,8 @@ cat > "$test_root/fixtures/incomplete.trx" <<'XML'
 XML
 
 # Deliberately call under an OR-list, reproducing the Bash errexit suppression behind failed run 37996826248.
-for step in tool restore build sln omitted msbuild outward domain-sdk duplicate discovery test second-suite incomplete emptytests \
-            user-ef credentials-ef publish missingexec missinglib extrahost testdep fresh-migration identity; do
+for step in tool restore build sln omitted msbuild outward domain-sdk telegram-outward telegram-domain telegram-ef duplicate discovery test second-suite incomplete emptytests \
+            user-ef credentials-ef publish missingexec missinglib missingtelegramlib extrahost testdep fresh-migration identity; do
   : > "$test_root/gate.log"
   export MOCK_FAIL="$step"
   if ( verify_release "$sha" "$test_root/output-$step" "$test_root/source" ) > "$test_root/failure.log" 2>&1; then

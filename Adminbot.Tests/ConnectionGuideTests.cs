@@ -1,6 +1,7 @@
 using System.Reflection;
 using Adminbot.Domain;
 using Adminbot.Services;
+using Adminbot.Telegram.Downloads;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;

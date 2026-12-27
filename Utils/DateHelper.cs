@@ -4,6 +4,8 @@ using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
 
+using Adminbot.Telegram.Formatting;
+
 namespace Adminbot.Utils
 {
     static class DateHelper
@@ -23,10 +25,10 @@ namespace Adminbot.Utils
                 GregorianDate.Hour,
                 GregorianDate.Minute);
         }
-        public static string FormatCurrency(this long value)
-        {
-            CultureInfo cultureInfo = new CultureInfo("fa-IR"); // Persian (Iran) culture
-            return value.ToString("N0", cultureInfo) + " تومان";
-        }
+
+        /// <summary>Formats a whole-toman value using the shared Persian Telegram currency helper.</summary>
+        /// <param name="value">Monetary amount in whole Iranian toman.</param>
+        /// <returns>Formatted <c>fa-IR</c> numeric text followed by <c> تومان</c>.</returns>
+        public static string FormatCurrency(this long value) => TelegramHtml.FormatTomanFa(value);
     }
 }

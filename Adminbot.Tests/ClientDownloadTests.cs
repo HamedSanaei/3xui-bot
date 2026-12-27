@@ -6,6 +6,7 @@ using Adminbot.Application.ClientDownloads;
 using Adminbot.Domain;
 using Adminbot.Services;
 using Adminbot.Services.AppleMobileConfig;
+using Adminbot.Telegram.Downloads;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Telegram.Bot;
@@ -201,6 +202,7 @@ public sealed partial class ConcurrencyTests
         var result = await service.GetLatestAsync(ClientDownloadPlatform.Ios, CancellationToken.None);
 
         Assert.True(result.Success);
+        Assert.NotNull(result.Link);
         Assert.Equal("https://apps.apple.com/us/app/v2box-v2ray-client/id6446814690", result.Link.DownloadUrl);
         Assert.False(result.Link.IsStale);
         Assert.Equal(0, handler.CallCount);
@@ -239,6 +241,7 @@ public sealed partial class ConcurrencyTests
         var result = await service.GetLatestAsync(ClientDownloadPlatform.Windows, CancellationToken.None);
 
         Assert.True(result.Success);
+        Assert.NotNull(result.Link);
         Assert.Equal("v2rayN-windows-64.zip", result.Link.FileName);
         Assert.Equal("7.24.9", result.Link.Version);
         Assert.Equal("https://github.com/2dust/v2rayN/releases/download/7.24.9/v2rayN-windows-64.zip", result.Link.DownloadUrl);
@@ -301,6 +304,7 @@ public sealed partial class ConcurrencyTests
         var result = await service.GetLatestAsync(ClientDownloadPlatform.Android, CancellationToken.None);
 
         Assert.True(result.Success);
+        Assert.NotNull(result.Link);
         Assert.Equal("v2rayNG_2.2.6_arm64-v8a.apk", result.Link.FileName);
         Assert.DoesNotContain("-fdroid", result.Link.FileName, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("v7a", result.Link.FileName, StringComparison.OrdinalIgnoreCase);
@@ -330,6 +334,7 @@ public sealed partial class ConcurrencyTests
         var result = await service.GetLatestAsync(ClientDownloadPlatform.Android, CancellationToken.None);
 
         Assert.True(result.Success);
+        Assert.NotNull(result.Link);
         Assert.Equal("2.2.6", result.Link.Version);
     }
 
@@ -356,6 +361,7 @@ public sealed partial class ConcurrencyTests
         var result = await service.GetLatestAsync(ClientDownloadPlatform.Android, CancellationToken.None);
 
         Assert.True(result.Success);
+        Assert.NotNull(result.Link);
         Assert.Equal("v2rayNG_arm64-v8a.apk", result.Link.FileName);
     }
 
@@ -499,6 +505,7 @@ public sealed partial class ConcurrencyTests
         // A later caller inside the freshness window reuses the cached entry without another request.
         var cached = await service.GetLatestAsync(ClientDownloadPlatform.Windows, CancellationToken.None);
         Assert.True(cached.Success);
+        Assert.NotNull(cached.Link);
         Assert.False(cached.Link.IsStale);
         Assert.Equal(1, handler.CallCount);
 
@@ -560,6 +567,7 @@ public sealed partial class ConcurrencyTests
         var stale = await service.GetLatestAsync(ClientDownloadPlatform.Windows, CancellationToken.None);
 
         Assert.True(stale.Success);
+        Assert.NotNull(stale.Link);
         Assert.True(stale.Link.IsStale);
         Assert.Equal("7.24.9", stale.Link.Version);
 

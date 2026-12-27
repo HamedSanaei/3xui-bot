@@ -2,6 +2,8 @@ using Microsoft.EntityFrameworkCore;
 using Adminbot.Domain;
 using Adminbot.Domain.Logging;
 using Adminbot.Domain.Pricing;
+using Adminbot.Telegram.Formatting;
+using Adminbot.Telegram.Tariffs;
 using Adminbot.Utils;
 using Newtonsoft.Json;
 using Microsoft.Extensions.Configuration;
@@ -637,15 +639,12 @@ public class XuiV3PurchaseService
     /// </example>
     public static string BuildDurationSelectionText(XuiV3ServiceDefinition service, string heading)
     {
-        var prompt = heading?.TrimEnd() ?? string.Empty;
-        if (!SupportsCustomDurationDays(service))
-            return prompt;
-
-        var policy = service.CustomDurationDays;
-        return prompt +
-               "\n\nیا تعداد روز دلخواه را فقط به‌صورت عدد بفرستید." +
-               "\nمثلاً عدد 3 یعنی 3 روز." +
-               $"\nبازه مجاز: {policy.MinimumDays} تا {policy.MaximumDays} روز.";
+        var supportsCustom = SupportsCustomDurationDays(service);
+        return TariffPresenter.BuildDurationSelectionText(
+            heading,
+            supportsCustom,
+            supportsCustom ? service.CustomDurationDays.MinimumDays : 0,
+            supportsCustom ? service.CustomDurationDays.MaximumDays : 0);
     }
 
     /// <summary>
@@ -662,13 +661,10 @@ public class XuiV3PurchaseService
     /// var label = XuiV3PurchaseService.FormatDurationSelectionKey("days-3");
     /// </code>
     /// </example>
-    public static string FormatDurationSelectionKey(string durationKey)
-    {
-        if (TryParseCanonicalCustomDurationKey(durationKey, out var days))
-            return $"{days} روز (دلخواه)";
-
-        return durationKey ?? string.Empty;
-    }
+    public static string FormatDurationSelectionKey(string durationKey) =>
+        TariffPresenter.FormatDurationSelectionKey(
+            durationKey,
+            TryParseCanonicalCustomDurationKey(durationKey, out var days) ? days : null);
 
     /// <summary>
     /// Calculates every authoritative price component for one metered service account.
@@ -888,34 +884,25 @@ public class XuiV3PurchaseService
     public static string BuildMeteredPriceBreakdownText(XuiV3ResolvedPurchase resolved)
     {
         var breakdown = resolved?.MeteredPriceBreakdown;
-        if (breakdown == null)
-            return string.Empty;
-
-        var builder = new System.Text.StringBuilder();
-        builder.AppendLine("جزئیات محاسبه قیمت هر اکانت:");
-        builder.AppendLine(
-            $"• حجم: {breakdown.TrafficGb} GB × نرخ هر گیگ {breakdown.PricePerGbToman.FormatCurrency()} " +
-            $"= جمع حجم {breakdown.TrafficSubtotalToman.FormatCurrency()}");
-
-        if (breakdown.IsLifetime)
-        {
-            var roundingText = breakdown.RawTotalToman == breakdown.TotalPriceToman
-                ? string.Empty
-                : " (گرد شده رو به بالا)";
-            builder.AppendLine(
-                $"• زمان نامحدود: جمع حجم × ضریب {FormatLifetimeMultiplier(breakdown.LifetimePriceMultiplier)} " +
-                $"= {breakdown.TotalPriceToman.FormatCurrency()}{roundingText}");
-        }
-        else
-        {
-            builder.AppendLine(
-                $"• زمان: {breakdown.DurationDays} روز × نرخ هر روز {breakdown.PricePerDayToman.FormatCurrency()} " +
-                $"= جمع زمان {breakdown.DurationSubtotalToman.FormatCurrency()}");
-        }
-
-        builder.Append($"• جمع قیمت هر اکانت: {breakdown.TotalPriceToman.FormatCurrency()}");
-        return builder.ToString();
+        return breakdown == null
+            ? string.Empty
+            : TariffPresenter.BuildMeteredPriceBreakdownText(ToBreakdownView(breakdown));
     }
+
+    /// <summary>Projects a resolved metered breakdown into the immutable presentation view.</summary>
+    /// <param name="breakdown">Authoritative breakdown returned by <see cref="CalculateMeteredPriceBreakdown"/>.</param>
+    /// <returns>Detached presentation DTO without pricing behavior.</returns>
+    private static MeteredBreakdownView ToBreakdownView(XuiV3MeteredPriceBreakdown breakdown) => new(
+        breakdown.TrafficGb,
+        breakdown.PricePerGbToman,
+        breakdown.TrafficSubtotalToman,
+        breakdown.DurationDays,
+        breakdown.PricePerDayToman,
+        breakdown.DurationSubtotalToman,
+        breakdown.LifetimePriceMultiplier,
+        breakdown.IsLifetime,
+        breakdown.RawTotalToman,
+        breakdown.TotalPriceToman);
 
     /// <summary>
     /// Checks whether a metered traffic amount satisfies the configured service minimum.
@@ -1086,31 +1073,18 @@ public class XuiV3PurchaseService
 
         var accountCount = NormalizeAccountCount(selection.AccountCount);
         var totalPrice = PricePolicy.ForAccounts(resolved.PriceToman, accountCount);
-        var text = "سفارش جدید\n";
-        text += $"نوع سرویس: {XuiCustomerServiceText.Label(resolved.Service)}\n";
-        text += $"تعداد اکانت: {accountCount}\n";
-        text += resolved.IsUnlimited
-            ? $"حد مصرف منصفانه هر اکانت: {FormatTrafficSize(resolved.TrafficBytes, resolved.TrafficGb)}\n"
-            : $"حجم هر اکانت: {FormatTrafficSize(resolved.TrafficBytes, resolved.TrafficGb)}\n";
-
-        text += resolved.DurationDays <= 0
-            ? "مدت: نامحدود\n"
-            : $"مدت: {resolved.DurationDays} روز\n";
-
-        if (resolved.IsUnlimited)
-            text += $"تعداد کاربر مجاز: {resolved.LimitIp}\n";
-
-        var priceBreakdownText = BuildMeteredPriceBreakdownText(resolved);
-        if (!string.IsNullOrWhiteSpace(priceBreakdownText))
-            text += $"\n{priceBreakdownText}\n";
-
-        text += $"قیمت هر اکانت: {resolved.PriceToman.FormatCurrency()}\n";
-        text += $"قیمت کل: {totalPrice.FormatCurrency()}\n";
-        if (!string.IsNullOrWhiteSpace(selection.UserComment))
-            text += $"کامنت: {selection.UserComment}\n";
-
-        text += "\nبرای ساخت اکانت، تایید نهایی را بزنید.";
-        return text;
+        return TariffPresenter.BuildPurchaseSummaryText(new PurchaseSummaryView(
+            ServiceSalesPolicy.GetCategory(resolved.Service),
+            accountCount,
+            resolved.IsUnlimited,
+            resolved.TrafficBytes,
+            resolved.TrafficGb,
+            resolved.DurationDays,
+            resolved.LimitIp,
+            resolved.PriceToman,
+            totalPrice,
+            selection.UserComment,
+            resolved.MeteredPriceBreakdown == null ? null : ToBreakdownView(resolved.MeteredPriceBreakdown)));
     }
 
     /// <summary>
@@ -1138,68 +1112,64 @@ public class XuiV3PurchaseService
     /// </example>
     public string BuildTariffsText(bool isColleague)
     {
-        var roleText = isColleague ? "همکار" : "کاربر عادی";
-        var builder = new System.Text.StringBuilder();
-        builder.AppendLine("📋 <b>تعرفه سرویس‌ها</b>");
-        builder.AppendLine($"نوع حساب شما: <code>{Html(roleText)}</code>");
-        builder.AppendLine();
-        builder.AppendLine("⭐ پیشنهاد ما برای استفاده روزمره، پلن‌های نامحدود با حد مصرف منصفانه است.");
-        builder.AppendLine("🛡 برای شرایط قطعی اینترنت، اختلال شدید یا شرایط جنگی، حتماً یک کانفیگ <b>نت ملی</b> با زمان انقضای <b>نامحدود</b> هم داشته باشید.");
-        builder.AppendLine("📍 در حال حاضر لوکیشن‌های آلمان، آمریکا و فنلاند فعال هستند و به‌زودی لوکیشن‌های بیشتری مثل ترکیه هم اضافه می‌شود.");
-
+        var sections = new List<OwnedTariffServiceView>();
         foreach (var service in GetEnabledServices())
         {
-            builder.AppendLine();
-            builder.AppendLine("━━━━━━━━━━━━");
-
             if (service.IsUnlimited)
             {
-                builder.AppendLine($"♾ <b>{Html(service.DisplayName)}</b>");
                 var plans = GetUnlimitedPlansForOwnedBot(service, isColleague)
                     .OrderBy(plan => plan.Days)
+                    .Select(plan => new TariffUnlimitedPlanView(
+                        plan.DisplayName,
+                        plan.Days,
+                        plan.FairUsageGb,
+                        plan.MaxUsers,
+                        plan.Price.GetForRole(isColleague)))
                     .ToList();
-
-                foreach (var plan in plans)
-                {
-                    builder.AppendLine($"• <b>{Html(plan.DisplayName)}</b>");
-                    builder.AppendLine($"  مدت: <code>{plan.Days} روز</code> | حد مصرف منصفانه: <code>{plan.FairUsageGb} GB</code>");
-                    builder.AppendLine($"  کاربران مجاز: <code>{plan.MaxUsers}</code> | قیمت: <code>{Html(plan.Price.GetForRole(isColleague).FormatCurrency())}</code>");
-                }
+                sections.Add(new OwnedTariffServiceView(
+                    service.Key,
+                    service.DisplayName,
+                    IsUnlimited: true,
+                    plans,
+                    PricePerGbToman: 0,
+                    Array.Empty<int>(),
+                    ShowDailyPrice: false,
+                    PricePerDayToman: 0,
+                    ShowLifetimeMultiplier: false,
+                    service.LifetimePriceMultiplier,
+                    Array.Empty<string>()));
             }
             else
             {
-                var titleIcon = string.Equals(service.Key, "national", StringComparison.OrdinalIgnoreCase) ? "🛡" : "🌐";
-                builder.AppendLine($"{titleIcon} <b>{Html(service.DisplayName)}</b>");
-                builder.AppendLine($"قیمت هر گیگ: <code>{Html(service.GetPricePerGb(isColleague).FormatCurrency())}</code>");
-
                 var visibleTrafficOptions = GetVisibleTrafficOptions(service);
-                if (visibleTrafficOptions.Count > 0)
-                    builder.AppendLine($"حجم‌ها: <code>{Html(string.Join(" / ", visibleTrafficOptions.Select(x => $"{x}GB")))}</code>");
-
                 var enabledDurations = GetEnabledDurationOptions(service);
                 var hasDailyPrice = (service.PricePerDay?.User ?? 0L) > 0 ||
                                     (service.PricePerDay?.Colleague ?? 0L) > 0;
-                if (hasDailyPrice && enabledDurations.Any(duration => duration.Days > 0))
-                    builder.AppendLine($"هزینه هر روز: <code>{Html(service.GetPricePerDay(isColleague).FormatCurrency())}</code>");
-                if ((hasDailyPrice || service.LifetimePriceMultiplier != 1D) &&
-                    enabledDurations.Any(duration => duration.Days == 0))
-                    builder.AppendLine($"ضریب مدت نامحدود: <code>{Html(FormatLifetimeMultiplier(service.LifetimePriceMultiplier))}</code>");
-
+                var showDailyPrice = hasDailyPrice && enabledDurations.Any(duration => duration.Days > 0);
+                var showLifetimeMultiplier = (hasDailyPrice || service.LifetimePriceMultiplier != 1D) &&
+                                             enabledDurations.Any(duration => duration.Days == 0);
                 var durations = enabledDurations
                     .OrderBy(duration => duration.Days)
                     .Select(duration => duration.Days <= 0
                         ? duration.DisplayName
                         : $"{duration.DisplayName} ({duration.Days} روز)")
-                    .ToList() ?? new List<string>();
-
-                if (durations.Count > 0)
-                    builder.AppendLine($"مدت‌ها: <code>{Html(string.Join(" / ", durations))}</code>");
+                    .ToList();
+                sections.Add(new OwnedTariffServiceView(
+                    service.Key,
+                    service.DisplayName,
+                    IsUnlimited: false,
+                    Array.Empty<TariffUnlimitedPlanView>(),
+                    service.GetPricePerGb(isColleague),
+                    visibleTrafficOptions,
+                    showDailyPrice,
+                    showDailyPrice ? service.GetPricePerDay(isColleague) : 0,
+                    showLifetimeMultiplier,
+                    service.LifetimePriceMultiplier,
+                    durations));
             }
         }
 
-        builder.AppendLine();
-        builder.AppendLine("برای خرید از «💳خرید اکانت جدید» و برای افزایش موجودی از «💰شارژ حساب کاربری» استفاده کنید.");
-        return builder.ToString();
+        return TariffPresenter.BuildOwnedTariffsHtml(isColleague, sections);
     }
 
     /// <summary>Compares the current profile balance to a role-priced batch without reserving funds.</summary>
@@ -1787,26 +1757,27 @@ public class XuiV3PurchaseService
     public string BuildCreatedAccountText(XuiV3AccountCreationResult result)
     {
         if (result == null || !result.Success)
-            return $"ساخت اکانت ناموفق بود.\n{XuiV3UserSafeError.ForAccountCreation(result?.Message)}";
-
-        var trafficLabel = IsUnlimitedAccount(result.Comment) ? "حد مصرف منصفانه" : "حجم";
-        var text = "✅ اکانت شما با موفقیت ساخته شد.\n\n";
-        text += $"👤 نام اکانت: <code>{System.Net.WebUtility.HtmlEncode(result.Email)}</code>\n";
-        text += $"📦 {trafficLabel}: <b>{System.Net.WebUtility.HtmlEncode(FormatTrafficSize(result.TrafficBytes, result.TrafficGb))}</b>\n";
-        text += $"📅 تاریخ انقضا: <b>{System.Net.WebUtility.HtmlEncode(FormatExpiry(result.ExpiryTime))}</b>\n\n";
-
-        if (!string.IsNullOrWhiteSpace(result.SubLink))
         {
-            text += "🔗 سابلینک:\n";
-            text += $"<code>{System.Net.WebUtility.HtmlEncode(result.SubLink)}</code>\n\n";
-            text += "📌 برای اتصال سریع، QR Code همین پیام را اسکن کنید.";
-        }
-        else
-        {
-            text += "⚠️ سابلینک ساخته نشد. مقدار xuiV3SubLinkBaseUrl یا مسیر subscription پنل را بررسی کنید.";
+            return TariffPresenter.BuildCreatedAccountHtml(new CreatedAccountView(
+                Success: false,
+                SafeFailureMessage: XuiV3UserSafeError.ForAccountCreation(result?.Message),
+                IsUnlimited: false,
+                Email: null,
+                TrafficBytes: 0,
+                TrafficGb: 0,
+                FormattedExpiry: string.Empty,
+                SubLink: null));
         }
 
-        return text;
+        return TariffPresenter.BuildCreatedAccountHtml(new CreatedAccountView(
+            Success: true,
+            SafeFailureMessage: null,
+            IsUnlimited: IsUnlimitedAccount(result.Comment),
+            Email: result.Email,
+            TrafficBytes: result.TrafficBytes,
+            TrafficGb: result.TrafficGb,
+            FormattedExpiry: FormatExpiry(result.ExpiryTime),
+            SubLink: result.SubLink));
     }
 
     private static string FormatExpiry(long expiryTime)
@@ -1832,21 +1803,8 @@ public class XuiV3PurchaseService
         return Math.Min(accountCount, MaxBulkAccountCount);
     }
 
-    public static string FormatTrafficSize(long trafficBytes, int fallbackTrafficGb = 0)
-    {
-        if (trafficBytes <= 0 && fallbackTrafficGb > 0)
-            trafficBytes = ApiService.ConvertGBToBytes(fallbackTrafficGb);
-
-        if (trafficBytes <= 0)
-            return "نامشخص";
-
-        const decimal gb = 1024m * 1024m * 1024m;
-        const decimal mb = 1024m * 1024m;
-        if (trafficBytes >= (long)gb)
-            return $"{trafficBytes / gb:0.##} GB";
-
-        return $"{trafficBytes / mb:0.##} MB";
-    }
+    public static string FormatTrafficSize(long trafficBytes, int fallbackTrafficGb = 0) =>
+        TelegramHtml.FormatTrafficSize(trafficBytes, fallbackTrafficGb);
 
     private static bool IsUnlimitedAccount(string comment)
     {
@@ -2051,10 +2009,8 @@ public class XuiV3PurchaseService
     /// var label = XuiV3PurchaseService.FormatLifetimeMultiplier(1.2D);
     /// </code>
     /// </example>
-    public static string FormatLifetimeMultiplier(double multiplier)
-    {
-        return multiplier.ToString("0.####", System.Globalization.CultureInfo.InvariantCulture);
-    }
+    public static string FormatLifetimeMultiplier(double multiplier) =>
+        TelegramHtml.FormatLifetimeMultiplier(multiplier);
 
     /// <summary>
     /// Builds the canonical persisted key for one validated custom duration.

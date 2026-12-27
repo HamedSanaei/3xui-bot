@@ -1,3 +1,5 @@
+using Adminbot.Telegram.Formatting;
+
 namespace Adminbot.Domain;
 
 /// <summary>
@@ -100,7 +102,7 @@ public sealed class PaymentSettlementNotification
     /// </remarks>
     /// <example><code>var text = BuildWalletCreditMessage("✅ واریز شما تایید شد.", receipt.AfterBalance);</code></example>
     public static string BuildWalletCreditMessage(string confirmationText, long balanceAfter) =>
-        $"{confirmationText}\n\n💰 موجودی حساب شما پس از شارژ: {balanceAfter:N0} تومان\n\nمی‌توانید از این اعتبار برای خرید یا تمدید اکانت استفاده کنید.\n⚠️ تا زمانی که خرید یا تمدید را انجام ندهید، وضعیت اکانت شما مانند قبل باقی می‌ماند. شارژ حساب به‌تنهایی به معنی فعال شدن اکانت نیست.";
+        TelegramHtml.BuildWalletCreditMessage(confirmationText, balanceAfter);
 
     /// <summary>Auto-generated users.db primary key.</summary>
     public int Id { get; set; }

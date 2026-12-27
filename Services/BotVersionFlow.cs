@@ -3,6 +3,7 @@ using Adminbot.Application.Releases;
 using Adminbot.Domain;
 using Adminbot.Domain.Releases;
 using Adminbot.Services;
+using Adminbot.Telegram.Releases;
 using Telegram.Bot;
 using Telegram.Bot.Exceptions;
 using Telegram.Bot.Types;
@@ -18,7 +19,7 @@ public sealed class BotVersionFlow(ReleaseHistory history, ReleaseNoticeStore st
     XuiV3PurchaseSessionStore sessions, ILogger<BotVersionFlow> logger)
 {
     /// <summary>Exact private reply-keyboard action shared across storefronts.</summary>
-    public const string Menu = "🆕 تغییرات ربات";
+    public const string Menu = ReleaseHistoryPresenter.MenuCommand;
 
     /// <summary>Reads the compiled, reviewed catalog, never a mutable server checkout or a tariff file.</summary>
     /// <returns>The complete version-matched history, safe for audience filtering, not direct forwarding.</returns>
@@ -44,8 +45,7 @@ public sealed class BotVersionFlow(ReleaseHistory history, ReleaseNoticeStore st
     /// <returns>True for an explicit history request; false for another bot or appended data.</returns>
     /// <remarks>No conversation state is read or reset.</remarks>
     internal static bool IsRequest(string text, string username) =>
-        text?.Trim() is Menu or "/version" || (!string.IsNullOrWhiteSpace(username) &&
-        string.Equals(text?.Trim(), "/version@" + username.TrimStart('@'), StringComparison.OrdinalIgnoreCase));
+        ReleaseHistoryPresenter.IsHistoryRequest(text, username);
 
     /// <summary>Shows history on request or offers a single notice during safe, idle private navigation.</summary>
     /// <param name="client">Required Telegram transport for the current update, never a different tenant.</param>
@@ -70,7 +70,7 @@ public sealed class BotVersionFlow(ReleaseHistory history, ReleaseNoticeStore st
 
         if (manual)
         {
-            foreach (var page in history.Pages(tenant, automatic: false))
+            foreach (var page in ReleaseHistoryPresenter.BuildHistoryPages(history, tenant))
                 await client.SendMessage(message.Chat.Id, page, cancellationToken: token);
             return true;
         }
@@ -78,8 +78,7 @@ public sealed class BotVersionFlow(ReleaseHistory history, ReleaseNoticeStore st
         var home = welcome != null && keyboard != null;
         var plainStart = TelegramNavigationCommandParser.TryParse(message.Text, BotContextAccessor.CurrentBotUsername,
             allowRefresh: !tenant, out var command) && string.IsNullOrEmpty(command.Payload);
-        if ((home ? !plainStart : message.Text?.Trim() is not ("🏠منو" or "منوی اصلی" or
-                "📋 تعرفه‌ها" or "تعرفه‌ها" or "💬 پشتیبانی" or "پشتیبانی" or "💻 ارتباط با ادمین" or ConnectionGuideFlow.MenuCommand))
+        if ((home ? !plainStart : !ReleaseHistoryPresenter.IsSafeIdleNavigationTrigger(message.Text))
             || sessions.TryGet(sender.Id, out _))
             return false;
 
@@ -88,22 +87,19 @@ public sealed class BotVersionFlow(ReleaseHistory history, ReleaseNoticeStore st
         var attempted = false;
         try
         {
-            var notice = history.Pages(tenant, automatic: true).SingleOrDefault();
-            var text = home && notice != null
-                ? welcome + "\n\n" + (tenant ? System.Net.WebUtility.HtmlEncode(notice) : notice)
-                : notice;
-            if (text?.Length > 4000)
+            var plan = ReleaseHistoryPresenter.ComposeAutomaticNotice(history, tenant, welcome, keyboard);
+            if (plan.ExceedsMessageLimit)
                 return false;
-            if (!await store.ClaimAsync(botId, sender.Id, key, notice != null, token))
+            if (!await store.ClaimAsync(botId, sender.Id, key, plan.HasNotice, token) || plan.Message is null)
                 return false;
 
             // A known refusal may be retried on another visit. A crash, 5xx or lost response stays uncertain.
             try
             {
                 attempted = true;
-                var sent = await client.SendMessage(message.Chat.Id, text,
-                    parseMode: home && tenant ? ParseMode.Html : ParseMode.None,
-                    replyMarkup: home ? keyboard : null, cancellationToken: token);
+                var sent = await client.SendMessage(message.Chat.Id, plan.Message.Text,
+                    parseMode: plan.Message.ParseMode,
+                    replyMarkup: plan.Message.ReplyMarkup, cancellationToken: token);
                 if (sent == null)
                     return home;
             }

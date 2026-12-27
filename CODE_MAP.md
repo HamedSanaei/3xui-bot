@@ -7,10 +7,22 @@
   [behavior and tests](docs/refactoring/BEHAVIOR.md), [measurements](docs/testing/baseline.md) and
   [open risks](docs/refactoring/RISKS.md). Use `scripts/phase0-coverage.py` on Coverlet JSON to separate
   migrations from application code. Keep the original allocation-test failure distinct from subsequent runs.
-- Phase 1: the root app is still the sole executable. `src/Adminbot.Domain` defines software targets;
-  `src/Adminbot.Application/ClientDownloads/GetClientDownloadMenu.cs` selects immutable menu choices.
-  `ClientDownloadFlow.TrySendMenuAsync` supplies the live switch after callback ACK and renders once
-  for owned and tenant. The legacy root `Domain/` is not the extracted library.
+- Phase 1: the root app is still the sole executable. `src/Adminbot.Domain` defines software targets and
+  commercial `ServiceSalesCategory`; `src/Adminbot.Application/ClientDownloads` selects immutable menu choices and
+  declares `IClientReleaseService`/`ClientReleaseLink`/`ClientReleaseResolution`. `ClientDownloadFlow` in the root
+  host supplies the live switch after callback ACK and sends once for owned and tenant. The legacy root `Domain/`
+  is not the extracted library.
+- Phase 5 (Telegram presentation): `src/Adminbot.Telegram` owns pure Persian message/HTML formatting
+  (`TelegramHtml`, `TelegramMessageContent`), custom-emoji catalog/text/button builders (`Ui/`), home/account/
+  admin menus (`StorefrontMenus`), service-family presentation (`CustomerServicePresenter`), owned/tenant tariff,
+  breakdown, purchase-summary and created-account renderers (`TariffPresenter`), Tetraminator/AtlasPay payment
+  presentation (`PaymentPresentation`), client-download callbacks/presenter (`ClientDownloadCallbacks`,
+  `ClientDownloadPresenter`), connection-guide/tutorial presentation (`ConnectionGuidePresenter`), and release-
+  history presentation (`ReleaseHistoryPresenter`). `Adminbot.Telegram` references only `Adminbot.Application` and
+  pinned `Telegram.Bot` 22.10.3.2; root host services (`ClientDownloadFlow`, `ConnectionGuideFlow`,
+  `BotVersionFlow`, `XuiCustomerServiceText`, `TelegramBotService`, `TenantBotService`, `XuiV3PurchaseService`)
+  retain access checks, state, DB/file/HTTP I/O, and Telegram sending. See `TelegramPresentationTests.cs` and
+  `ArchitectureTests.cs`.
 
 - Issues #9/#11 connection guide: `ConnectionGuideFlow` renders the shared Android/v2rayNG, iOS/V2Box and Windows/v2rayN
   chooser for owned and tenant home menus, legacy installation entries and new-purchase delivery. The guide opens a

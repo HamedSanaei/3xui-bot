@@ -8,8 +8,15 @@ import sys
 HOST = Path("Adminbot.csproj")
 DOMAIN = Path("src/Adminbot.Domain/Adminbot.Domain.csproj")
 APPLICATION = Path("src/Adminbot.Application/Adminbot.Application.csproj")
+TELEGRAM = Path("src/Adminbot.Telegram/Adminbot.Telegram.csproj")
 LEGACY_TESTS = Path("Adminbot.Tests/Adminbot.Tests.csproj")
-ALLOWED = {HOST: {APPLICATION, DOMAIN}, APPLICATION: {DOMAIN}, DOMAIN: set()}
+ALLOWED = {
+    HOST: {APPLICATION, DOMAIN, TELEGRAM},
+    TELEGRAM: {APPLICATION},
+    APPLICATION: {DOMAIN},
+    DOMAIN: set(),
+}
+TELEGRAM_ALLOWED_PACKAGES = {"Telegram.Bot"}
 
 
 def dotnet(*args):
@@ -47,6 +54,13 @@ def verify():
             if project == DOMAIN and (items["PackageReference"] or any(
                     ref["Identity"] != "Microsoft.NETCore.App" for ref in items["FrameworkReference"])):
                 raise ValueError("Domain must use the base class library only")
+            if project == APPLICATION and (items["PackageReference"] or any(
+                    ref["Identity"] != "Microsoft.NETCore.App" for ref in items["FrameworkReference"])):
+                raise ValueError("Application must not reference external SDK packages")
+            if project == TELEGRAM and (any(
+                    pkg["Identity"] not in TELEGRAM_ALLOWED_PACKAGES for pkg in items["PackageReference"]) or any(
+                    ref["Identity"] != "Microsoft.NETCore.App" for ref in items["FrameworkReference"])):
+                raise ValueError("Telegram layer may reference only the pinned Telegram.Bot package")
             for reference in items["ProjectReference"]:
                 target = Path(reference["FullPath"]).resolve().relative_to(root)
                 if target not in ALLOWED[project]:

@@ -1,16 +1,5 @@
 namespace Adminbot.Domain;
 
-/// <summary>Global commercial service families; individual catalog prices and storefront settings cannot override them.</summary>
-public enum ServiceSalesCategory
-{
-    /// <summary>Normal metered Internet services.</summary>
-    Normal,
-    /// <summary>National metered Internet services.</summary>
-    National,
-    /// <summary>All unlimited fair-usage plans.</summary>
-    Unlimited
-}
-
 /// <summary>Independent customer admission switches; disabling a sale does not disable renewal or vice versa.</summary>
 public enum ServiceSalesOperation
 {

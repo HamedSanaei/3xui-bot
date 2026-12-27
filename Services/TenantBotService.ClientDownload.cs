@@ -1,6 +1,7 @@
 using Adminbot.Application.ClientDownloads;
 using Adminbot.Domain;
 using Adminbot.Services;
+using Adminbot.Telegram.Downloads;
 using Telegram.Bot;
 using Telegram.Bot.Types;
 

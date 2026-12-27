@@ -3,6 +3,7 @@ using System.Text;
 using Adminbot.Application.ClientDownloads;
 using Adminbot.Domain;
 using Adminbot.Services;
+using Adminbot.Telegram.Downloads;
 using Telegram.Bot;
 using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
@@ -152,17 +153,8 @@ public partial class TelegramBotService
 
     /// <summary>Builds the safe HTML status text for the global latest-client-download panel.</summary>
     /// <returns>Text containing the live state and the exact configuration key, without secrets.</returns>
-    private string BuildClientDownloadPanelText()
-    {
-        var snapshot = _clientDownloadAvailability.Snapshot;
-        var builder = new StringBuilder("📥 <b>دانلود آخرین نسخه نرم‌افزار</b>\n\n");
-        builder.AppendLine(
-            $"وضعیت: {(snapshot.Enabled ? "✅ فعال" : "❌ غیرفعال")}\n" +
-            $"<code>{Html(ClientDownloadAvailabilityService.ConfigurationPropertyName)}</code>");
-        builder.AppendLine();
-        builder.Append("این تنظیم سراسری است و روی ربات اصلی و همه فروشگاه‌های tenant اثر می‌گذارد.");
-        return builder.ToString();
-    }
+    private string BuildClientDownloadPanelText() =>
+        BuildClientDownloadPanelContent().Text;
 
     /// <summary>
     /// Builds the revisioned toggle button for the global latest-client-download switch.
@@ -172,27 +164,20 @@ public partial class TelegramBotService
     /// The button encodes the revision it was rendered from, so a stale or replayed callback is rejected instead of
     /// overwriting a newer state.
     /// </remarks>
-    private InlineKeyboardMarkup BuildClientDownloadPanelMarkup()
+    private InlineKeyboardMarkup BuildClientDownloadPanelMarkup() =>
+        (InlineKeyboardMarkup)BuildClientDownloadPanelContent().ReplyMarkup;
+
+    /// <summary>Delegates super-admin download panel rendering to <see cref="ClientDownloadPresenter"/>.</summary>
+    /// <returns>Immutable HTML message and revisioned inline keyboard reflecting the current live switch.</returns>
+    private Adminbot.Telegram.Formatting.TelegramMessageContent BuildClientDownloadPanelContent()
     {
         var snapshot = _clientDownloadAvailability.Snapshot;
-        var issuedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var desired = !snapshot.Enabled;
-        var label = desired ? "✅ فعال کردن" : "❌ غیرفعال کردن";
-        return new InlineKeyboardMarkup(new[]
-        {
-            new[]
-            {
-                InlineKeyboardButton.WithCallbackData(
-                    label,
-                    $"{ClientDownloadAdminCallbackPrefix}{snapshot.Revision}:{issuedAt}:{(desired ? 1 : 0)}")
-            },
-            new[]
-            {
-                InlineKeyboardButton.WithCallbackData(
-                    "🔄 تازه‌سازی",
-                    $"{ClientDownloadAdminCallbackPrefix}{snapshot.Revision}:{issuedAt}:refresh")
-            }
-        });
+        return ClientDownloadPresenter.BuildAdminPanel(
+            snapshot.Enabled,
+            snapshot.Revision,
+            DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            ClientDownloadAvailabilityService.ConfigurationPropertyName,
+            ClientDownloadAdminCallbackPrefix);
     }
 
     /// <summary>

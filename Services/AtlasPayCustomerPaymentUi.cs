@@ -1,14 +1,17 @@
-using System.Globalization;
-using System.Net;
 using Adminbot.Domain;
+using Adminbot.Telegram.Payments;
 using Telegram.Bot.Types.ReplyMarkups;
 
-/// <summary>Builds customer-facing AtlasPay payment instructions without persisting full merchant card details.</summary>
+/// <summary>Root-host adapter delegating AtlasPay customer payment instructions to <see cref="AtlasPayPresentation"/> without persisting card details.</summary>
 public static class AtlasPayCustomerPaymentUi
 {
-    private static readonly TimeZoneInfo TehranTimeZone = ResolveTehranTimeZone();
-
     /// <summary>Ephemeral direct-payment values returned only by AtlasPay order creation.</summary>
+    /// <param name="CardNumber">Exact 16-digit destination card number.</param>
+    /// <param name="CardHolderName">Optional card holder display name.</param>
+    /// <param name="BankName">Optional destination bank name.</param>
+    /// <param name="TotalAmountToman">Exact provider payable total in whole Iranian toman.</param>
+    /// <param name="PaymentDeadlineAt">Provider payment deadline timestamp.</param>
+    /// <param name="TrackingCode">Optional provider tracking code.</param>
     public sealed record DirectPayment(
         string CardNumber,
         string CardHolderName,
@@ -17,7 +20,9 @@ public static class AtlasPayCustomerPaymentUi
         DateTimeOffset PaymentDeadlineAt,
         string TrackingCode);
 
-    /// <summary>Extracts direct card details only when AtlasPay supplied a full card number.</summary>
+    /// <summary>Extracts direct card details only when AtlasPay supplied a full 16-digit card number.</summary>
+    /// <param name="response">Provider create-order response; <c>null</c> or incomplete card numbers return <c>null</c>.</param>
+    /// <returns>Ephemeral direct-card model, or <c>null</c> when link-only fallback should be displayed.</returns>
     public static DirectPayment TryCreateDirectPayment(AtlasPayCreateOrderResponse response)
     {
         if (response == null || string.IsNullOrWhiteSpace(response.CardNumber))
@@ -37,123 +42,45 @@ public static class AtlasPayCustomerPaymentUi
     }
 
     /// <summary>Builds the direct card-to-card message using the exact provider total, never the requested base amount.</summary>
+    /// <param name="payment">Ephemeral direct-card details from <see cref="TryCreateDirectPayment"/>.</param>
+    /// <returns>HTML-formatted Persian instructions ready for <c>ParseMode.Html</c>.</returns>
     public static string BuildDirectPaymentText(DirectPayment payment)
     {
         ArgumentNullException.ThrowIfNull(payment);
-        var toman = payment.TotalAmountToman.ToString("0", CultureInfo.InvariantCulture);
-        var rial = (payment.TotalAmountToman * 10m).ToString("0", CultureInfo.InvariantCulture);
-        var deadline = FormatTehranShamsiDeadline(payment.PaymentDeadlineAt);
-        var lines = new List<string>
-        {
-            "💳 <b>اطلاعات پرداخت مستقیم اطلس‌پی</b>",
-            "",
-            $"💰 مبلغ دقیق: <code>{Html(toman)} تومان</code>",
-            $"💵 معادل بانکی: <code>{Html(rial)} ریال</code>",
-            $"💳 شماره‌کارت: <code>{Html(payment.CardNumber)}</code>"
-        };
-
-        if (!string.IsNullOrWhiteSpace(payment.CardHolderName))
-            lines.Add($"👤 به نام: <b>{Html(payment.CardHolderName)}</b>");
-        if (!string.IsNullOrWhiteSpace(payment.BankName))
-            lines.Add($"🏦 بانک: <b>{Html(payment.BankName)}</b>");
-
-        lines.Add($"⏱ مهلت پرداخت: <code>{Html(deadline)}</code>");
-        if (!string.IsNullOrWhiteSpace(payment.TrackingCode))
-            lines.Add($"🔖 شماره پیگیری: <code>{Html(payment.TrackingCode)}</code>");
-
-        lines.Add("");
-        lines.Add("🚨 <b>مهم: مبلغ را دقیقاً و ریال‌به‌ریال واریز کنید.</b>");
-        lines.Add($"اگر اپ بانکی مبلغ را به ریال می‌گیرد، دقیقاً <code>{Html(rial)} ریال</code> وارد کنید.");
-        lines.Add("حتی <b>۱ تومان</b> کمتر یا بیشتر، رند کردن مبلغ یا تغییر رقم آخر می‌تواند تأیید خودکار را با مشکل مواجه کند.");
-        lines.Add("این مبلغ نهایی است و کارمزد اطلس‌پی داخل آن محاسبه شده؛ چیزی به آن اضافه یا از آن کم نکنید.");
-        lines.Add("");
-        lines.Add("✅ پس از واریز حدود ۲ دقیقه برای تأیید خودکار صبر کنید.");
-        lines.Add("اگر تأیید خودکار انجام نشد، از دکمه «ارسال رسید / مشکل در تأیید» استفاده کنید.");
-
-        return string.Join("\n", lines);
+        return AtlasPayPresentation.BuildDirectPaymentText(new AtlasPayPresentation.DirectPaymentView(
+            payment.CardNumber,
+            payment.CardHolderName,
+            payment.BankName,
+            payment.TotalAmountToman,
+            payment.PaymentDeadlineAt,
+            payment.TrackingCode));
     }
 
     /// <summary>Builds the complete link-only fallback message when direct card display is not enabled for the merchant.</summary>
-    public static string BuildLinkFallbackText(long totalAmountToman, DateTime? paymentDeadlineAtUtc, string trackingCode)
-    {
-        var deadline = paymentDeadlineAtUtc.HasValue
-            ? FormatTehranShamsiDeadline(new DateTimeOffset(
-                DateTime.SpecifyKind(paymentDeadlineAtUtc.Value, DateTimeKind.Utc)))
-            : "نامشخص";
-        var lines = new List<string>
-        {
-            "⚠️ <b>پیش از پرداخت لطفاً موارد زیر را با دقت بررسی کنید:</b>",
-            "",
-            BuildExactAmountWarning(totalAmountToman),
-            $"⏱ مهلت پرداخت: <code>{Html(deadline)}</code>"
-        };
-        if (!string.IsNullOrWhiteSpace(trackingCode))
-            lines.Add($"🔖 شماره پیگیری: <code>{Html(trackingCode.Trim())}</code>");
-        lines.Add("");
-        lines.Add("شماره‌کارت مقصد داخل صفحه اطلس‌پی نمایش داده می‌شود. پس از واریز، اگر تأیید خودکار انجام نشد همان صفحه برای ارسال رسید در دسترس است.");
-        return string.Join("\n", lines);
-    }
+    /// <param name="totalAmountToman">Exact provider payable total in Iranian toman.</param>
+    /// <param name="paymentDeadlineAtUtc">Optional UTC payment deadline.</param>
+    /// <param name="trackingCode">Optional provider tracking code.</param>
+    /// <returns>HTML-formatted fallback guidance ready for <c>ParseMode.Html</c>.</returns>
+    public static string BuildLinkFallbackText(long totalAmountToman, DateTime? paymentDeadlineAtUtc, string trackingCode) =>
+        AtlasPayPresentation.BuildLinkFallbackText(totalAmountToman, paymentDeadlineAtUtc, trackingCode);
 
     /// <summary>Builds the exact provider-total warning for link-only fallback flows.</summary>
-    public static string BuildExactAmountWarning(long totalAmountToman)
-    {
-        var toman = totalAmountToman.ToString("0", CultureInfo.InvariantCulture);
-        var rial = (totalAmountToman * 10m).ToString("0", CultureInfo.InvariantCulture);
-        return $"💰 مبلغ دقیق قابل پرداخت: <code>{Html(toman)} تومان</code>\n" +
-               $"💵 مبلغ دقیق بانکی: <code>{Html(rial)} ریال</code>\n\n" +
-               "🚨 <b>مبلغ را دقیقاً و ریال‌به‌ریال واریز کنید.</b>\n" +
-               $"اگر اپ بانکی مبلغ را به ریال می‌گیرد، دقیقاً <code>{Html(rial)} ریال</code> وارد کنید.\n" +
-               "حتی ۱ تومان اختلاف یا رند کردن مبلغ می‌تواند تأیید خودکار را با مشکل مواجه کند.";
-    }
+    /// <param name="totalAmountToman">Exact provider payable total in Iranian toman.</param>
+    /// <returns>HTML warning block showing exact toman and rial figures.</returns>
+    public static string BuildExactAmountWarning(long totalAmountToman) =>
+        AtlasPayPresentation.BuildExactAmountWarning(totalAmountToman);
 
     /// <summary>Builds AtlasPay controls; direct-card mode demotes the mini-app link to receipt/recovery fallback.</summary>
-    public static InlineKeyboardMarkup BuildKeyboard(string customerStartLink, string checkCallback, bool directCard)
-    {
-        var rows = new List<InlineKeyboardButton[]>();
-        if (!string.IsNullOrWhiteSpace(customerStartLink))
-        {
-            rows.Add(new[]
-            {
-                InlineKeyboardButton.WithUrl(
-                    directCard ? "🧾 ارسال رسید / مشکل در تأیید" : "💳 پرداخت با اطلس‌پی | کارمزد ۱۲٪ | ریالی",
-                    customerStartLink)
-            });
-        }
-
-        if (!string.IsNullOrWhiteSpace(checkCallback))
-            rows.Add(new[] { InlineKeyboardButton.WithCallbackData("🔄 بررسی وضعیت پرداخت", checkCallback) });
-
-        return new InlineKeyboardMarkup(rows);
-    }
+    /// <param name="customerStartLink">Optional provider payment/receipt URL.</param>
+    /// <param name="checkCallback">Optional payment-status inquiry callback.</param>
+    /// <param name="directCard"><c>true</c> for direct-card mode; <c>false</c> for link-payment mode.</param>
+    /// <returns>Inline keyboard preserving existing labels and callback routing.</returns>
+    public static InlineKeyboardMarkup BuildKeyboard(string customerStartLink, string checkCallback, bool directCard) =>
+        AtlasPayPresentation.BuildKeyboard(customerStartLink, checkCallback, directCard);
 
     /// <summary>Formats an AtlasPay UTC deadline as a Solar Hijri date in Tehran local time.</summary>
-    public static string FormatTehranShamsiDeadline(DateTimeOffset deadline)
-    {
-        var tehran = TimeZoneInfo.ConvertTime(deadline, TehranTimeZone);
-        var local = tehran.DateTime;
-        var calendar = new PersianCalendar();
-        return string.Create(
-            CultureInfo.InvariantCulture,
-            $"{calendar.GetYear(local):0000}/{calendar.GetMonth(local):00}/{calendar.GetDayOfMonth(local):00} - {tehran:HH:mm} (ساعت تهران)");
-    }
-
-    private static TimeZoneInfo ResolveTehranTimeZone()
-    {
-        foreach (var id in new[] { "Asia/Tehran", "Iran Standard Time" })
-        {
-            try { return TimeZoneInfo.FindSystemTimeZoneById(id); }
-            catch (TimeZoneNotFoundException) { }
-            catch (InvalidTimeZoneException) { }
-        }
-
-        // Iran has used a fixed UTC+03:30 offset since abolishing DST in 2022.
-        return TimeZoneInfo.CreateCustomTimeZone(
-            "TehranFallback",
-            TimeSpan.FromMinutes(210),
-            "Tehran",
-            "Tehran");
-    }
-
-    private static string Html(string value)
-        => WebUtility.HtmlEncode(value ?? string.Empty);
+    /// <param name="deadline">Provider payment deadline timestamp.</param>
+    /// <returns>Formatted <c>yyyy/MM/dd - HH:mm (ساعت تهران)</c> deadline string.</returns>
+    public static string FormatTehranShamsiDeadline(DateTimeOffset deadline) =>
+        AtlasPayPresentation.FormatTehranShamsiDeadline(deadline);
 }

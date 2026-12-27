@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using Adminbot.Telegram.Guides;
 
 namespace Adminbot.Services
 {
@@ -168,13 +169,10 @@ namespace Adminbot.Services
         /// The iOS caption names V2Box and states that the app also works on Android, because V2Box runs on both
         /// platforms. Android keeps its own dedicated v2rayNG tutorial and is never redirected to the V2Box set.
         /// </remarks>
-        public static string ResolveCaption(string kind) => kind switch
-        {
-            TenantTutorialKinds.Android => "🤖 آموزش نصب Android با v2rayNG",
-            TenantTutorialKinds.Ios => "🍎 آموزش نصب با V2Box\nاین نرم‌افزار برای iOS و Android قابل استفاده است.",
-            TenantTutorialKinds.Windows => "🪟 آموزش نصب ویندوز با v2rayN",
-            _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unsupported tenant tutorial kind.")
-        };
+        public static string ResolveCaption(string kind) =>
+            ConnectionGuidePresenter.TryMapPlatform(kind, out var platform)
+                ? ConnectionGuidePresenter.GetTutorialCaption(platform)
+                : throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unsupported tenant tutorial kind.");
 
         /// <summary>
         /// Resolves the ordered image set for one built-in tutorial.

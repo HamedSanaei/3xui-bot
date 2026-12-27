@@ -1,63 +1,36 @@
-using System.Linq;
-using System.Net;
+using Adminbot.Telegram.Formatting;
 
 namespace Adminbot.Domain
 {
+    /// <summary>Adapter that formats <see cref="CredUser"/> identities through <see cref="TelegramHtml"/>.</summary>
+    /// <remarks>Preserves existing root-host callers while keeping Telegram HTML presentation inside <c>Adminbot.Telegram</c>.</remarks>
     public static class TelegramUserLinkFormatter
     {
-        public static string HtmlUserLink(CredUser user)
-        {
-            if (user == null)
-                return string.Empty;
+        /// <summary>Builds a clickable HTML <c>tg://user?id=...</c> profile link for a credentials profile.</summary>
+        /// <param name="user">Optional global credentials row; <c>null</c> produces an empty string.</param>
+        /// <returns>HTML anchor tag safe for <c>ParseMode.Html</c>, or empty when <paramref name="user"/> is <c>null</c>.</returns>
+        public static string HtmlUserLink(CredUser user) =>
+            user == null
+                ? string.Empty
+                : TelegramHtml.BuildUserProfileLinkHtml(user.TelegramUserId, user.FirstName, user.LastName, user.Username);
 
-            var label = BuildDisplayName(user);
-            var href = BuildUserHref(user);
-            return $"<a href=\"{Html(href)}\">{Html(label)}</a>";
-        }
+        /// <summary>Formats a credentials profile username as HTML-safe <c>@username</c> or <c>ندارد</c>.</summary>
+        /// <param name="user">Optional global credentials row.</param>
+        /// <returns>HTML-safe username display string.</returns>
+        public static string HtmlUsername(CredUser user) =>
+            TelegramHtml.BuildUsernameHtml(user?.Username);
 
-        public static string HtmlUsername(CredUser user)
-        {
-            if (string.IsNullOrWhiteSpace(user?.Username))
-                return "ندارد";
-
-            var username = user.Username.Trim().TrimStart('@');
-            return $"@{Html(username)}";
-        }
-
-        public static string HtmlSummary(CredUser user)
-        {
-            if (user == null)
-                return string.Empty;
-
-            return $"👤 نام: {HtmlUserLink(user)}\n" +
-                   $"🔹 یوزرنیم: {HtmlUsername(user)}\n" +
-                   $"🆔 آیدی عددی: <code>{user.TelegramUserId}</code>\n" +
-                   $"👥 نوع: <code>{Html(user.IsColleague ? "همکار" : "کاربر عادی")}</code>";
-        }
-
-        private static string BuildDisplayName(CredUser user)
-        {
-            var fullName = string.Join(" ", new[] { user.FirstName, user.LastName }
-                .Where(value => !string.IsNullOrWhiteSpace(value))
-                .Select(value => value.Trim()));
-
-            if (!string.IsNullOrWhiteSpace(fullName))
-                return fullName;
-
-            if (!string.IsNullOrWhiteSpace(user.Username))
-                return "@" + user.Username.Trim().TrimStart('@');
-
-            return user.TelegramUserId.ToString();
-        }
-
-        private static string BuildUserHref(CredUser user)
-        {
-            return $"tg://user?id={user.TelegramUserId}";
-        }
-
-        private static string Html(string value)
-        {
-            return WebUtility.HtmlEncode(value ?? string.Empty);
-        }
+        /// <summary>Builds the four-line HTML user summary for administrative and financial Telegram audit notices.</summary>
+        /// <param name="user">Optional global credentials row; <c>null</c> produces an empty string.</param>
+        /// <returns>Multi-line HTML summary safe for <c>ParseMode.Html</c>.</returns>
+        public static string HtmlSummary(CredUser user) =>
+            user == null
+                ? string.Empty
+                : TelegramHtml.BuildUserSummaryHtml(
+                    user.TelegramUserId,
+                    user.FirstName,
+                    user.LastName,
+                    user.Username,
+                    user.IsColleague);
     }
 }

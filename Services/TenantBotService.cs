@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Text;
+using Adminbot.Application.ClientDownloads;
 using Adminbot.Domain;
 using Adminbot.Domain.Logging;
 using Adminbot.Domain.Pricing;
@@ -9,6 +10,11 @@ using Adminbot.Domain.TelegramUi;
 using Adminbot.Services;
 using Adminbot.Services.AppleMobileConfig;
 using Adminbot.Services.TelegramEndpoints;
+using Adminbot.Telegram.Downloads;
+using Adminbot.Telegram.Formatting;
+using Adminbot.Telegram.Menus;
+using Adminbot.Telegram.Tariffs;
+using Adminbot.Telegram.Ui;
 using Adminbot.Utils;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -6901,11 +6907,7 @@ public partial class TenantBotService
     private async Task SendTenantHomeAsync(ITelegramBotClient botClient, ChatId ChatId, BotInstance tenant, CancellationToken CancellationToken,
         Message start = null)
     {
-        var WELCOME = string.IsNullOrWhiteSpace(tenant.TenantWelcomeText)
-            ? $"به فروشگاه {tenant.BrandName ?? tenant.Username} خوش آمدید."
-            : tenant.TenantWelcomeText;
-
-        var text = $"{Html(WELCOME)}\n\nبرای خرید اکانت یا دیدن تعرفه‌ها از دکمه‌های پایین استفاده کنید.";
+        var text = StorefrontMenus.BuildTenantWelcomeHtml(tenant.TenantWelcomeText, tenant.BrandName, tenant.Username);
         var keyboard = BuildTenantReplyKeyboardForStore(tenant);
         if (start != null && _serviceProvider.GetService<BotVersionFlow>() is { } versions &&
             await versions.HandleAsync(botClient, start, true, CancellationToken, text, keyboard))
@@ -6935,32 +6937,14 @@ public partial class TenantBotService
     /// <param name="store">Fresh storefront snapshot; null never displays wallet actions.</param>
     /// <returns>A fresh keyboard with the connection guide, read-only product history and authorized customer actions.</returns>
     /// <remarks>Product history is independent of wallet approval and the client-download feature switch.</remarks>
-    private ReplyKeyboardMarkup BuildTenantReplyKeyboardForStore(BotInstance store)
-    {
-        // The latest-client-download button is global and read from the live switch on every render, so a super-admin
-        // toggle affects newly drawn tenant keyboards immediately and no tenant can override it. Tenant owners have no
-        // per-tenant flag for this feature and none is persisted on BotInstance.
-        var rows = new List<KeyboardButton[]>
-        {
-            new KeyboardButton[] { "💳 خرید اکانت", "📋 تعرفه‌ها" },
-            new KeyboardButton[] { "اکانت‌های من", "🔄 تمدید اکانت" },
-            new KeyboardButton[] { "جستجوی اکانت", ConnectionGuideFlow.MenuCommand },
-            new KeyboardButton[] { "🌟اکانت تست", "💬 پشتیبانی" },
-            new KeyboardButton[] { BotVersionFlow.Menu }
-        };
-
-        if (TenantCustomerWalletPolicy.IsApproved(store))
-            rows.Add(new KeyboardButton[] { "💰 کیف پول", "📒 تراکنش‌های من" });
-        if (_clientDownloadAvailability.Snapshot.Enabled)
-            rows.Add(new KeyboardButton[] { AppleMobileConfigText.MenuCommand, ClientDownloadCallbacks.OpenCommand });
-        else
-            rows.Add(new KeyboardButton[] { AppleMobileConfigText.MenuCommand });
-
-        return new ReplyKeyboardMarkup(rows)
-        {
-            ResizeKeyboard = true
-        };
-    }
+    private ReplyKeyboardMarkup BuildTenantReplyKeyboardForStore(BotInstance store) =>
+        StorefrontMenus.BuildTenantHomeKeyboard(
+            walletApproved: TenantCustomerWalletPolicy.IsApproved(store),
+            downloadsEnabled: _clientDownloadAvailability.Snapshot.Enabled,
+            connectionGuideCommand: ConnectionGuideFlow.MenuCommand,
+            versionMenuCommand: BotVersionFlow.Menu,
+            appleApnCommand: AppleMobileConfigText.MenuCommand,
+            downloadCommand: ClientDownloadCallbacks.OpenCommand);
 
     /// <summary>
     /// Builds a clickable Telegram support contact for tenant storefront customers.
@@ -6980,19 +6964,8 @@ public partial class TenantBotService
     /// text out of raw HTML while making normal Telegram usernames clickable even when the client does not
     /// auto-link plain <c>@username</c> text.
     /// </remarks>
-    private static string BuildTenantSupportContactHtml(string supportAccount)
-    {
-        if (string.IsNullOrWhiteSpace(supportAccount))
-            return "ثبت نشده";
-
-        var normalized = NormalizeTenantSupportAccount(supportAccount);
-        if (string.IsNullOrWhiteSpace(normalized))
-            return Html(supportAccount.Trim());
-
-        var username = normalized.TrimStart('@');
-        var safeUsername = Html(username);
-        return $"<a href=\"https://t.me/{safeUsername}\">@{safeUsername}</a>";
-    }
+    private static string BuildTenantSupportContactHtml(string supportAccount) =>
+        TelegramHtml.BuildTenantSupportContactHtml(supportAccount);
 
     /// <summary>
     /// Normalizes a tenant support contact into a Telegram username with one leading <c>@</c>.
@@ -7008,36 +6981,8 @@ public partial class TenantBotService
     /// Tenant support is customer-facing. Storing the canonical username avoids rendering broken values such as
     /// <c>@https://t.me/name</c> later in support messages, owner panels, and logs.
     /// </remarks>
-    private static string NormalizeTenantSupportAccount(string supportAccount)
-    {
-        if (string.IsNullOrWhiteSpace(supportAccount))
-            return null;
-
-        var normalized = supportAccount.Trim();
-        if (normalized.StartsWith("@http://", StringComparison.OrdinalIgnoreCase) ||
-            normalized.StartsWith("@https://", StringComparison.OrdinalIgnoreCase) ||
-            normalized.StartsWith("@t.me/", StringComparison.OrdinalIgnoreCase) ||
-            normalized.StartsWith("@telegram.me/", StringComparison.OrdinalIgnoreCase))
-        {
-            normalized = normalized[1..];
-        }
-
-        if (normalized.StartsWith("t.me/", StringComparison.OrdinalIgnoreCase) ||
-            normalized.StartsWith("telegram.me/", StringComparison.OrdinalIgnoreCase))
-        {
-            normalized = "https://" + normalized;
-        }
-
-        if (Uri.TryCreate(normalized, UriKind.Absolute, out var uri) &&
-            (string.Equals(uri.Host, "t.me", StringComparison.OrdinalIgnoreCase) ||
-             string.Equals(uri.Host, "telegram.me", StringComparison.OrdinalIgnoreCase)))
-        {
-            normalized = uri.AbsolutePath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? string.Empty;
-        }
-
-        var username = normalized.Trim().TrimStart('@');
-        return IsTelegramUsername(username) ? "@" + username : null;
-    }
+    private static string NormalizeTenantSupportAccount(string supportAccount) =>
+        TelegramHtml.NormalizeTenantSupportAccount(supportAccount);
 
     /// <summary>
     /// Checks whether a value can be used as a public Telegram username link.
@@ -7049,12 +6994,8 @@ public partial class TenantBotService
     /// <c>true</c> when the value satisfies Telegram's public username shape closely enough to build a
     /// clickable <c>t.me</c> link; otherwise <c>false</c>.
     /// </returns>
-    private static bool IsTelegramUsername(string username)
-    {
-        return !string.IsNullOrWhiteSpace(username) &&
-               username.Length is >= 5 and <= 32 &&
-               username.All(ch => char.IsAsciiLetterOrDigit(ch) || ch == '_');
-    }
+    private static bool IsTelegramUsername(string username) =>
+        TelegramHtml.IsTelegramUsername(username);
 
     /// <summary>Sends the live tenant service selector, omitting globally closed sale categories and unpriced manual choices.</summary>
     /// <param name="botClient">Telegram client for the tenant storefront in the active bot context.</param>
@@ -13838,66 +13779,59 @@ public partial class TenantBotService
     /// </example>
     private string BUILDTENANTTARIFFSTEXT(BotInstance tenant)
     {
-        var Builder = new System.Text.StringBuilder();
-        Builder.AppendLine("📋 <b>تعرفه‌های فروشگاه</b>");
-        Builder.AppendLine();
-        Builder.AppendLine("✨ برای استفاده روزمره، پلن‌های نامحدود با حد مصرف منصفانه پیشنهاد می‌شوند.");
-        Builder.AppendLine("🌍 لوکیشن‌های فعال فعلی: آلمان، آمریکا و فنلاند. لوکیشن‌های بیشتری هم به‌زودی اضافه می‌شود.");
-        Builder.AppendLine();
         var unlimitedPrices = TenantUnlimitedPricesForList(tenant);
-        var visibleServices = 0;
+        var sections = new List<TenantTariffServiceView>();
 
         foreach (var service in _purchaseService.GetEnabledServices())
         {
             if (!IsTenantServicePriced(tenant, service, unlimitedPrices)) continue;
-            visibleServices++;
-            var serviceIcon = service.IsUnlimited
-                ? "🚀"
-                : string.Equals(service.Key, "national", StringComparison.OrdinalIgnoreCase) ? "🌐" : "🌍";
-            Builder.AppendLine($"{serviceIcon} <b>{Html(service.DisplayName)}</b>");
             if (service.IsUnlimited)
             {
+                var plans = new List<TariffUnlimitedPlanView>();
                 foreach (var plan in XuiV3PurchaseService.GetUnlimitedPlansForTenant(service).OrderBy(x => x.Days))
                 {
                     var selection = new XuiV3PurchaseSelection { ServiceKey = service.Key, UnlimitedPlanKey = plan.Key };
-                    if (!TryGetTenantSalePrice(tenant, selection, unlimitedPrices, out var Price)) continue;
-                    Builder.AppendLine($"• {Html(plan.DisplayName)} | حد مصرف منصفانه <code>{plan.FairUsageGb} GB</code> | کاربر مجاز <code>{plan.MaxUsers}</code> | <b>{Html(Price.FormatCurrency())}</b>");
+                    if (!TryGetTenantSalePrice(tenant, selection, unlimitedPrices, out var price)) continue;
+                    plans.Add(new TariffUnlimitedPlanView(plan.DisplayName, plan.Days, plan.FairUsageGb, plan.MaxUsers, price));
                 }
+
+                sections.Add(new TenantTariffServiceView(
+                    service.Key,
+                    service.DisplayName,
+                    IsUnlimited: true,
+                    plans,
+                    Array.Empty<int>(),
+                    Array.Empty<string>(),
+                    CustomDurationRange: null,
+                    EffectivePricePerGbToman: 0m,
+                    ShowDailyPrice: false,
+                    EffectivePricePerDayToman: 0m,
+                    ShowLifetimeMultiplier: false,
+                    service.LifetimePriceMultiplier,
+                    SampleFormula: null,
+                    SamplePriceToman: null));
             }
             else
             {
                 var visibleTrafficOptions = XuiV3PurchaseService.GetVisibleTrafficOptions(service);
-                var traffic = string.Join("، ", visibleTrafficOptions.Select(x => $"{x}GB"));
-                Builder.AppendLine($"💾 حجم‌های قابل انتخاب: <code>{Html(traffic)}</code>");
                 var enabledDurations = XuiV3PurchaseService.GetEnabledDurationOptions(service);
-                var durationNames = string.Join(
-                    "، ",
-                    enabledDurations.OrderBy(duration => duration.Days).Select(duration => duration.DisplayName));
-                if (!string.IsNullOrWhiteSpace(durationNames))
-                    Builder.AppendLine($"⏳ مدت‌های فعال: <code>{Html(durationNames)}</code>");
-
-                if (service.CustomDurationDays?.IsEnabled == true)
-                {
-                    Builder.AppendLine(
-                        $"🗓 مدت دلخواه: <code>{service.CustomDurationDays.MinimumDays} تا {service.CustomDurationDays.MaximumDays} روز</code>");
-                }
-
+                var durationNames = enabledDurations.OrderBy(duration => duration.Days)
+                    .Select(duration => duration.DisplayName)
+                    .ToList();
+                var customRange = service.CustomDurationDays?.IsEnabled == true
+                    ? (service.CustomDurationDays.MinimumDays, service.CustomDurationDays.MaximumDays)
+                    : ((int MinDays, int MaxDays)?)null;
                 var hasDailyPrice = (service.PricePerDay?.User ?? 0L) > 0 ||
                                     (service.PricePerDay?.Colleague ?? 0L) > 0;
-                var effectivePricePerGb = TenantStorefrontPricing.EffectiveRate(
-                    tenant,
-                    service,
-                    isDailyRate: false);
-                Builder.AppendLine($"💰 نرخ هر گیگ: <b>{Html(FormatTenantPriceAmount(effectivePricePerGb))}</b>");
-                if (hasDailyPrice)
-                    Builder.AppendLine($"📅 نرخ هر روز: <b>{Html(FormatTenantPriceAmount(TenantStorefrontPricing.EffectiveRate(tenant, service, isDailyRate: true)))}</b>");
+                var effectivePricePerGb = TenantStorefrontPricing.EffectiveRate(tenant, service, isDailyRate: false);
+                var effectivePricePerDay = hasDailyPrice
+                    ? TenantStorefrontPricing.EffectiveRate(tenant, service, isDailyRate: true)
+                    : 0m;
+                var showLifetimeMultiplier = (hasDailyPrice || service.LifetimePriceMultiplier != 1D) &&
+                                             enabledDurations.Any(duration => duration.Days == 0);
 
-                if ((hasDailyPrice || service.LifetimePriceMultiplier != 1D) &&
-                    enabledDurations.Any(duration => duration.Days == 0))
-                {
-                    Builder.AppendLine($"♾ ضریب مدت نامحدود: <code>{Html(XuiV3PurchaseService.FormatLifetimeMultiplier(service.LifetimePriceMultiplier))}</code>");
-                }
-
+                string sampleFormula = null;
+                long? samplePrice = null;
                 var sampleTraffic = visibleTrafficOptions.FirstOrDefault();
                 var sampleDuration = hasDailyPrice
                     ? enabledDurations.Where(duration => duration.Days > 0).OrderBy(duration => duration.Days).FirstOrDefault()
@@ -13905,28 +13839,35 @@ public partial class TenantBotService
                 if (sampleTraffic > 0 && sampleDuration != null)
                 {
                     var selection = new XuiV3PurchaseSelection { ServiceKey = service.Key, TrafficGb = sampleTraffic, DurationKey = sampleDuration.Key };
-                    if (TryGetTenantSalePrice(tenant, selection, null, out var samplePrice))
+                    if (TryGetTenantSalePrice(tenant, selection, null, out var resolvedSamplePrice))
                     {
                         var formula = $"{sampleTraffic}GB × {FormatTenantPriceAmount(effectivePricePerGb)}";
                         if (hasDailyPrice && sampleDuration.Days > 0)
-                        {
-                            var effectiveDailyPrice = TenantStorefrontPricing.EffectiveRate(tenant, service, isDailyRate: true);
-                            formula += $" + {sampleDuration.Days} روز × {FormatTenantPriceAmount(effectiveDailyPrice)}";
-                        }
-
-                        Builder.AppendLine("🧮 <b>یک نمونه محاسبه:</b>");
-                        Builder.AppendLine($"<code>{Html(formula)} = {Html(samplePrice.FormatCurrency())}</code>");
+                            formula += $" + {sampleDuration.Days} روز × {FormatTenantPriceAmount(effectivePricePerDay)}";
+                        sampleFormula = formula;
+                        samplePrice = resolvedSamplePrice;
                     }
                 }
+
+                sections.Add(new TenantTariffServiceView(
+                    service.Key,
+                    service.DisplayName,
+                    IsUnlimited: false,
+                    Array.Empty<TariffUnlimitedPlanView>(),
+                    visibleTrafficOptions,
+                    durationNames,
+                    customRange,
+                    effectivePricePerGb,
+                    hasDailyPrice,
+                    effectivePricePerDay,
+                    showLifetimeMultiplier,
+                    service.LifetimePriceMultiplier,
+                    sampleFormula,
+                    samplePrice));
             }
-
-            Builder.AppendLine();
         }
-        if (visibleServices == 0)
-            Builder.AppendLine("قیمت گزینه‌های این فروشگاه در حال تنظیم است.");
 
-        Builder.AppendLine("💡 برای شرایط قطعی یا اختلال شدید اینترنت، داشتن یک کانفیگ نت ملی با زمان انقضای نامحدود هم توصیه می‌شود.");
-        return Builder.ToString();
+        return TariffPresenter.BuildTenantTariffsHtml(sections);
     }
 
     /// <summary>
@@ -14442,31 +14383,17 @@ public partial class TenantBotService
             : TenantStorefrontPricing.EffectiveRate(tenant, resolved.Service, isDailyRate: true);
         var components = MeteredPrice.Calculate(breakdown.TrafficGb, breakdown.DurationDays,
             effectivePricePerGb, effectivePricePerDay, breakdown.LifetimePriceMultiplier);
-        var trafficSubtotal = components.TrafficToman;
-        var builder = new StringBuilder();
-        builder.AppendLine("جزئیات محاسبه قیمت:");
-        builder.AppendLine(
-            $"• حجم: {breakdown.TrafficGb} GB × نرخ هر گیگ {FormatTenantPriceAmount(effectivePricePerGb)} " +
-            $"= جمع حجم {FormatTenantPriceAmount(trafficSubtotal)}");
-
-        var rawTotal = components.RawToman;
-        if (breakdown.IsLifetime)
-        {
-            builder.AppendLine(
-                $"• زمان نامحدود: جمع حجم × ضریب {XuiV3PurchaseService.FormatLifetimeMultiplier(breakdown.LifetimePriceMultiplier)} " +
-                $"= {salePriceToman.FormatCurrency()}");
-        }
-        else
-        {
-            var durationSubtotal = components.DurationToman;
-            builder.AppendLine(
-                $"• زمان: {breakdown.DurationDays} روز × نرخ هر روز {FormatTenantPriceAmount(effectivePricePerDay)} " +
-                $"= جمع زمان {FormatTenantPriceAmount(durationSubtotal)}");
-        }
-
-        var roundingText = rawTotal == salePriceToman ? string.Empty : " (گرد شده رو به بالا)";
-        builder.Append($"• جمع قیمت: {salePriceToman.FormatCurrency()}{roundingText}");
-        return builder.ToString();
+        return TariffPresenter.BuildTenantMeteredPriceBreakdownText(new TenantMeteredBreakdownView(
+            breakdown.TrafficGb,
+            effectivePricePerGb,
+            components.TrafficToman,
+            breakdown.DurationDays,
+            effectivePricePerDay,
+            components.DurationToman,
+            breakdown.LifetimePriceMultiplier,
+            breakdown.IsLifetime,
+            components.RawToman,
+            salePriceToman));
     }
 
     /// <summary>
@@ -14485,11 +14412,8 @@ public partial class TenantBotService
     /// var text = FormatTenantPriceAmount(4025.5M); // "4,025.5 تومان"
     /// </code>
     /// </example>
-    private static string FormatTenantPriceAmount(decimal amountToman)
-    {
-        var format = amountToman == decimal.Truncate(amountToman) ? "#,0" : "#,0.####";
-        return amountToman.ToString(format, CultureInfo.InvariantCulture) + " تومان";
-    }
+    private static string FormatTenantPriceAmount(decimal amountToman) =>
+        TelegramHtml.FormatDecimalTomanInvariant(amountToman);
 
     /// <summary>
     /// Builds A persisted tenant order from A selected plan and A calculated Price BREAKDOWN.

@@ -1,10 +1,15 @@
 using System.Text.RegularExpressions;
 using System.Diagnostics;
+using Adminbot.Application.ClientDownloads;
 using Adminbot.Domain;
 using Adminbot.Domain.TelegramUi;
 using Adminbot.Services.AppleMobileConfig;
 using Adminbot.Services;
 using Adminbot.Services.TelegramEndpoints;
+using Adminbot.Telegram.Downloads;
+using Adminbot.Telegram.Formatting;
+using Adminbot.Telegram.Menus;
+using Adminbot.Telegram.Ui;
 using Adminbot.Utils;
 
 using Newtonsoft.Json;
@@ -9032,107 +9037,8 @@ public partial class TelegramBotService
     /// and must not expose the owned-only <c>/refresh</c> alias or colleague account commands.
     /// </remarks>
     /// <example><code>var helpText = BuildBotCapabilitiesMessage(credUser);</code></example>
-    private static string BuildBotCapabilitiesMessage(CredUser credUser)
-    {
-        var roleText = credUser?.IsColleague == true ? "همکار" : "کاربر عادی";
-        var builder = new StringBuilder();
-
-        builder.AppendLine("📌 <b>قابلیت‌های مهم ربات</b>");
-        builder.AppendLine();
-        builder.AppendLine($"نوع حساب شما: <code>{Html(roleText)}</code>");
-        builder.AppendLine();
-        builder.AppendLine("با این ربات می‌توانید:");
-        builder.AppendLine();
-        builder.AppendLine("🛒 <b>خرید اکانت</b>");
-        builder.AppendLine("انتخاب سرویس نت عادی، نت ملی یا نامحدود با مصرف منصفانه، تعداد اکانت و ثبت کامنت اختصاصی.");
-        builder.AppendLine();
-        builder.AppendLine("📋 <b>تعرفه‌های داینامیک</b>");
-        builder.AppendLine("تعرفه‌ها همیشه بر اساس نوع حساب شما، یعنی کاربر عادی یا همکار، نمایش داده می‌شود.");
-        builder.AppendLine();
-        builder.AppendLine("👤 <b>مدیریت اکانت‌ها و کانفیگ‌ها</b>");
-        builder.AppendLine("مشاهده کانفیگ‌های من، صفحه‌بندی همه اکانت‌ها، جستجو، جزئیات، تمدید، حذف تکی و تغییر لینک.");
-        builder.AppendLine();
-        builder.AppendLine("🔎 <b>جستجوی سریع</b>");
-        builder.AppendLine("جستجو با نام اکانت، بخشی از کامنت یا UUID کامل کانفیگ.");
-        builder.AppendLine();
-        builder.AppendLine("🔄 <b>تمدید سریع و تغییر لینک</b>");
-        builder.AppendLine("دکمه تمدید مستقیماً در صفحه اصلی و مدیریت اکانت‌ها در دسترس است؛ می‌توانید نام/کانفیگ را بفرستید یا از دکمه «اکانت های من» اکانت را انتخاب کنید. تغییر لینک هم در صورت لو رفتن اطلاعات اکانت در دسترس است.");
-        builder.AppendLine();
-        builder.AppendLine("⏰ <b>هشدار انقضا</b>");
-        builder.AppendLine("برای اکانت‌های قابل تمدید، ۷ روز، ۳ روز و ۱ روز قبل از انقضا پیام یادآوری همراه با دکمه تمدید ارسال می‌شود.");
-        builder.AppendLine();
-        builder.AppendLine("🧹 <b>حذف اکانت‌های منقضی</b>");
-        builder.AppendLine("نمایش و حذف یکجای اکانت‌هایی که حجم یا زمان آن‌ها تمام شده است.");
-        builder.AppendLine();
-        builder.AppendLine("💰 <b>کیف پول، شارژ و تراکنش‌ها</b>");
-        builder.AppendLine("مشاهده کیف پول و تاریخچه تراکنش‌ها و شارژ از درگاه‌های مرکزی فعال شامل HooshPay، Tetraminator، UniquePay، AtlasPay و NOWPayments. اگر نمایش مستقیم اطلاعات پرداخت از سمت AtlasPay برای فروشگاه فعال باشد، شماره‌کارت، صاحب کارت، بانک و مبلغ دقیق تومان/ریال داخل همین ربات نمایش داده می‌شود؛ لینک AtlasPay نیز برای ارسال رسید یا رفع مشکل تأیید باقی می‌ماند.");
-        builder.AppendLine();
-        builder.AppendLine("🌟 <b>اکانت تست</b>");
-        builder.AppendLine("دریافت تست دوره‌ای برای بررسی کیفیت سرویس‌ها، در صورت داشتن شرایط.");
-        builder.AppendLine();
-        builder.AppendLine("📥 <b>دانلود نرم‌افزارهای پیشنهادی</b>");
-        builder.AppendLine("از زیرمنوی مدیریت اکانت، آخرین نسخه مناسب کلاینت‌های Windows و Android و لینک iOS را دریافت می‌کنید؛ این گزینه وقتی مدیر قابلیت دانلود را فعال کرده باشد نمایش داده می‌شود.");
-        builder.AppendLine();
-        builder.AppendLine("📱 <b>ساخت پروفایل APN آیفون برای IPv6</b>");
-        builder.AppendLine("از زیرمنوی مدیریت اکانت، اپراتور همراه اول، ایرانسل، رایتل یا شاتل موبایل را انتخاب می‌کنید و فایل mobileconfig همیشه به‌صورت IPv4 + IPv6 ساخته می‌شود؛ برای APN سفارشی هم فقط خود APN را وارد می‌کنید و سؤال جداگانه‌ای برای نوع IP یا نام پروفایل وجود ندارد.");
-        builder.AppendLine();
-        builder.AppendLine("🎁 <b>دعوت از دوستان</b>");
-        builder.AppendLine("دریافت لینک معرفی، مشاهده آمار دعوت و دریافت پاداش طبق قوانین فعال سیستم.");
-
-        if (credUser?.IsColleague == true)
-        {
-            builder.AppendLine();
-            builder.AppendLine("💎 <b>امکانات همکاران</b>");
-            builder.AppendLine("قیمت همکار، ساخت چند اکانت در یک سفارش و دسترسی سریع به اکانت‌ها با شماره اکانت.");
-            builder.AppendLine("فعالسازی ربات فروشگاهی اختصاصی، خرید و تمدید با درگاه‌های مرکزی فعال، کیف پول یا کارت‌به‌کارت همکار.");
-            builder.AppendLine("کیف پول مشتری فروشگاه فقط پس از اعطای مجوز سوپرادمین و فعال‌سازی صریح مالک همان Tenant قابل استفاده است.");
-            builder.AppendLine("مدیریت آموزش‌های فروشگاه، پیام عمومی فقط به مشتریان همان tenant، گزارش سفارش‌ها، آمار روزانه و ثبت سود یا کسر هزینه در ledger.");
-        }
-        else
-        {
-            builder.AppendLine();
-            builder.AppendLine("🤝 <b>درخواست همکاری</b>");
-            builder.AppendLine("اگر فروش هفتگی شما به حد نصاب برسد، می‌توانید از بخش مدیریت اکانت درخواست همکاری ثبت کنید.");
-        }
-
-        builder.AppendLine();
-        builder.AppendLine("📋 <b>دستورهای عمومی و اکانت</b>");
-        builder.AppendLine();
-        builder.AppendLine("🔹 <code>/start</code>");
-        builder.AppendLine("شروع مجدد ربات، پاک کردن وضعیت موقت کاربر و برگشت به منوی اصلی.");
-        builder.AppendLine();
-        builder.AppendLine("🔹 <code>/refresh</code>");
-        builder.AppendLine("تازه‌سازی ربات، پاک کردن وضعیت موقت و برگشت به منوی اصلی؛ با همان رفتار دستور /start.");
-        builder.AppendLine();
-        builder.AppendLine("🔹 <code>/renew_EMAIL</code>");
-        builder.AppendLine("شروع تمدید اکانت با نام اکانت یا همان ایمیل.");
-        builder.AppendLine("مثال:");
-        builder.AppendLine("<code>/renew_vniaccXXXXX</code>");
-        builder.AppendLine();
-        builder.AppendLine("🔹 <code>/enable_EMAIL</code>");
-        builder.AppendLine("فعال کردن اکانت با نام اکانت یا ایمیل.");
-        builder.AppendLine("ابتدا از پنل نسخه ۳ انجام می‌شود و در صورت نیاز مسیر قدیمی نسخه ۲ بررسی می‌شود.");
-        builder.AppendLine("مثال:");
-        builder.AppendLine("<code>/enable_vniaccXXXXX</code>");
-        builder.AppendLine();
-        builder.AppendLine("🔹 <code>/disable_EMAIL</code>");
-        builder.AppendLine("غیرفعال کردن اکانت با نام اکانت یا ایمیل.");
-        builder.AppendLine("ابتدا از پنل نسخه ۳ انجام می‌شود و در صورت نیاز مسیر قدیمی نسخه ۲ بررسی می‌شود.");
-        builder.AppendLine("مثال:");
-        builder.AppendLine("<code>/disable_vniaccXXXXX</code>");
-        builder.AppendLine();
-        builder.AppendLine("🔹 <code>/account_NUMBER</code>");
-        builder.AppendLine("جستجوی اکانت همکار بر اساس شماره اکانت.");
-        builder.AppendLine("این دستور فقط برای همکاران فعال است.");
-        builder.AppendLine("مثال:");
-        builder.AppendLine("<code>/account_34</code>");
-        builder.AppendLine();
-        builder.AppendLine("همچنین می‌توانید فقط عدد اکانت را بدون پیشوند ارسال کنید:");
-        builder.AppendLine("<code>34</code>");
-        builder.AppendLine();
-        builder.AppendLine("برای شروع، از دکمه‌های پایین صفحه استفاده کنید.");
-        return builder.ToString();
-    }
+    private static string BuildBotCapabilitiesMessage(CredUser credUser) =>
+        StorefrontMenus.BuildOwnedCapabilitiesHtml(credUser?.IsColleague == true);
 
     private static string Html(string value)
     {
@@ -10337,7 +10243,7 @@ public partial class TelegramBotService
     /// <summary>Builds the inline shortcut shown immediately after a legacy owned renewal starts.</summary>
     /// <returns>An inline keyboard that lists the sender's accounts without leaving the active renewal flow.</returns>
     private static InlineKeyboardMarkup BuildOwnedRenewStartKeyboard()
-        => new(new[] { new[] { InlineKeyboardButton.WithCallbackData("اکانت های من", OwnedRenewMyAccountsCallback) } });
+        => StorefrontMenus.BuildOwnedRenewStartKeyboard(OwnedRenewMyAccountsCallback);
 
     /// <summary>Builds the owned-bot account-management submenu by packing eligible customer actions into two-column rows.</summary>
     /// <param name="credUser">Owned-bot customer profile from the credentials store; colleague status enables owner management and account top-up actions. A null profile uses ordinary-customer visibility.</param>
@@ -10349,34 +10255,17 @@ public partial class TelegramBotService
     /// platform image albums are not exposed on the owned home keyboard.
     /// </remarks>
     /// <example><code>var keyboard = BuildOwnedAccountManagementKeyboard(currentProfile);</code></example>
-    private ReplyKeyboardMarkup BuildOwnedAccountManagementKeyboard(CredUser credUser)
-    {
-        var isColleague = credUser?.IsColleague == true;
-        var buttons = new List<KeyboardButton>(13)
-        {
-            OwnedWalletViewAction, OwnedRenewAction,
-            OwnedMyConfigsAction, "🔎 جستجوی اکانت",
-            OwnedTutorialsAction, AppleMobileConfigText.MenuCommand
-        };
-
-        // Apply visibility before pairing so optional actions cannot leave full-width rows in the middle.
-        if (_clientDownloadAvailability.Snapshot.Enabled)
-            buttons.Add(ClientDownloadCallbacks.OpenCommand);
-
-        buttons.Add("حذف اکانت های منقضی");
-        buttons.Add(isColleague ? "📌 قابلیت‌های ربات" : "🤝 درخواست همکاری");
-        if (!isColleague)
-            buttons.Add("📌 قابلیت‌های ربات");
-        buttons.Add("💳خرید اکانت جدید");
-        if (isColleague)
-        {
-            buttons.Add("💰شارژ حساب کاربری");
-            buttons.Add(TenantBotService.OwnerMenuButton);
-        }
-
-        buttons.Add("منوی اصلی");
-        return new ReplyKeyboardMarkup(buttons.Chunk(2)) { ResizeKeyboard = true, OneTimeKeyboard = true };
-    }
+    private ReplyKeyboardMarkup BuildOwnedAccountManagementKeyboard(CredUser credUser) =>
+        StorefrontMenus.BuildOwnedAccountManagementKeyboard(
+            isColleague: credUser?.IsColleague == true,
+            downloadsEnabled: _clientDownloadAvailability.Snapshot.Enabled,
+            walletViewAction: OwnedWalletViewAction,
+            renewAction: OwnedRenewAction,
+            myConfigsAction: OwnedMyConfigsAction,
+            tutorialsAction: OwnedTutorialsAction,
+            appleApnCommand: AppleMobileConfigText.MenuCommand,
+            downloadCommand: ClientDownloadCallbacks.OpenCommand,
+            ownerMenuButton: TenantBotService.OwnerMenuButton);
 
     /// <summary>
     /// Builds the Persian owned-bot main keyboard or a minimal tenant return action after shared payment inquiry.
@@ -10390,27 +10279,12 @@ public partial class TelegramBotService
     /// account management.
     /// </remarks>
     /// <example><code>var keyboard = MainReplyMarkupKeyboardFa();</code></example>
-    ReplyKeyboardMarkup MainReplyMarkupKeyboardFa()
-    {
-        if (BotContextAccessor.CurrentBotType == BotInstanceTypes.Tenant)
-            return new ReplyKeyboardMarkup(new[] { new KeyboardButton[] { "/start" } }) { ResizeKeyboard = true };
-        var rows = new[]
-        {
-            new KeyboardButton[] { "💳خرید اکانت جدید", "💰شارژ حساب کاربری" },
-            new KeyboardButton[] { "📋 تعرفه‌ها", "📒 تراکنش‌های من" },
-            new KeyboardButton[] { "⚙️ مدیریت اکانت", OwnedRenewAction },
-            new KeyboardButton[] { "🌟اکانت تست", "🎁 دعوت از دوستان" },
-            new KeyboardButton[] { "💻 ارتباط با ادمین", "🏠منو" },
-            new KeyboardButton[] { ConnectionGuideFlow.MenuCommand, BotVersionFlow.Menu }
-        };
-
-        ReplyKeyboardMarkup replyKeyboardMarkup = new(rows)
-        {
-            ResizeKeyboard = true
-        };
-        return replyKeyboardMarkup;
-
-    }
+    ReplyKeyboardMarkup MainReplyMarkupKeyboardFa() =>
+        StorefrontMenus.BuildOwnedHomeKeyboard(
+            isTenantFallback: BotContextAccessor.CurrentBotType == BotInstanceTypes.Tenant,
+            renewAction: OwnedRenewAction,
+            connectionGuideCommand: ConnectionGuideFlow.MenuCommand,
+            versionMenuCommand: BotVersionFlow.Menu);
 
 
     ReplyKeyboardMarkup PriceReplyMarkupKeyboardFa(bool isColleague, bool isForRenew)
@@ -10452,35 +10326,8 @@ public partial class TelegramBotService
     /// <summary>Builds the owned administrator home menu including read-only product history.</summary>
     /// <returns>Fresh navigation buttons, not an authorization grant.</returns>
     /// <remarks>Version history bypasses admin data entry without clearing it.</remarks>
-    static ReplyKeyboardMarkup GetMainMenuKeyboard()
-    {
-        var keyboard = new ReplyKeyboardMarkup(new[]
-        {
-            new[]
-            {
-                new KeyboardButton("➕ Create New Account"),
-            },
-            new[]
-            {
-                new KeyboardButton("🔄 Renew Existing Account"),
-            },
-            new[]
-            {
-                new KeyboardButton("ℹ️ Get Account Info"),
-            },
-            new[]
-            {
-                new KeyboardButton("🗽 Admin"),
-            },
-            new[]
-            {
-                new KeyboardButton("📑 Menu"),
-                new KeyboardButton(BotVersionFlow.Menu),
-            }
-        });
-
-        return keyboard;
-    }
+    static ReplyKeyboardMarkup GetMainMenuKeyboard() =>
+        StorefrontMenus.BuildOwnedAdminHomeKeyboard(BotVersionFlow.Menu);
 
     /// <summary>
     /// Builds the user-facing outcome shown after an owned-bot referral start payload is processed.
@@ -10732,43 +10579,8 @@ public partial class TelegramBotService
     /// This helper is intentionally owned-bot scoped. Tenant storefront support formatting remains in
     /// <see cref="TenantBotService"/> because tenant owners manage a separate support setting.
     /// </remarks>
-    private static string BuildOwnedBotSupportContactHtml(string supportAccount)
-    {
-        if (string.IsNullOrWhiteSpace(supportAccount))
-            return string.Empty;
-
-        var normalized = supportAccount.Trim();
-        if (normalized.StartsWith("@http://", StringComparison.OrdinalIgnoreCase) ||
-            normalized.StartsWith("@https://", StringComparison.OrdinalIgnoreCase) ||
-            normalized.StartsWith("@t.me/", StringComparison.OrdinalIgnoreCase) ||
-            normalized.StartsWith("@telegram.me/", StringComparison.OrdinalIgnoreCase))
-        {
-            normalized = normalized[1..];
-        }
-
-        if (normalized.StartsWith("t.me/", StringComparison.OrdinalIgnoreCase) ||
-            normalized.StartsWith("telegram.me/", StringComparison.OrdinalIgnoreCase))
-        {
-            normalized = "https://" + normalized;
-        }
-
-        if (Uri.TryCreate(normalized, UriKind.Absolute, out var uri) &&
-            (string.Equals(uri.Host, "t.me", StringComparison.OrdinalIgnoreCase) ||
-             string.Equals(uri.Host, "telegram.me", StringComparison.OrdinalIgnoreCase)))
-        {
-            normalized = uri.AbsolutePath.Trim('/');
-        }
-
-        normalized = normalized.Trim().TrimStart('@');
-        if (string.IsNullOrWhiteSpace(normalized) ||
-            normalized.Any(character => !(char.IsLetterOrDigit(character) || character == '_')))
-        {
-            return string.Empty;
-        }
-
-        var safeUsername = Html(normalized);
-        return $"<a href=\"https://t.me/{safeUsername}\">@{safeUsername}</a>";
-    }
+    private static string BuildOwnedBotSupportContactHtml(string supportAccount) =>
+        TelegramHtml.BuildOwnedSupportContactHtml(supportAccount);
 
     /// <summary>
     /// Sends the current owned bot's blocked-user notice with its own configured support contact.

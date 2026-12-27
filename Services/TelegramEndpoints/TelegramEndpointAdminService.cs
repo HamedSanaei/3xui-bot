@@ -481,7 +481,7 @@ public sealed class TelegramEndpointAdminService
         {
             await client.EditMessageText(chat, messageId, body, replyMarkup: new InlineKeyboardMarkup(rows), cancellationToken: deadline.Token);
         }
-        catch (Telegram.Bot.Exceptions.ApiRequestException exception) when (view.Kind == CommandKind.BulkReport &&
+        catch (global::Telegram.Bot.Exceptions.ApiRequestException exception) when (view.Kind == CommandKind.BulkReport &&
             TenantBotService.ISTELEGRAMMESSAGENOTMODIFIED(exception.ErrorCode, exception.Message))
         {
             // A reusable read-only link may render the exact same expired/unchanged report. Do not report a

@@ -1,4 +1,4 @@
-using Adminbot.Domain.TelegramUi;
+using Adminbot.Telegram.Ui;
 using Telegram.Bot.Types.Enums;
 using Xunit;
 

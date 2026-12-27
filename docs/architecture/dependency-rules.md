@@ -42,9 +42,11 @@ Fail on new exceptions; retire the allowance when the original violation is remo
 ## Implemented checks
 
 [verify-projects.py](../../scripts/verify-projects.py) evaluates Release MSBuild items for the solution.
-It permits the transitional root → Application/Domain and Application → Domain only. Add a layer
+It permits the transitional root → Application/Domain/Telegram, Telegram → Application (with only pinned
+`Telegram.Bot`), and Application → Domain only. Add a layer
 to this allowlist only with its reviewed direct edges. The check rejects duplicate source ownership,
 nested SDK items in the host, extra production executables and omitted tracked projects. It emits
 the non-publishable test suite paths only after validating the full graph.
-[ArchitectureTests](../../Adminbot.Tests/ArchitectureTests.cs) additionally read compiled core type
-references for known adapter namespaces. This is not yet a module-wide legacy namespace audit.
+[ArchitectureTests](../../Adminbot.Tests/ArchitectureTests.cs) additionally read compiled core and Telegram
+assembly metadata to guard against forbidden outward, host, persistence, configuration, or HTTP namespaces.
+This is not yet a module-wide legacy namespace audit.

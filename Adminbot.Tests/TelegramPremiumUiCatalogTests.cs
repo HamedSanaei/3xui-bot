@@ -2,7 +2,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using Adminbot.Domain;
-using Adminbot.Domain.TelegramUi;
+using Adminbot.Telegram.Ui;
 using Xunit;
 
 /// <summary>

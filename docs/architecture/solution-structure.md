@@ -5,18 +5,24 @@
 ## Today
 
 [Adminbot.sln](../../Adminbot.sln) contains the root [web application](../../Adminbot.csproj),
-[Domain](../../src/Adminbot.Domain/Adminbot.Domain.csproj), [Application](../../src/Adminbot.Application/Adminbot.Application.csproj)
+[Domain](../../src/Adminbot.Domain/Adminbot.Domain.csproj), [Application](../../src/Adminbot.Application/Adminbot.Application.csproj),
+[Telegram](../../src/Adminbot.Telegram/Adminbot.Telegram.csproj)
 and the non-publishable [xUnit suite](../../Adminbot.Tests/Adminbot.Tests.csproj). The suite explicitly
 compiles only top-level `*.cs` files. [Shared library defaults](../../src/Directory.Build.props) enable
 nullable analysis without changing the transitional executable. The root `Domain/` still contains
 adapters; namespace alone is not evidence that a type is in the new Domain assembly.
 
 The first read-only slice is [GetClientDownloadMenu](../../src/Adminbot.Application/ClientDownloads/GetClientDownloadMenu.cs).
-Domain defines supported targets. Application selects ordered options from the validated destination
-and current switch. [ClientDownloadFlow](../../Services/ClientDownloadFlow.cs) in the root host reads
-the live switch and owns localization, fixed URLs, callback formatting and the single Telegram send.
-Bot-specific access, acknowledgement and disabled replies stay at their original boundaries.
-No release lookup, configuration write or state transition is part of this query.
+Domain defines supported targets and commercial service categories. Application selects ordered options from the
+validated destination and current switch, and defines release contracts and structured release-history queries.
+[Adminbot.Telegram](../../src/Adminbot.Telegram/Adminbot.Telegram.csproj) owns pure Telegram presentation:
+HTML/currency/support/user/wallet formatting, the custom-emoji catalog and text/button builders, owned and tenant
+menus, customer service-family wording, tariff/breakdown/summary/created-account rendering, Tetraminator and
+AtlasPay display builders, client-download callbacks/menus/results, connection-guide menus/actions/captions, and
+release-history formatting/command matching. It references only `Adminbot.Application` and pinned `Telegram.Bot`.
+Root adapters (`ClientDownloadFlow`, `ConnectionGuideFlow`, `BotVersionFlow`, `TelegramBotService`,
+`TenantBotService`, `XuiV3PurchaseService`) keep live switches, authorization, conversation state, storage, and
+Telegram sends. No second executable, receiver, or business-effect owner exists.
 
 For pricing, [the catalog adapter](../../Services/XuiV3PurchaseService.cs) resolves eligibility and
 two rates from one catalog. [Domain pricing](../../src/Adminbot.Domain/Pricing) handles unit arithmetic;
