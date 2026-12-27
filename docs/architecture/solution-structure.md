@@ -18,6 +18,14 @@ the live switch and owns localization, fixed URLs, callback formatting and the s
 Bot-specific access, acknowledgement and disabled replies stay at their original boundaries.
 No release lookup, configuration write or state transition is part of this query.
 
+For pricing, [the catalog adapter](../../Services/XuiV3PurchaseService.cs) resolves eligibility and
+two rates from one catalog. [Domain pricing](../../src/Adminbot.Domain/Pricing) handles unit arithmetic;
+[StorefrontQuote](../../src/Adminbot.Application/Pricing/StorefrontQuote.cs) computes a gross selling
+price and cost. [The storefront adapter](../../Services/TenantStorefrontPricing.cs) maps one bot's
+settings, including manual service/plan keys. [DiscountTerms](../../src/Adminbot.Domain/Discounts/DiscountTerms.cs)
+is numerical only. The existing discount service still checks the authenticated quote, locks the
+code and reserves it in the same transaction as the order. No second writer or pricing of paid orders.
+
 ## Destination, not a list of files to scaffold immediately
 
 ```text

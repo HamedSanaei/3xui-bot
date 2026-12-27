@@ -228,6 +228,13 @@
   and incomplete manual saves retain the draft and active pricing mode. Native Windows verification: two targeted
   regressions, real-SDK isolated activation/pricing replay, and single-project Linux publish; no WSL or production DB writes.
 
+- Pricing (phase 4): `src/Adminbot.Domain/Pricing` owns role rates, decimal metered components,
+  trial bytes, unit ceilings, batch totals and cost floors. `src/Adminbot.Application/Pricing/StorefrontQuote`
+  quotes one authorized selection; `XuiV3PurchaseService.ResolveTenantQuote` supplies both roles
+  from one generation. Apply markup to the **rounded account cost**, never to rounded display lines.
+  `src/Adminbot.Domain/Discounts/DiscountTerms` floors a percentage of gross, then caps
+  by maximum and margin. `TenantDiscountService` retains scope, admission and redemption writes.
+  See `PricingPolicyTests` and `TenantPricingModesTests`. Never reprice a paid order.
 - Tenant storefront pricing: `BotInstance.TenantPricingMode` defaults to `percent` (zero markup
   charges the public catalog, positive markup charges colleague cost plus percentage; unlimited
   `TenantUsesUserPrice` retains public priority). `manual` instead prices normal GB/day, national

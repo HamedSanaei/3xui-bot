@@ -11,6 +11,7 @@ using Microsoft.Extensions.Logging;
 using System.Text;
 using System.Globalization;
 using Adminbot.Domain.Logging;
+using Adminbot.Domain.Pricing;
 
 /// <summary>
 /// Coordinates shared XUI v3 customer purchase, renewal, search, and owned-account management flows for Telegram bots.
@@ -3432,6 +3433,8 @@ public partial class XuiV3BotFlowService
     /// <exception cref="OperationCanceledException">
     /// Propagated when <paramref name="cancellationToken"/> is cancelled during Telegram, database, or payment-precheck work.
     /// </exception>
+    /// <exception cref="OverflowException">The requested purchase total exceeds signed 64-bit toman during preview.</exception>
+    /// <example><code>var handled = await flow.TryHandlePurchaseTextAsync(bot, message, buyer, state, menu, token);</code></example>
     public async Task<bool> TryHandlePurchaseTextAsync(
         ITelegramBotClient botClient,
         Message message,
@@ -3588,7 +3591,7 @@ public partial class XuiV3BotFlowService
             selection.ServiceKey = service.Key;
             selection.AccountCount = XuiV3PurchaseService.NormalizeAccountCount(user.PendingAccountCount);
             var resolved = _purchaseService.ResolveOwnedPurchase(selection, credUser.IsColleague);
-            var totalPrice = resolved.PriceToman * selection.AccountCount;
+            var totalPrice = PricePolicy.ForAccounts(resolved.PriceToman, selection.AccountCount);
             var canUseSiteWallet = await CanUseGozargahSiteWalletAsync(
                 credUser.TelegramUserId,
                 totalPrice,
@@ -4068,6 +4071,7 @@ public partial class XuiV3BotFlowService
     /// after closure, while new and merely Reserved work is rejected before provisioning.
     /// Successful creates enqueue their website mirror locally with deferred send; website outages cannot delay
     /// customer account delivery or make a completed creation depend on a remote ownership lookup.
+    /// Confirmation totals the current whole-toman unit price using the same count policy as the preview.
     /// Each newly purchased account's QR or text message includes a connection guide action, with no release lookup during settlement or delivery.
     /// </remarks>
     /// <exception cref="OperationCanceledException">
@@ -4927,7 +4931,7 @@ public partial class XuiV3BotFlowService
 
                 var resolved = _purchaseService.ResolveOwnedPurchase(selection, credUser.IsColleague);
                 var accountCount = XuiV3PurchaseService.NormalizeAccountCount(selection.AccountCount);
-                var totalPrice = resolved.PriceToman * accountCount;
+                var totalPrice = PricePolicy.ForAccounts(resolved.PriceToman, accountCount);
                 var useSiteWallet = callback.Action == "sitepay";
                 Console.WriteLine($"[XUIv3] confirm start user={credUser.TelegramUserId} service={resolved.Service.Key} trafficGb={resolved.TrafficGb} durationDays={resolved.DurationDays} count={accountCount} unitPrice={resolved.PriceToman} totalPrice={totalPrice}");
 

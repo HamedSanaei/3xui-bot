@@ -1,5 +1,6 @@
 using Adminbot.Domain;
 using Adminbot.Domain.Logging;
+using Adminbot.Domain.Pricing;
 using Adminbot.Utils;
 using Microsoft.EntityFrameworkCore;
 using Newtonsoft.Json;
@@ -4390,12 +4391,14 @@ public partial class XuiV3AdminFlowService
     /// <remarks>Recipient and colleague roles do not grant the exemption. Other catalog validation remains active.</remarks>
     /// <exception cref="UnauthorizedAccessException">The sender is not a configured super-admin.</exception>
     /// <exception cref="InvalidOperationException">The selected service or plan limits are invalid.</exception>
+    /// <exception cref="OverflowException">The requested quantity times the public unit price exceeds signed 64-bit toman.</exception>
+    /// <example><code>var html = BuildCreateSummary(state, senderId);</code></example>
     private string BuildCreateSummary(User user, long actorTelegramUserId)
     {
         var selection = BuildCreateSelection(user);
         var resolved = _purchaseService.ResolvePurchase(selection, false, actorTelegramUserId);
         var accountCount = XuiV3PurchaseService.NormalizeAccountCount(user.PendingAccountCount);
-        var totalPrice = resolved.PriceToman * accountCount;
+        var totalPrice = PricePolicy.ForAccounts(resolved.PriceToman, accountCount);
         var durationText = resolved.DurationDays <= 0 ? "نامحدود / لایف‌تایم" : $"{resolved.DurationDays} روز";
         var planText = resolved.IsUnlimited
             ? resolved.UnlimitedPlan?.DisplayName

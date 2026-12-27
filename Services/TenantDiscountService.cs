@@ -1,4 +1,6 @@
 using Adminbot.Domain;
+using Adminbot.Domain.Discounts;
+using Adminbot.Domain.Pricing;
 using Microsoft.EntityFrameworkCore;
 
 /// <summary>Business failures returned by tenant discount reads and short users.db writes.</summary>
@@ -114,20 +116,15 @@ public sealed class TenantDiscountService
     /// <summary>Checks a complete draft before any owner mutation; no irrelevant amount fields may be retained.</summary>
     /// <param name="input">Complete owner draft with exactly one reduction kind, valid scope and capacity.</param>
     /// <returns>None for a valid definition; otherwise a precise input failure without persistence.</returns>
+    /// <remarks>Drafts and live quotes use identical numeric terms. Capacity and tenant ownership are verified on save.</remarks>
+    /// <example><code>var failure = TenantDiscountService.ValidateOwnerInput(draft);</code></example>
     public static TenantDiscountFailure ValidateOwnerInput(TenantDiscountCodeInput input)
     {
         if (input == null || NormalizeCode(input.Code) == null) return TenantDiscountFailure.InvalidCode;
         if (input.MaxUses is < 1 or > 1_000_000 || input.MinimumOrderToman < 0
             || !ValidScope(input.Scope)) return TenantDiscountFailure.InvalidDefinition;
-        if (input.Kind == TenantDiscountKinds.Fixed)
-            return input.FixedAmountToman > 0 && input.Percent == null
-                && (input.MaxDiscountToman == null || input.MaxDiscountToman > 0)
-                ? TenantDiscountFailure.None : TenantDiscountFailure.InvalidDefinition;
-        if (input.Kind == TenantDiscountKinds.Percent)
-            return input.Percent is >= 1 and <= 100 && input.FixedAmountToman == null
-                && (input.MaxDiscountToman == null || input.MaxDiscountToman > 0)
-                ? TenantDiscountFailure.None : TenantDiscountFailure.InvalidDefinition;
-        return TenantDiscountFailure.InvalidDefinition;
+        return new DiscountTerms(input.Kind, input.FixedAmountToman, input.Percent, input.MaxDiscountToman).IsValid
+            ? TenantDiscountFailure.None : TenantDiscountFailure.InvalidDefinition;
     }
 
     /// <summary>Computes the realized reduction against the current tenant tariff, never below colleague cost.</summary>
@@ -136,29 +133,22 @@ public sealed class TenantDiscountService
     /// <param name="baseCostToman">Nonnegative colleague cost in whole toman; customer net must not cross it.</param>
     /// <param name="scope">Explicit purchase or renewal order kind.</param>
     /// <returns>Actual gross, base, capped discount and net; or a named eligibility failure.</returns>
-    /// <remarks>Percentage uses decimal arithmetic before flooring, so multiplying large long amounts cannot overflow.</remarks>
+    /// <remarks>Checks status and checkout scope before the pure floor and cap policy. No database reservation or debit.</remarks>
+    /// <example><code>var result = TenantDiscountService.Quote(code, 200000, 150000, TenantDiscountScopes.Purchase);</code></example>
     public static TenantDiscountResult<TenantDiscountPrice> Quote(TenantDiscountCode code, long grossToman,
         long baseCostToman, string scope)
     {
         if (code == null || code.IsDeleted || !code.IsActive) return TenantDiscountResult<TenantDiscountPrice>.Fail(TenantDiscountFailure.Disabled);
         if (!MatchesScope(code.Scope, scope)) return TenantDiscountResult<TenantDiscountPrice>.Fail(TenantDiscountFailure.Scope);
-        if (grossToman <= 0 || baseCostToman < 0 || grossToman < code.MinimumOrderToman)
-            return TenantDiscountResult<TenantDiscountPrice>.Fail(TenantDiscountFailure.MinimumOrder);
-        if (grossToman <= baseCostToman) return TenantDiscountResult<TenantDiscountPrice>.Fail(TenantDiscountFailure.NoAvailableMargin);
-        var margin = grossToman - baseCostToman;
-        decimal candidate;
-        if (code.Kind == TenantDiscountKinds.Fixed && code.FixedAmountToman > 0 && code.Percent == null
-            && (code.MaxDiscountToman == null || code.MaxDiscountToman > 0))
-            candidate = code.FixedAmountToman.Value;
-        else if (code.Kind == TenantDiscountKinds.Percent && code.Percent is >= 1 and <= 100
-            && code.FixedAmountToman == null && (code.MaxDiscountToman == null || code.MaxDiscountToman > 0))
-            candidate = decimal.Floor((decimal)grossToman * code.Percent.Value / 100M);
-        else return TenantDiscountResult<TenantDiscountPrice>.Fail(TenantDiscountFailure.InvalidDefinition);
-        if (code.MaxDiscountToman.HasValue) candidate = decimal.Min(candidate, code.MaxDiscountToman.Value);
-        candidate = decimal.Min(candidate, margin);
-        if (candidate < 1) return TenantDiscountResult<TenantDiscountPrice>.Fail(TenantDiscountFailure.NoAvailableMargin);
-        var reduction = checked((long)candidate);
-        return TenantDiscountResult<TenantDiscountPrice>.Ok(new(grossToman, baseCostToman, reduction, grossToman - reduction));
+        var terms = new DiscountTerms(code.Kind, code.FixedAmountToman, code.Percent, code.MaxDiscountToman);
+        return terms.Evaluate(grossToman, baseCostToman, code.MinimumOrderToman, out var reduction) switch
+        {
+            DiscountDecision.Eligible => TenantDiscountResult<TenantDiscountPrice>.Ok(
+                new(grossToman, baseCostToman, reduction, grossToman - reduction)),
+            DiscountDecision.MinimumOrder => TenantDiscountResult<TenantDiscountPrice>.Fail(TenantDiscountFailure.MinimumOrder),
+            DiscountDecision.NoAvailableMargin => TenantDiscountResult<TenantDiscountPrice>.Fail(TenantDiscountFailure.NoAvailableMargin),
+            _ => TenantDiscountResult<TenantDiscountPrice>.Fail(TenantDiscountFailure.InvalidDefinition)
+        };
     }
 
     /// <summary>Checks whether the tenant offers at least one active code for the specified purchase/renew scope.</summary>
@@ -771,7 +761,9 @@ public sealed class TenantDiscountService
     /// <param name="provider">Persisted first payment provider or pending renewal choice.</param>
     /// <param name="token">Cancellation of the users.db insert and claim.</param>
     /// <returns>The tracked inserted order, or a named identity/store failure or Disabled when global admission is closed or its policy is missing.</returns>
-    /// <remarks>Rechecks the live sale/renewal switch and local customer block before insertion. Existing invoice/receipt recovery never calls this new-order primitive.</remarks>
+    /// <remarks>Freezes net minus colleague cost in whole toman. Rechecks the live sale/renewal switch and local customer block
+    /// before insertion. Existing invoice/receipt recovery never calls this new-order primitive or reserves a second use.</remarks>
+    /// <example><code>var admission = await InsertOrderAsync(db, order, code, price, provider, token);</code></example>
     /// <exception cref="TenantCustomerBlockedException">The authenticated customer was blocked in this storefront.</exception>
     private async Task<TenantDiscountResult<TenantBotOrder>> InsertOrderAsync(UserDbContext db,
         TenantBotOrder order, TenantDiscountCode code, TenantDiscountPrice price, string provider, CancellationToken token)
@@ -782,7 +774,7 @@ public sealed class TenantDiscountService
             return TenantDiscountResult<TenantBotOrder>.Fail(TenantDiscountFailure.Conflict);
         order.BaseCostToman = price.BaseCostToman;
         order.SalePriceToman = price.NetToman;
-        order.ProfitToman = price.NetToman - price.BaseCostToman;
+        order.ProfitToman = PricePolicy.Margin(price.NetToman, price.BaseCostToman);
         order.PaymentProvider = provider;
         if (order.OrderKind == TenantBotOrderKinds.Purchase || code != null)
             order.DiscountInvoiceAttemptState = "none";

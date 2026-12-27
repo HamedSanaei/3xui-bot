@@ -4,9 +4,9 @@ namespace Adminbot.Domain
     public static class TenantDiscountKinds
     {
         /// <summary>A fixed whole-toman reduction.</summary>
-        public const string Fixed = "fixed";
+        public const string Fixed = Discounts.DiscountTerms.Fixed;
         /// <summary>A percentage reduction, rounded down to whole toman.</summary>
-        public const string Percent = "percent";
+        public const string Percent = Discounts.DiscountTerms.Percentage;
     }
 
     /// <summary>Eligible tenant storefront checkout types.</summary>

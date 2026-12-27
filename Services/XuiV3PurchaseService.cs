@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Adminbot.Domain;
 using Adminbot.Domain.Logging;
+using Adminbot.Domain.Pricing;
 using Adminbot.Utils;
 using Newtonsoft.Json;
 using Microsoft.Extensions.Configuration;
@@ -691,7 +692,8 @@ public class XuiV3PurchaseService
     /// </returns>
     /// <remarks>
     /// Finite formula: <c>trafficGb * pricePerGb + durationDays * pricePerDay</c>.
-    /// Lifetime formula: <c>trafficGb * pricePerGb * lifetimePriceMultiplier</c>; no daily fee is charged.
+    /// Lifetime formula: <c>trafficGb * pricePerGb * lifetimePriceMultiplier</c>; the shared metered policy
+    /// ignores daily rates and rounds only the unit total upward, before account count or storefront markup.
     /// This method has no database, wallet, Telegram, or XUI side effects.
     /// </remarks>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="service" /> or <paramref name="duration" /> is null.</exception>
@@ -731,53 +733,22 @@ public class XuiV3PurchaseService
         if (pricePerGb < 0)
             throw new InvalidOperationException($"Service '{service.Key}' cannot have a negative per-GB price.");
 
-        var trafficSubtotal = (decimal)trafficGb * pricePerGb;
-        if (trafficSubtotal > long.MaxValue)
-            throw new OverflowException($"Traffic subtotal for service '{service.Key}' exceeds the supported toman range.");
-
         var isLifetime = duration.Days == 0;
-        var pricePerDay = 0L;
-        var durationSubtotal = 0M;
-        decimal rawTotal;
-        if (isLifetime)
-        {
-            if (!double.IsFinite(service.LifetimePriceMultiplier) || service.LifetimePriceMultiplier <= 0D)
-                throw new InvalidOperationException($"Service '{service.Key}' must have a positive finite lifetime multiplier.");
-
-            // Convert the validated JSON double to decimal before multiplying money so binary floating-point error
-            // never changes the whole-toman amount charged to a wallet or tenant order.
-            var multiplier = Convert.ToDecimal(service.LifetimePriceMultiplier);
-            rawTotal = trafficSubtotal * multiplier;
-        }
-        else
-        {
-            pricePerDay = service.GetPricePerDay(isColleague);
-            if (pricePerDay < 0)
-                throw new InvalidOperationException($"Service '{service.Key}' cannot have a negative daily price.");
-
-            durationSubtotal = (decimal)duration.Days * pricePerDay;
-            if (durationSubtotal > long.MaxValue)
-                throw new OverflowException($"Duration subtotal for service '{service.Key}' exceeds the supported toman range.");
-
-            rawTotal = trafficSubtotal + durationSubtotal;
-        }
-
-        var roundedPrice = Math.Ceiling(rawTotal);
-        if (roundedPrice > long.MaxValue)
-            throw new OverflowException($"Calculated price for service '{service.Key}' exceeds the supported toman range.");
+        var pricePerDay = isLifetime ? 0L : service.GetPricePerDay(isColleague);
+        var amount = MeteredPrice.Calculate(trafficGb, duration.Days, pricePerGb, pricePerDay, service.LifetimePriceMultiplier);
 
         return new XuiV3MeteredPriceBreakdown
         {
             TrafficGb = trafficGb,
             PricePerGbToman = pricePerGb,
-            TrafficSubtotalToman = (long)trafficSubtotal,
+            TrafficSubtotalToman = (long)amount.TrafficToman,
             DurationDays = duration.Days,
             PricePerDayToman = pricePerDay,
-            DurationSubtotalToman = (long)durationSubtotal,
+            DurationSubtotalToman = (long)amount.DurationToman,
             LifetimePriceMultiplier = isLifetime ? service.LifetimePriceMultiplier : 1D,
             IsLifetime = isLifetime,
-            RawTotalToman = rawTotal,
-            TotalPriceToman = (long)roundedPrice
+            RawTotalToman = amount.RawToman,
+            TotalPriceToman = amount.TotalToman
         };
     }
 
@@ -1105,6 +1076,7 @@ public class XuiV3PurchaseService
     /// var text = purchaseService.BuildSummaryText(selection, resolved);
     /// </code>
     /// </example>
+    /// <exception cref="OverflowException">The requested count times the rounded unit price exceeds whole-toman range.</exception>
     public string BuildSummaryText(
         XuiV3PurchaseSelection selection,
         XuiV3ResolvedPurchase resolved)
@@ -1113,7 +1085,7 @@ public class XuiV3PurchaseService
         ArgumentNullException.ThrowIfNull(resolved);
 
         var accountCount = NormalizeAccountCount(selection.AccountCount);
-        var totalPrice = resolved.PriceToman * accountCount;
+        var totalPrice = PricePolicy.ForAccounts(resolved.PriceToman, accountCount);
         var text = "سفارش جدید\n";
         text += $"نوع سرویس: {XuiCustomerServiceText.Label(resolved.Service)}\n";
         text += $"تعداد اکانت: {accountCount}\n";
@@ -1230,10 +1202,18 @@ public class XuiV3PurchaseService
         return builder.ToString();
     }
 
+    /// <summary>Compares the current profile balance to a role-priced batch without reserving funds.</summary>
+    /// <param name="user">Required global credential profile with the buyer's current role and whole-toman balance.</param>
+    /// <param name="selection">Required bot-scoped catalog selection and account count to normalize.</param>
+    /// <returns>True when the supplied balance covers the entire batch; not authorization for provisioning.</returns>
+    /// <remarks>Reads the catalog only. Confirmation must separately enforce audience and funding controls.</remarks>
+    /// <exception cref="InvalidOperationException">The selected offering is not priced in the current catalog.</exception>
+    /// <exception cref="OverflowException">The batch total exceeds signed 64-bit toman.</exception>
+    /// <example><code>var sufficient = purchaseService.CanAfford(profile, selection);</code></example>
     public bool CanAfford(CredUser user, XuiV3PurchaseSelection selection)
     {
         var resolved = ResolvePurchase(selection, user.IsColleague);
-        return user.AccountBalance >= resolved.PriceToman * NormalizeAccountCount(selection.AccountCount);
+        return user.AccountBalance >= PricePolicy.ForAccounts(resolved.PriceToman, NormalizeAccountCount(selection.AccountCount));
     }
 
     private static string Html(string value)
@@ -1500,7 +1480,9 @@ public class XuiV3PurchaseService
     /// Telegram-safe text and must not be replaced with <see cref="Exception.Message"/>.
     /// Admin issuance bypasses only the customer traffic minimum for the batch and each child account; no wallet debit
     /// is performed here and durable operation keys and recipient ownership remain unchanged.
+    /// Requested and successful totals share the same unit price; the successful subtotal counts only delivered accounts.
     /// </remarks>
+    /// <exception cref="OverflowException">The requested batch exceeds signed 64-bit toman before provisioning.</exception>
     /// <exception cref="UnauthorizedAccessException">The supplied admin actor is not a configured super-admin.</exception>
     /// <exception cref="InvalidOperationException">The selected service, traffic, duration or pricing is invalid.</exception>
     /// <example>
@@ -1537,7 +1519,7 @@ public class XuiV3PurchaseService
             BulkOrderId = bulkOrderId,
             RequestedCount = accountCount,
             UnitPriceToman = options.PriceTomanOverride ?? resolved.PriceToman,
-            TotalRequestedPriceToman = (options.PriceTomanOverride ?? resolved.PriceToman) * accountCount,
+            TotalRequestedPriceToman = PricePolicy.ForAccounts(options.PriceTomanOverride ?? resolved.PriceToman, accountCount),
             ServiceKey = resolved.Service.Key,
             ServiceName = resolved.Service.DisplayName,
             IsUnlimited = resolved.IsUnlimited,
@@ -1618,7 +1600,7 @@ public class XuiV3PurchaseService
         }
 
         result.SuccessfulCount = result.CreatedAccounts.Count;
-        result.TotalSuccessfulPriceToman = result.UnitPriceToman * result.SuccessfulCount;
+        result.TotalSuccessfulPriceToman = PricePolicy.ForAccounts(result.UnitPriceToman, result.SuccessfulCount);
         return result;
     }
 
@@ -1628,7 +1610,7 @@ public class XuiV3PurchaseService
     /// <param name="durationDays">Positive whole-day lifetime of the test; the owned test flow passes three.</param>
     /// <returns>Positive upward-rounded total in Iranian toman, safe for a preview but not itself payment authorization.</returns>
     /// <remarks>
-    /// Uses the same finite formula as ordinary metered purchases: traffic × colleague volume rate plus days ×
+    /// The shared trial policy uses the finite metered formula: traffic × colleague volume rate plus days ×
     /// colleague daily rate. A 100 MiB national test is billed as 100/1024 GiB, not a full display GB. The ordinary
     /// purchase traffic minimum is unchanged; this explicit test policy does not enable small regular purchases.
     /// No wallet, ledger, panel, or Telegram side effect occurs. Confirmers must recheck pricing before a new debit.
@@ -1646,15 +1628,7 @@ public class XuiV3PurchaseService
         var service = FindService(serviceKey);
         if (service.IsUnlimited)
             throw new InvalidOperationException("Test services must use metered pricing.");
-        var perGb = service.GetPricePerGb(true);
-        var perDay = service.GetPricePerDay(true);
-        if (perGb < 0 || perDay < 0)
-            throw new InvalidOperationException("Colleague test rates cannot be negative.");
-        var total = decimal.Ceiling((decimal)trafficBytes / (1024L * 1024L * 1024L) * perGb
-            + (decimal)durationDays * perDay);
-        if (total > long.MaxValue) throw new OverflowException("Colleague test price exceeds the supported toman range.");
-        if (total <= 0) throw new InvalidOperationException("A paid colleague test must have a positive price.");
-        return (long)total;
+        return MeteredPrice.Trial(trafficBytes, durationDays, service.GetPricePerGb(true), service.GetPricePerDay(true));
     }
 
     /// <summary>Reserves and creates one explicit-limit free or prepaid test using a stable business operation key.</summary>

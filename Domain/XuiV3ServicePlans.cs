@@ -169,7 +169,7 @@ namespace Adminbot.Domain
         /// </param>
         /// <returns>The selected role's price for one GB in Iranian toman.</returns>
         /// <remarks>
-        /// This method only selects the role rate. Callers must use the central purchase resolver to calculate
+        /// Delegates to the same role lookup as fixed plans. Callers must use the central purchase resolver to calculate
         /// a payable amount that also includes duration pricing and lifetime rules.
         /// </remarks>
         /// <example>
@@ -179,7 +179,7 @@ namespace Adminbot.Domain
         /// </example>
         public long GetPricePerGb(bool isColleague)
         {
-            return isColleague ? PricePerGb.Colleague : PricePerGb.User;
+            return PricePerGb.GetForRole(isColleague);
         }
 
         /// <summary>
@@ -225,10 +225,12 @@ namespace Adminbot.Domain
         public long User { get; set; }
         public long Colleague { get; set; }
 
-        public long GetForRole(bool isColleague)
-        {
-            return isColleague ? Colleague : User;
-        }
+        /// <summary>Reads one catalog role without granting access to an offering.</summary>
+        /// <param name="isColleague">True for wholesale or owned colleague pricing, false for public rates.</param>
+        /// <returns>Whole toman for this unit or fixed plan, before store markup and discounts.</returns>
+        /// <remarks>Use the live audience policy separately for an owned or tenant selection.</remarks>
+        /// <example><code>var cost = plan.Price.GetForRole(true);</code></example>
+        public long GetForRole(bool isColleague) => new Pricing.RoleRates(User, Colleague).ForRole(isColleague);
     }
 
     /// <summary>

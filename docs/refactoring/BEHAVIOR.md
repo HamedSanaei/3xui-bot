@@ -16,6 +16,15 @@ Do not copy test values into production policies.
 | `XuiV3BotFlowService` and `ApiServicev3` | Single purchase delivery carries connection guidance. Unlimited means a finite fair-use quota in bytes, IP limit and first-use expiry, not a second protocol. A trial grant, provisional placement and paid purchase have different admission rules. | `Paid_owned_purchase_delivers_the_connection_guide_with_its_subscription_link`; `ColleagueTrialFlow_Changed_price_refreshes_quote_without_charging_old_confirmation` |
 | `XuiV3PurchaseService.CreateBulkAccountsAsync` | Count is bounded to 1–10. Each `create:{bulkOrderId}:{index}` has its own durable identity. With three requested, first proven and second rejected or unproven: two POSTs, one successful unit reported, no third reservation, no extra POST on reopen. This layer does **not** settle. | `Bulk_purchase_stops_at_first_failure_and_preserves_proven_subtotal_on_restart`; `Real_creation_outcomes_never_blindly_repeat_post` |
 
+### Pricing extraction oracle
+
+[PricingPolicyTests](../../Adminbot.Tests/PricingPolicyTests.cs) covers role and store calculations,
+manual floors, invalid reductions, range limits and discount evidence. The customer callback in
+[TenantPricingModesTests](../../Adminbot.Tests/TenantPricingModesTests.cs) uses a synthetic lifetime
+price: 96,001 × 1.125 becomes 108,002 wholesale; 20% markup gives 129,603 gross. A 10% code removes
+12,960, leaving 116,643 payable. Applying only one ceiling or rounding the discount up breaks this
+case. The reservation, replay and stale-offer tests above remain necessary even when this math agrees.
+
 ### Renewal is not an ownership transfer
 
 [Resolution](../../Services/XuiV3TenantRenewalServiceResolver.cs) uses identity-checked detail metadata

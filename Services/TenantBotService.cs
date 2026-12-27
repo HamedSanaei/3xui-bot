@@ -4,6 +4,7 @@ using System.Net;
 using System.Text;
 using Adminbot.Domain;
 using Adminbot.Domain.Logging;
+using Adminbot.Domain.Pricing;
 using Adminbot.Domain.TelegramUi;
 using Adminbot.Services;
 using Adminbot.Services.AppleMobileConfig;
@@ -13826,7 +13827,7 @@ public partial class TenantBotService
     /// A no-prices notice replaces the list when all manual offerings are unavailable.
     /// </returns>
     /// <remarks>
-    /// The selected mode controls every displayed sale unit and whole-order example. Unpriced manual offerings
+    /// Unit rates come from the same storefront policy as the preview; examples use payable totals. Unpriced manual offerings
     /// are omitted individually; no colleague cost or owner profit is exposed on this customer surface.
     /// Disabled/hidden catalog choices are also omitted. No wallet, gateway, database, or XUI side effects occur.
     /// </remarks>
@@ -13883,13 +13884,13 @@ public partial class TenantBotService
 
                 var hasDailyPrice = (service.PricePerDay?.User ?? 0L) > 0 ||
                                     (service.PricePerDay?.Colleague ?? 0L) > 0;
-                var effectivePricePerGb = CalculateTenantEffectiveMeteredRateToman(
+                var effectivePricePerGb = TenantStorefrontPricing.EffectiveRate(
                     tenant,
                     service,
                     isDailyRate: false);
                 Builder.AppendLine($"💰 نرخ هر گیگ: <b>{Html(FormatTenantPriceAmount(effectivePricePerGb))}</b>");
                 if (hasDailyPrice)
-                    Builder.AppendLine($"📅 نرخ هر روز: <b>{Html(FormatTenantPriceAmount(CalculateTenantEffectiveMeteredRateToman(tenant, service, isDailyRate: true)))}</b>");
+                    Builder.AppendLine($"📅 نرخ هر روز: <b>{Html(FormatTenantPriceAmount(TenantStorefrontPricing.EffectiveRate(tenant, service, isDailyRate: true)))}</b>");
 
                 if ((hasDailyPrice || service.LifetimePriceMultiplier != 1D) &&
                     enabledDurations.Any(duration => duration.Days == 0))
@@ -13909,7 +13910,7 @@ public partial class TenantBotService
                         var formula = $"{sampleTraffic}GB × {FormatTenantPriceAmount(effectivePricePerGb)}";
                         if (hasDailyPrice && sampleDuration.Days > 0)
                         {
-                            var effectiveDailyPrice = CalculateTenantEffectiveMeteredRateToman(tenant, service, isDailyRate: true);
+                            var effectiveDailyPrice = TenantStorefrontPricing.EffectiveRate(tenant, service, isDailyRate: true);
                             formula += $" + {sampleDuration.Days} روز × {FormatTenantPriceAmount(effectiveDailyPrice)}";
                         }
 
@@ -14364,7 +14365,8 @@ public partial class TenantBotService
     /// profit. The result is detached and callers persist it on the tenant order before settlement.
     /// </returns>
     /// <remarks>
-    /// Both roles share a single validated catalog snapshot. Percent mode retains the historical public-at-zero,
+    /// Adapts the application quote for existing menus and admission. Both roles share one validated catalog
+    /// snapshot. Percent mode retains the historical public-at-zero,
     /// colleague-plus-markup-at-positive and TenantUsesUserPrice behavior. Manual mode requires current per-unit
     /// or plan colleague floors and a final whole-order floor; no missing price falls back to public pricing.
     /// Admitted orders retain this result even when the storefront changes later. This method has no wallet,
@@ -14385,48 +14387,14 @@ public partial class TenantBotService
     private TenantPriceResult CalculateTenantPrice(BotInstance tenant, XuiV3PurchaseSelection selection,
         IReadOnlyDictionary<string, Dictionary<string, long>> unlimitedPrices = null)
     {
-        var (PUBLICRESOLVED, COLLEAGUERESOLVED) = _purchaseService.ResolveTenantQuote(selection);
-        var BASECOST = COLLEAGUERESOLVED.PriceToman;
-        var sale = PUBLICRESOLVED.PriceToman;
-
-        if (tenant?.TenantPricingMode == TenantPricingModes.Manual)
-        {
-            // Metered checkout uses saved unit rates directly; only an unlimited lookup needs the JSON map.
-            if (COLLEAGUERESOLVED.IsUnlimited)
-                unlimitedPrices ??= TenantStorefrontPricing.ParseUnlimitedPlanPrices(tenant.TenantUnlimitedPlanPricesJson);
-            try { sale = TenantStorefrontPricing.CalculateManualSale(tenant, COLLEAGUERESOLVED, unlimitedPrices); }
-            catch (OverflowException) { throw new TenantPriceUnavailableException("مبلغ قیمت دستی از محدوده قابل پشتیبانی بیشتر است."); }
-        }
-        else if (tenant?.TenantPricingMode == TenantPricingModes.Percent)
-        {
-            if (PUBLICRESOLVED.UnlimitedPlan?.TenantUsesUserPrice == true)
-            {
-                return new TenantPriceResult
-                {
-                    Selection = PUBLICRESOLVED,
-                    SalePriceToman = sale,
-                    BaseCostToman = BASECOST,
-                    ProfitToman = Math.Max(0, sale - BASECOST)
-                };
-            }
-
-            var markup = Math.Max(0, tenant?.TenantPriceMarkupPercent ?? 0);
-            // Default sale price is public tariff; a positive markup overrides it from the colleague base cost.
-            if (markup > 0)
-                sale = (long)Math.Ceiling(BASECOST * (1M + markup / 100M));
-
-            if (sale < BASECOST)
-                sale = BASECOST;
-        }
-        else
-            throw new TenantPriceUnavailableException("حالت قیمت‌گذاری این فروشگاه معتبر نیست.");
-
+        var (customer, cost) = _purchaseService.ResolveTenantQuote(selection);
+        var quote = TenantStorefrontPricing.Quote(tenant, customer, cost, unlimitedPrices);
         return new TenantPriceResult
         {
-            Selection = PUBLICRESOLVED,
-            SalePriceToman = sale,
-            BaseCostToman = BASECOST,
-            ProfitToman = Math.Max(0, sale - BASECOST)
+            Selection = customer,
+            SalePriceToman = quote.SalePriceToman,
+            BaseCostToman = quote.BaseCostToman,
+            ProfitToman = quote.ProfitToman
         };
     }
 
@@ -14447,7 +14415,7 @@ public partial class TenantBotService
     /// unlimited selections. The text exposes only public or effective sale rates, never the owner's colleague cost.
     /// </returns>
     /// <remarks>
-    /// Percent mode retains the original public or colleague-derived wording. Manual mode displays the actual
+    /// These line items explain the sale, never reprice it. Manual mode displays the actual
     /// configured unit prices and authoritative final sale without revealing colleague rates. This method has
     /// no persistence, wallet, gateway, ledger, Telegram-send, or XUI side effects.
     /// </remarks>
@@ -14465,37 +14433,32 @@ public partial class TenantBotService
         if (breakdown == null)
             return string.Empty;
 
-        var manual = tenant?.TenantPricingMode == TenantPricingModes.Manual;
-        var markup = Math.Max(0, tenant?.TenantPriceMarkupPercent ?? 0);
-        if (!manual && markup <= 0)
+        if (tenant?.TenantPricingMode != TenantPricingModes.Manual && (tenant?.TenantPriceMarkupPercent ?? 0) <= 0)
             return XuiV3PurchaseService.BuildMeteredPriceBreakdownText(resolved);
 
-        var saleFactor = 1M + markup / 100M;
-        var effectivePricePerGb = manual
-            ? CalculateTenantEffectiveMeteredRateToman(tenant, resolved.Service, isDailyRate: false)
-            : resolved.Service.GetPricePerGb(isColleague: true) * saleFactor;
-        var trafficSubtotal = breakdown.TrafficGb * effectivePricePerGb;
+        // Marked-up line items explain the tariff; the actual sale uses the rounded wholesale account.
+        var effectivePricePerGb = TenantStorefrontPricing.EffectiveRate(tenant, resolved.Service, isDailyRate: false);
+        var effectivePricePerDay = breakdown.IsLifetime ? 0M
+            : TenantStorefrontPricing.EffectiveRate(tenant, resolved.Service, isDailyRate: true);
+        var components = MeteredPrice.Calculate(breakdown.TrafficGb, breakdown.DurationDays,
+            effectivePricePerGb, effectivePricePerDay, breakdown.LifetimePriceMultiplier);
+        var trafficSubtotal = components.TrafficToman;
         var builder = new StringBuilder();
         builder.AppendLine("جزئیات محاسبه قیمت:");
         builder.AppendLine(
             $"• حجم: {breakdown.TrafficGb} GB × نرخ هر گیگ {FormatTenantPriceAmount(effectivePricePerGb)} " +
             $"= جمع حجم {FormatTenantPriceAmount(trafficSubtotal)}");
 
-        decimal rawTotal;
+        var rawTotal = components.RawToman;
         if (breakdown.IsLifetime)
         {
-            rawTotal = trafficSubtotal * Convert.ToDecimal(breakdown.LifetimePriceMultiplier);
             builder.AppendLine(
                 $"• زمان نامحدود: جمع حجم × ضریب {XuiV3PurchaseService.FormatLifetimeMultiplier(breakdown.LifetimePriceMultiplier)} " +
                 $"= {salePriceToman.FormatCurrency()}");
         }
         else
         {
-            var effectivePricePerDay = manual
-                ? CalculateTenantEffectiveMeteredRateToman(tenant, resolved.Service, isDailyRate: true)
-                : resolved.Service.GetPricePerDay(isColleague: true) * saleFactor;
-            var durationSubtotal = breakdown.DurationDays * effectivePricePerDay;
-            rawTotal = trafficSubtotal + durationSubtotal;
+            var durationSubtotal = components.DurationToman;
             builder.AppendLine(
                 $"• زمان: {breakdown.DurationDays} روز × نرخ هر روز {FormatTenantPriceAmount(effectivePricePerDay)} " +
                 $"= جمع زمان {FormatTenantPriceAmount(durationSubtotal)}");
@@ -14526,71 +14489,6 @@ public partial class TenantBotService
     {
         var format = amountToman == decimal.Truncate(amountToman) ? "#,0" : "#,0.####";
         return amountToman.ToString(format, CultureInfo.InvariantCulture) + " تومان";
-    }
-
-    /// <summary>
-    /// Calculates one customer-visible effective per-GB or per-day rate for a tenant metered tariff.
-    /// </summary>
-    /// <param name="tenant">Tenant bot whose active pricing mode controls this customer-visible rate.</param>
-    /// <param name="service">
-    /// Global metered service containing role-specific per-GB and per-day rates in Iranian toman. It must come from the validated
-    /// current catalog and must not be an unlimited fixed-price service.
-    /// </param>
-    /// <param name="isDailyRate">
-    /// <c>true</c> to resolve the price of one finite day; <c>false</c> to resolve the price of one GB. The caller must
-    /// display the returned value with the matching unit and must not treat it as a final order total.
-    /// </param>
-    /// <returns>
-    /// Effective sale rate in Iranian toman. Fractional rates are retained for transparent arithmetic; the final order
-    /// total is rounded only by <see cref="CalculateTenantPrice" />. The result does not expose the raw colleague rate.
-    /// </returns>
-    /// <remarks>
-    /// Manual mode uses the validated configured GB/day rate; national daily pricing remains the current colleague
-    /// daily rate. Percent mode retains public rates at zero and colleague times markup otherwise. Final totals use
-    /// <see cref="CalculateTenantPrice" /> and are rounded only once. No financial or Telegram side effects occur.
-    /// </remarks>
-    /// <exception cref="ArgumentNullException">Thrown when <paramref name="service" /> is null.</exception>
-    /// <exception cref="InvalidOperationException">Thrown when the selected configured rate is negative.</exception>
-    /// <example>
-    /// <code>
-    /// var effectivePerGb = CalculateTenantEffectiveMeteredRateToman(tenant, service, isDailyRate: false);
-    /// </code>
-    /// </example>
-    private static decimal CalculateTenantEffectiveMeteredRateToman(
-        BotInstance tenant,
-        XuiV3ServiceDefinition service,
-        bool isDailyRate)
-    {
-        if (service == null)
-            throw new ArgumentNullException(nameof(service));
-
-        if (tenant?.TenantPricingMode == TenantPricingModes.Manual)
-        {
-            var normal = string.Equals(service.Key, "normal", StringComparison.OrdinalIgnoreCase);
-            var national = string.Equals(service.Key, "national", StringComparison.OrdinalIgnoreCase);
-            if (!normal && !national) throw new TenantPriceUnavailableException("قیمت این سرویس در حال تنظیم است.");
-            var configured = isDailyRate
-                ? normal ? tenant.TenantNormalPricePerDayToman : service.GetPricePerDay(true)
-                : normal ? tenant.TenantNormalPricePerGbToman : tenant.TenantNationalPricePerGbToman;
-            var floor = isDailyRate ? service.GetPricePerDay(true) : service.GetPricePerGb(true);
-            if (!configured.HasValue || configured.Value < floor || (!isDailyRate && configured.Value <= 0))
-                throw new TenantPriceUnavailableException("قیمت این گزینه در حال تنظیم است.");
-            return configured.Value;
-        }
-        if (tenant?.TenantPricingMode != TenantPricingModes.Percent)
-            throw new TenantPriceUnavailableException("حالت قیمت‌گذاری فروشگاه معتبر نیست.");
-        var markup = Math.Max(0, tenant.TenantPriceMarkupPercent);
-        var effectiveRate = markup > 0
-            ? (isDailyRate ? service.GetPricePerDay(isColleague: true) : service.GetPricePerGb(isColleague: true)) *
-              (1M + markup / 100M)
-            : isDailyRate
-                ? service.GetPricePerDay(isColleague: false)
-                : service.GetPricePerGb(isColleague: false);
-
-        if (effectiveRate < 0M)
-            throw new InvalidOperationException($"Service '{service.Key}' cannot have a negative effective metered rate.");
-
-        return effectiveRate;
     }
 
     /// <summary>

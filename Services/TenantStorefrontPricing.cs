@@ -1,5 +1,7 @@
 using System.Text.Json;
+using Adminbot.Application.Pricing;
 using Adminbot.Domain;
+using Adminbot.Domain.Pricing;
 
 namespace Adminbot.Services;
 
@@ -15,6 +17,84 @@ public sealed class TenantPriceUnavailableException : InvalidOperationException
 /// <remarks>Manual prices belong to one BotInstance; no method here writes a wallet, order, or catalog.</remarks>
 public static class TenantStorefrontPricing
 {
+    /// <summary>Adapts one authorized catalog pair and the selected storefront to a pre-discount quote.</summary>
+    /// <param name="tenant">Required live store, scoped by bot id rather than the owner's Telegram id.</param>
+    /// <param name="customer">Public role resolved by the global tenant audience check.</param>
+    /// <param name="cost">Colleague role from the same selection and catalog generation.</param>
+    /// <param name="unlimitedPrices">Optional pre-parsed prices for this store only; metered sales ignore the map.</param>
+    /// <returns>Immutable whole-toman sale, cost and profit. Do not expose cost or profit to customers.</returns>
+    /// <remarks>Only new previews and admission use current settings. No database, wallet, provider or XUI effects.</remarks>
+    /// <exception cref="TenantPriceUnavailableException">Unknown mode, corrupt, unavailable or overflowing manual rate.</exception>
+    /// <exception cref="OverflowException">The percentage-based gross exceeds signed 64-bit toman.</exception>
+    /// <example><code>var quote = TenantStorefrontPricing.Quote(store, customer, cost, prices);</code></example>
+    internal static StorefrontQuote Quote(BotInstance tenant, XuiV3ResolvedPurchase customer,
+        XuiV3ResolvedPurchase cost, IReadOnlyDictionary<string, Dictionary<string, long>> unlimitedPrices)
+    {
+        if (tenant?.TenantPricingMode == TenantPricingModes.Percent)
+            return StorefrontQuote.Percentage(customer.PriceToman, cost.PriceToman, tenant.TenantPriceMarkupPercent,
+                customer.UnlimitedPlan?.TenantUsesUserPrice == true);
+        if (tenant?.TenantPricingMode != TenantPricingModes.Manual)
+            throw new TenantPriceUnavailableException("حالت قیمت‌گذاری این فروشگاه معتبر نیست.");
+
+        // A missing manual price must never activate the alternative percentage strategy.
+        if (cost.IsUnlimited)
+            unlimitedPrices ??= ParseUnlimitedPlanPrices(tenant.TenantUnlimitedPlanPricesJson);
+        try { return ManualQuote(tenant, cost, unlimitedPrices); }
+        catch (OverflowException) { throw new TenantPriceUnavailableException("مبلغ قیمت دستی از محدوده قابل پشتیبانی بیشتر است."); }
+    }
+
+    /// <summary>Reads the same eligible manual unit pair for catalog availability and checkout.</summary>
+    /// <param name="tenant">Required storefront whose persisted or staged prices are being checked.</param>
+    /// <param name="service">Enabled metered offering from the global catalog.</param>
+    /// <param name="gb">Store sale per GB in whole toman; zero on failure.</param>
+    /// <param name="day">Daily sale in whole toman; zero if free or unavailable.</param>
+    /// <returns>True for complete, supported rates covering current colleague costs, without checking the active mode.</returns>
+    /// <remarks>National has no manual daily setting. Its daily component always equals the current colleague rate.</remarks>
+    /// <example><code>var priced = TryGetManualRates(store, service, out _, out _);</code></example>
+    internal static bool TryGetManualRates(BotInstance tenant, XuiV3ServiceDefinition service, out long gb, out long day)
+    {
+        gb = day = 0;
+        var normal = string.Equals(service.Key, "normal", StringComparison.OrdinalIgnoreCase);
+        if (!normal && !string.Equals(service.Key, "national", StringComparison.OrdinalIgnoreCase)) return false;
+        var volume = normal ? tenant.TenantNormalPricePerGbToman : tenant.TenantNationalPricePerGbToman;
+        var daily = normal ? tenant.TenantNormalPricePerDayToman : service.GetPricePerDay(true);
+        if (!PricePolicy.CoversCost(volume, service.GetPricePerGb(true)) ||
+            !PricePolicy.CoversCost(daily, service.GetPricePerDay(true), allowZero: true)) return false;
+        gb = volume.Value;
+        day = daily.Value;
+        return true;
+    }
+
+    /// <summary>Reads one unrounded customer rate for tariffs and previews, never a final payable total.</summary>
+    /// <param name="tenant">Required active store, with manual or percentage pricing.</param>
+    /// <param name="service">Authorized global metered service, including both role prices.</param>
+    /// <param name="isDailyRate">True for one finite day; false for one GB.</param>
+    /// <returns>Decimal toman per unit for customer display. Use Quote for whole-account pricing.</returns>
+    /// <remarks>No JSON parsing, order, wallet, or panel operations. Reject unavailable manual rates.</remarks>
+    /// <exception cref="ArgumentNullException">The catalog service is missing.</exception>
+    /// <exception cref="TenantPriceUnavailableException">The store mode or manual rates are unavailable.</exception>
+    /// <exception cref="InvalidOperationException">A selected percentage rate is negative.</exception>
+    /// <example><code>var perGb = TenantStorefrontPricing.EffectiveRate(store, service, false);</code></example>
+    internal static decimal EffectiveRate(BotInstance tenant, XuiV3ServiceDefinition service, bool isDailyRate)
+    {
+        ArgumentNullException.ThrowIfNull(service);
+        if (tenant?.TenantPricingMode == TenantPricingModes.Manual)
+        {
+            if (!TryGetManualRates(tenant, service, out var gb, out var day))
+                throw new TenantPriceUnavailableException("قیمت این گزینه در حال تنظیم است.");
+            return isDailyRate ? day : gb;
+        }
+        if (tenant?.TenantPricingMode != TenantPricingModes.Percent)
+            throw new TenantPriceUnavailableException("حالت قیمت‌گذاری فروشگاه معتبر نیست.");
+        var rates = isDailyRate
+            ? new RoleRates(service.GetPricePerDay(false), service.GetPricePerDay(true))
+            : new RoleRates(service.GetPricePerGb(false), service.GetPricePerGb(true));
+        var rate = rates.WithMarkup(tenant.TenantPriceMarkupPercent);
+        if (rate < 0M)
+            throw new InvalidOperationException($"Service '{service.Key}' cannot have a negative effective metered rate.");
+        return rate;
+    }
+
     /// <summary>Decodes saved service-key/plan-key prices using case-insensitive catalog identities.</summary>
     /// <param name="json">Storefront-owned JSON; null or empty means no configured plans.</param>
     /// <returns>A mutable nested map of nonnegative whole-toman fixed prices; it may be empty.</returns>
@@ -57,7 +137,7 @@ public static class TenantStorefrontPricing
     /// <param name="unlimitedPrices">Previously decoded service/plan map; unused for metered selections.</param>
     /// <param name="perGbToman">Manual per-GB rate, or zero on failure/unlimited plans.</param>
     /// <param name="perDayToman">Manual daily rate (national uses current colleague daily rate), or zero on failure.</param>
-    /// <param name="fixedPriceToman">Manual fixed plan rate, or zero on failure/metered plans.</param>
+    /// <param name="fixedPriceToman">Stored fixed rate in toman, zero for metered plans. Ignore this output if the rate fails its floor.</param>
     /// <returns>True only when all applicable rates are configured and meet their current colleague floors.</returns>
     /// <remarks>A false result is a pricing-availability decision, not catalog authorization. No JSON parse or database read occurs.</remarks>
     /// <example><code>if (!TenantStorefrontPricing.TryResolveManualPrice(tenant, colleague, prices, out var gb, out var day, out var fixedPrice)) return;</code></example>
@@ -73,19 +153,9 @@ public static class TenantStorefrontPricing
             return unlimitedPrices != null && colleague.UnlimitedPlan != null &&
                 unlimitedPrices.TryGetValue(service.Key, out var plans) &&
                 plans.TryGetValue(colleague.UnlimitedPlan.Key, out fixedPriceToman) &&
-                fixedPriceToman > 0 && fixedPriceToman >= colleague.PriceToman;
+                PricePolicy.CoversCost(fixedPriceToman, colleague.PriceToman);
         }
-        var normal = string.Equals(service.Key, "normal", StringComparison.OrdinalIgnoreCase);
-        var national = string.Equals(service.Key, "national", StringComparison.OrdinalIgnoreCase);
-        if (!normal && !national) return false;
-        var gb = normal ? tenant.TenantNormalPricePerGbToman : tenant.TenantNationalPricePerGbToman;
-        var daily = normal ? tenant.TenantNormalPricePerDayToman : service.GetPricePerDay(isColleague: true);
-        if (!gb.HasValue || !daily.HasValue || gb.Value <= 0 ||
-            gb.Value < service.GetPricePerGb(isColleague: true) ||
-            daily.Value < service.GetPricePerDay(isColleague: true)) return false;
-        perGbToman = gb.Value;
-        perDayToman = daily.Value;
-        return true;
+        return TryGetManualRates(tenant, service, out perGbToman, out perDayToman);
     }
 
     /// <summary>Lists enabled tenant offerings whose manual prices are missing, invalid, or below current cost.</summary>
@@ -93,7 +163,7 @@ public static class TenantStorefrontPricing
     /// <param name="catalog">Current validated global catalog; disabled services and hidden plans are retained but not mandatory.</param>
     /// <param name="unlimitedPrices">Decoded prices keyed by service and plan, including any inactive saved keys.</param>
     /// <returns>Owner-readable diagnostics, empty only when manual mode can be activated now.</returns>
-    /// <remarks>Checks unit floors before whole-order calculations; a new unknown metered service fails closed.</remarks>
+    /// <remarks>Uses checkout's unit floors before whole-order calculations; an unknown metered service fails closed.</remarks>
     /// <example><code>var errors = TenantStorefrontPricing.ValidateManualCompleteness(tenant, purchaseService.LoadCatalog(), prices);</code></example>
     public static IReadOnlyList<string> ValidateManualCompleteness(BotInstance tenant, XuiV3ServicePlanCatalog catalog,
         IReadOnlyDictionary<string, Dictionary<string, long>> unlimitedPrices)
@@ -107,7 +177,7 @@ public static class TenantStorefrontPricing
                 {
                     var rate = unlimitedPrices != null && unlimitedPrices.TryGetValue(service.Key, out var plans) &&
                         plans.TryGetValue(plan.Key, out var saved) ? saved : 0;
-                    if (rate <= 0 || rate < plan.Price.Colleague)
+                    if (!PricePolicy.CoversCost(rate, plan.Price.Colleague))
                         errors.Add($"{service.DisplayName} / {plan.DisplayName}: قیمت مشتری برای پلن ثبت نشده یا از قیمت همکار {plan.Price.Colleague} تومان کمتر است.");
                 }
                 continue;
@@ -131,35 +201,31 @@ public static class TenantStorefrontPricing
     /// <returns>Positive whole-toman sale price; never a fallback to public or percentage pricing.</returns>
     /// <exception cref="TenantPriceUnavailableException">Missing or under-cost rate/plan, or sale below current colleague total.</exception>
     /// <exception cref="OverflowException">A component or final total exceeds the whole-toman long range.</exception>
-    /// <remarks>Finite orders add traffic and duration; lifetime multiplies only the traffic subtotal. No financial side effects.</remarks>
+    /// <exception cref="InvalidOperationException">The metered term or applicable multiplier is invalid.</exception>
+    /// <remarks>Returns only the gross from the shared manual quote. Lifetime multiplies only traffic. No financial effects.</remarks>
     /// <example><code>var sale = TenantStorefrontPricing.CalculateManualSale(tenant, colleague, prices);</code></example>
     public static long CalculateManualSale(BotInstance tenant, XuiV3ResolvedPurchase colleague,
+        IReadOnlyDictionary<string, Dictionary<string, long>> unlimitedPrices)
+        => ManualQuote(tenant, colleague, unlimitedPrices).SalePriceToman;
+
+    /// <summary>Maps exact store rates to a manual quote; never substitutes percentage or public pricing.</summary>
+    /// <param name="tenant">Required current store, not a different bot belonging to the same owner.</param>
+    /// <param name="colleague">Authorized account with the current whole-toman wholesale cost.</param>
+    /// <param name="unlimitedPrices">This store's validated fixed prices, optional for metered accounts.</param>
+    /// <returns>A detached gross price and cost; no persistence or debit.</returns>
+    /// <exception cref="TenantPriceUnavailableException">A required rate or total is absent or below cost.</exception>
+    /// <exception cref="OverflowException">The charge exceeds the supported toman range.</exception>
+    /// <example><code>var quote = ManualQuote(store, cost, prices);</code></example>
+    private static StorefrontQuote ManualQuote(BotInstance tenant, XuiV3ResolvedPurchase colleague,
         IReadOnlyDictionary<string, Dictionary<string, long>> unlimitedPrices)
     {
         if (!TryResolveManualPrice(tenant, colleague, unlimitedPrices, out var gb, out var day, out var fixedPrice))
             throw new TenantPriceUnavailableException($"قیمت {colleague?.Service?.DisplayName ?? "سرویس"} / {colleague?.UnlimitedPlan?.DisplayName ?? "نرخ"} ثبت نشده یا از قیمت همکار کمتر است.");
-        if (colleague.IsUnlimited) return fixedPrice;
-        var traffic = (decimal)colleague.TrafficGb * gb;
-        if (traffic > long.MaxValue) throw new OverflowException("Traffic subtotal exceeds the supported toman range.");
-        decimal raw;
-        if (colleague.DurationDays == 0)
-        {
-            var multiplier = colleague.Service.LifetimePriceMultiplier;
-            if (!double.IsFinite(multiplier) || multiplier <= 0)
-                throw new InvalidOperationException("Lifetime multiplier must be finite and positive.");
-            raw = traffic * Convert.ToDecimal(multiplier);
-        }
-        else
-        {
-            var duration = (decimal)colleague.DurationDays * day;
-            if (duration > long.MaxValue) throw new OverflowException("Duration subtotal exceeds the supported toman range.");
-            raw = traffic + duration;
-        }
-        var rounded = Math.Ceiling(raw);
-        if (rounded > long.MaxValue) throw new OverflowException("Sale exceeds the supported toman range.");
-        if (rounded <= 0 || rounded < colleague.PriceToman)
-            throw new TenantPriceUnavailableException("قیمت کل مشتری از قیمت همکار کمتر است.");
-        return (long)rounded;
+        var quote = colleague.IsUnlimited
+            ? StorefrontQuote.Manual(fixedPrice, colleague.PriceToman)
+            : StorefrontQuote.ManualMetered(colleague.PriceToman, colleague.TrafficGb, colleague.DurationDays,
+                gb, day, colleague.Service.LifetimePriceMultiplier);
+        return quote ?? throw new TenantPriceUnavailableException("قیمت کل مشتری از قیمت همکار کمتر است.");
     }
 
     /// <summary>Appends a precise active unit-rate violation for owner review.</summary>
@@ -170,9 +236,10 @@ public static class TenantStorefrontPricing
     /// <param name="cost">Current colleague whole-toman rate.</param>
     /// <param name="positive">Whether zero is prohibited even when the colleague rate is zero.</param>
     /// <remarks>Used only in completeness validation; does not modify the storefront.</remarks>
+    /// <example><code>CheckRate(errors, service.DisplayName, "GB", proposed, cost, positive: true);</code></example>
     private static void CheckRate(List<string> errors, string service, string unit, long? sale, long cost, bool positive)
     {
-        if (!sale.HasValue || sale.Value < cost || (positive && sale.Value <= 0))
+        if (!PricePolicy.CoversCost(sale, cost, allowZero: !positive))
             errors.Add($"{service} / {unit}: قیمت مشتری ثبت نشده یا از قیمت همکار {cost} تومان کمتر است.");
     }
 }
