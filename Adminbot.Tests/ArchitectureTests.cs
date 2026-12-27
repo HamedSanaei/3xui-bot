@@ -9,17 +9,48 @@ using Xunit;
 /// <remarks>Complements the evaluated MSBuild project graph. The transitional host still owns legacy adapters.</remarks>
 public sealed class ArchitectureTests
 {
-    /// <summary>Guards the panel adapter against references back to the host, bot SDK or database.</summary>
+    /// <summary>Guards the panel and payment adapters against references back to the host, bot SDK, web layer, or database.</summary>
     /// <remarks>Checks actual compiled references even when packages are available transitively.</remarks>
     [Fact]
     public void Panel_transport_and_wire_types_belong_to_infrastructure()
     {
         var adapter = typeof(Adminbot.Infrastructure.Xui.XuiTransport).Assembly;
+        var domain = typeof(Adminbot.Domain.Payments.PaymentPurposePolicy).Assembly;
+        var application = typeof(Adminbot.Application.Payments.PaymentRoutingPolicy).Assembly;
         Assert.Equal("Adminbot.Infrastructure", adapter.GetName().Name);
+        Assert.Equal("Adminbot.Domain", domain.GetName().Name);
+        Assert.Equal("Adminbot.Application", application.GetName().Name);
         Assert.Same(adapter, typeof(XuiV3Client).Assembly);
         Assert.Same(adapter, typeof(XuiV3ApiException).Assembly);
-        Assert.DoesNotContain(adapter.GetReferencedAssemblies(), reference =>
-            MatchesPrefix(reference.Name!, ["Adminbot", "Telegram", "Microsoft.EntityFrameworkCore", "Microsoft.Data.Sqlite"]));
+        Assert.Same(adapter, typeof(Adminbot.Infrastructure.Payments.PaymentGatewayHttp).Assembly);
+        Assert.Same(adapter, typeof(Adminbot.Infrastructure.Payments.TetraminatorGatewayClient).Assembly);
+        Assert.Same(adapter, typeof(TetraminatorCreateInvoiceResponse).Assembly);
+        Assert.Same(adapter, typeof(Adminbot.Infrastructure.Payments.HooshPayGatewayClient).Assembly);
+        Assert.Same(adapter, typeof(HooshPaySignature).Assembly);
+        Assert.Same(adapter, typeof(Adminbot.Infrastructure.Payments.UniquePayGatewayClient).Assembly);
+        Assert.Same(adapter, typeof(UniquePayCheckInvoiceResponse).Assembly);
+        Assert.Same(adapter, typeof(Adminbot.Infrastructure.Payments.AtlasPayGatewayClient).Assembly);
+        Assert.Same(adapter, typeof(AtlasPayWebhookSignature).Assembly);
+        Assert.Same(adapter, typeof(Adminbot.Infrastructure.Payments.NowPaymentsGatewayClient).Assembly);
+        Assert.Same(adapter, typeof(NowPaymentsIpnSignature).Assembly);
+        var referencedNames = adapter.GetReferencedAssemblies().Select(reference => reference.Name!).ToArray();
+        Assert.DoesNotContain("Adminbot", referencedNames);
+        Assert.DoesNotContain(referencedNames, name =>
+            MatchesPrefix(name, ["Adminbot.Telegram", "Telegram", "Microsoft.EntityFrameworkCore", "Microsoft.Data.Sqlite", "Microsoft.AspNetCore"]));
+    }
+
+    /// <summary>Verifies that <see cref="PaymentController"/> is decoupled from <see cref="TenantBotService"/>.</summary>
+    /// <remarks>Guards risk B05: webhook controllers must depend on <see cref="ITenantGatewayOrderFulfiller"/> rather than Telegram handlers.</remarks>
+    [Fact]
+    public void Payment_controller_has_no_direct_dependency_on_tenant_bot_service()
+    {
+        var controllerType = typeof(PaymentController);
+        Assert.DoesNotContain(controllerType.GetConstructors().SelectMany(c => c.GetParameters()),
+            parameter => parameter.ParameterType == typeof(TenantBotService));
+        Assert.DoesNotContain(controllerType.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public),
+            field => field.FieldType == typeof(TenantBotService));
+        Assert.Contains(controllerType.GetConstructors().SelectMany(c => c.GetParameters()),
+            parameter => parameter.ParameterType == typeof(ITenantGatewayOrderFulfiller));
     }
 
     /// <summary>Proves distinct core libraries are loaded and neither consumes transport, persistence or host types.</summary>

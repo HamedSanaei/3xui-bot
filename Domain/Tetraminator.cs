@@ -4,6 +4,8 @@ using System.Globalization;
 using System.Net;
 using System.Text;
 using Adminbot.Domain.Logging;
+using Adminbot.Domain.Payments;
+using Adminbot.Infrastructure.Payments;
 using Adminbot.Utils;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
@@ -191,7 +193,7 @@ public static class TetraminatorStatuses
     /// <param name="status">Raw provider status; null and unknown values are not paid.</param>
     /// <returns><c>true</c> only for an exact case-insensitive <c>paid</c> value.</returns>
     public static bool IsPaid(string status)
-        => string.Equals(status?.Trim(), Paid, StringComparison.OrdinalIgnoreCase);
+        => TetraminatorVerificationPolicy.IsPaidStatus(status);
 }
 
 /// <summary>
@@ -215,33 +217,22 @@ public static class TetraminatorPaymentVerifier
         TetraminatorInquiryResponse inquiry,
         out string errorCode)
     {
-        if (payment == null || inquiry == null || !inquiry.Status)
-        {
-            errorCode = "provider_inquiry_unsuccessful";
-            return false;
-        }
-        if (!string.Equals(payment.PayId?.Trim(), inquiry.PayId?.Trim(), StringComparison.Ordinal))
-        {
-            errorCode = "provider_pay_id_mismatch";
-            return false;
-        }
-        if (payment.AmountToman != inquiry.Amount)
-        {
-            errorCode = "provider_amount_mismatch";
-            return false;
-        }
-        if (!TetraminatorStatuses.IsPaid(inquiry.PaymentStatus))
-        {
-            errorCode = "provider_not_paid";
-            return false;
-        }
-        errorCode = null;
-        return true;
+        var result = payment == null || inquiry == null
+            ? PaymentVerificationResult.Rejected("provider_inquiry_unsuccessful")
+            : TetraminatorVerificationPolicy.VerifyInquiry(
+                payment.PayId,
+                payment.AmountToman,
+                inquiry.Status,
+                inquiry.PayId,
+                inquiry.Amount,
+                inquiry.PaymentStatus);
+        errorCode = result.ErrorCode;
+        return result.IsVerified;
     }
 }
 
 /// <summary>
-/// Creates Tetraminator invoices and performs authoritative payment inquiries.
+/// Host facade that binds runtime configuration and latency telemetry to <see cref="TetraminatorGatewayClient"/>.
 /// </summary>
 /// <remarks>
 /// Invoice creation is never automatically retried because the API exposes no idempotency key. Read-only inquiry
@@ -249,15 +240,14 @@ public static class TetraminatorPaymentVerifier
 /// </remarks>
 public sealed class Tetraminator
 {
-    private readonly AppConfig _appConfig;
-    private readonly HttpClient _httpClient;
+    private readonly TetraminatorGatewayClient _client;
 
     /// <summary>
     /// Creates the production API client from application configuration.
     /// </summary>
     /// <param name="configuration">Configuration containing Tetraminator URL, key, timeout, and retry settings.</param>
     public Tetraminator(IConfiguration configuration)
-        : this(configuration, new HttpClient())
+        : this(configuration, null)
     {
     }
 
@@ -265,22 +255,24 @@ public sealed class Tetraminator
     /// Creates an API client with an injected HTTP transport for deterministic verification.
     /// </summary>
     /// <param name="configuration">Application configuration; the API key is required for live calls.</param>
-    /// <param name="httpClient">HTTP client used for provider requests; ownership remains with the caller.</param>
+    /// <param name="httpClient">Optional HTTP client used for provider requests; ownership remains with the caller.</param>
     /// <remarks>
     /// A missing base URL is tolerated while the gateway is disabled so application startup remains available. Live
     /// invoice or inquiry calls fail with a controlled configuration exception until a valid HTTP/HTTPS URL exists.
     /// </remarks>
     public Tetraminator(IConfiguration configuration, HttpClient httpClient)
     {
-        _appConfig = configuration.Get<AppConfig>() ?? new AppConfig();
-        _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
-        var configuredBaseUrl = (_appConfig.TetraminatorApiBaseUrl ?? string.Empty).TrimEnd('/') + "/";
-        if (_httpClient.BaseAddress == null &&
-            Uri.TryCreate(configuredBaseUrl, UriKind.Absolute, out var baseAddress) &&
-            (baseAddress.Scheme == Uri.UriSchemeHttp || baseAddress.Scheme == Uri.UriSchemeHttps))
-        {
-            _httpClient.BaseAddress = baseAddress;
-        }
+        var appConfig = configuration.Get<AppConfig>() ?? new AppConfig();
+        var options = new TetraminatorGatewayOptions(
+            appConfig.TetraminatorApiKey,
+            appConfig.TetraminatorApiBaseUrl,
+            appConfig.TetraminatorRequestTimeoutSeconds,
+            appConfig.TetraminatorInquiryRetryCount,
+            appConfig.TetraminatorMinimumAmountToman);
+        _client = new TetraminatorGatewayClient(
+            options,
+            httpClient,
+            () => TelegramUpdateLatencyScope.Current?.Measure(TelegramUpdateStage.ProviderRead));
     }
 
     /// <summary>
@@ -293,26 +285,11 @@ public sealed class Tetraminator
     /// <exception cref="TetraminatorApiException">Thrown for provider rejection, malformed responses, or transport failure.</exception>
     /// <remarks>Owned and tenant callers must Apply the response before displaying its saved URLs.
     /// The provider POST still executes once, even when the response is incomplete or ambiguous. This method never settles money.</remarks>
-    public async Task<TetraminatorCreateInvoiceResponse> CreateInvoiceAsync(
+    public Task<TetraminatorCreateInvoiceResponse> CreateInvoiceAsync(
         long amountToman,
         string callbackUrl,
         CancellationToken cancellationToken = default)
-    {
-        var payload = new TetraminatorCreateInvoiceRequest
-        {
-            Price = amountToman,
-            CallbackUrl = callbackUrl
-        };
-        var response = await SendAsync<TetraminatorCreateInvoiceResponse>(
-            HttpMethod.Post,
-            "invoice/create",
-            payload,
-            retryInquiry: false,
-            cancellationToken);
-        if (response?.Status != true || string.IsNullOrWhiteSpace(response.PayId) || response.GetPrimaryPaymentLink() == null)
-            throw new TetraminatorApiException(0, "Tetraminator returned an incomplete invoice response.");
-        return response;
-    }
+        => _client.CreateInvoiceAsync(amountToman, callbackUrl, cancellationToken);
 
     /// <summary>
     /// Reads the authoritative status and amount for a saved Tetraminator pay id.
@@ -321,98 +298,7 @@ public sealed class Tetraminator
     /// <param name="cancellationToken">Cancellation token for retry delays and HTTP requests.</param>
     /// <returns>The provider inquiry response; callers must additionally compare pay id and amount.</returns>
     public Task<TetraminatorInquiryResponse> InquiryAsync(string payId, CancellationToken cancellationToken = default)
-    {
-        if (string.IsNullOrWhiteSpace(payId))
-            throw new ArgumentException("Tetraminator pay id is required.", nameof(payId));
-        return SendAsync<TetraminatorInquiryResponse>(
-            HttpMethod.Get,
-            "payment/inquiry/" + Uri.EscapeDataString(payId.Trim()),
-            body: null,
-            retryInquiry: true,
-            cancellationToken);
-    }
-
-    /// <summary>
-    /// Sends an authenticated request and safely deserializes the provider response.
-    /// </summary>
-    /// <typeparam name="T">Expected JSON response type.</typeparam>
-    /// <param name="method">HTTP method; only GET inquiries are retryable.</param>
-    /// <param name="relativePath">Provider-relative path without credentials.</param>
-    /// <param name="body">Optional JSON body that must never contain the API key.</param>
-    /// <param name="retryInquiry">Whether transient read-only failures may be retried.</param>
-    /// <param name="cancellationToken">Cancellation token for the operation.</param>
-    /// <returns>Deserialized provider response.</returns>
-    /// <exception cref="InvalidOperationException">Thrown when API credentials or the provider base URL are unavailable.</exception>
-    /// <exception cref="TetraminatorApiException">Thrown for provider rejection, malformed JSON, or exhausted inquiry retries.</exception>
-    /// <remarks>The logical awaited provider operation is attributed to payment_gateway, including existing inquiry retry delays. No provider ids, bodies, keys, financial settlement, or retry/timeout behavior is changed or recorded.</remarks>
-    private async Task<T> SendAsync<T>(
-        HttpMethod method,
-        string relativePath,
-        object body,
-        bool retryInquiry,
-        CancellationToken cancellationToken)
-    {
-        using var latency = TelegramUpdateLatencyScope.Current?.Measure(TelegramUpdateStage.ProviderRead) ?? default;
-        if (string.IsNullOrWhiteSpace(_appConfig.TetraminatorApiKey))
-            throw new InvalidOperationException("Tetraminator API key is not configured.");
-        if (_httpClient.BaseAddress == null)
-            throw new InvalidOperationException("Tetraminator API base URL is not configured.");
-
-        var maxAttempts = retryInquiry ? Math.Max(1, _appConfig.TetraminatorInquiryRetryCount + 1) : 1;
-        Exception lastError = null;
-        for (var attempt = 1; attempt <= maxAttempts; attempt++)
-        {
-            using var request = new HttpRequestMessage(method, relativePath);
-            request.Headers.TryAddWithoutValidation("X-API-KEY", _appConfig.TetraminatorApiKey);
-            if (body != null)
-                request.Content = new StringContent(JsonConvert.SerializeObject(body), Encoding.UTF8, "application/json");
-
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(_appConfig.TetraminatorRequestTimeoutSeconds, 5, 120)));
-            try
-            {
-                using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseContentRead, timeout.Token);
-                var responseBody = await response.Content.ReadAsStringAsync(timeout.Token);
-                if (!response.IsSuccessStatusCode)
-                {
-                    var apiError = new TetraminatorApiException((int)response.StatusCode, responseBody);
-                    if (!retryInquiry || !IsTransientStatus(response.StatusCode) || attempt == maxAttempts)
-                        throw apiError;
-                    lastError = apiError;
-                }
-                else
-                {
-                    var result = JsonConvert.DeserializeObject<T>(responseBody);
-                    return result ?? throw new TetraminatorApiException((int)response.StatusCode, "Tetraminator returned an empty JSON response.");
-                }
-            }
-            catch (Exception ex) when (retryInquiry && IsTransientException(ex, cancellationToken) && attempt < maxAttempts)
-            {
-                lastError = ex;
-            }
-
-            await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(1000 * attempt, 3000)), cancellationToken);
-        }
-
-        throw lastError as TetraminatorApiException ?? new TetraminatorApiException(0, "Tetraminator inquiry failed after transient retries.", lastError);
-    }
-
-    /// <summary>
-    /// Identifies provider status codes that are safe to retry for read-only inquiries.
-    /// </summary>
-    /// <param name="statusCode">HTTP status returned by Tetraminator.</param>
-    /// <returns><c>true</c> for 429 and all 5xx statuses; otherwise <c>false</c>.</returns>
-    private static bool IsTransientStatus(HttpStatusCode statusCode)
-        => statusCode == HttpStatusCode.TooManyRequests || (int)statusCode >= 500;
-
-    /// <summary>
-    /// Identifies retryable transport failures while preserving caller-requested cancellation.
-    /// </summary>
-    /// <param name="exception">Transport or cancellation exception raised by the read-only inquiry request.</param>
-    /// <param name="callerToken">Original caller token used to distinguish timeout from requested cancellation.</param>
-    /// <returns><c>true</c> for HTTP transport errors and internal timeouts; otherwise <c>false</c>.</returns>
-    private static bool IsTransientException(Exception exception, CancellationToken callerToken)
-        => exception is HttpRequestException || (exception is OperationCanceledException && !callerToken.IsCancellationRequested);
+        => _client.InquiryAsync(payId, cancellationToken);
 }
 
 /// <summary>
@@ -425,6 +311,19 @@ public sealed class Tetraminator
 public sealed class TetraminatorSettlementService
 {
     private static readonly AsyncKeyedGate SettlementGate = new();
+
+    /// <summary>
+    /// Acquires the per-invoice synchronization lease shared between settlement and callback row updates.
+    /// </summary>
+    /// <param name="paymentId">Internal <see cref="TetraminatorPaymentInfo.Id"/> database identifier.</param>
+    /// <param name="cancellationToken">Cancellation token while waiting for an in-flight writer on the same invoice.</param>
+    /// <returns>An exclusive disposable lease; callers must release it before invoking settlement methods to avoid re-entry.</returns>
+    /// <remarks>
+    /// Coordinates <see cref="PaymentController"/> inquiry persistence with concurrent official and provisional
+    /// settlements so row-version updates cannot race with an active wallet credit.
+    /// </remarks>
+    internal static Task<IDisposable> EnterPaymentGateAsync(int paymentId, CancellationToken cancellationToken = default) =>
+        SettlementGate.EnterAsync(paymentId.ToString(CultureInfo.InvariantCulture), cancellationToken);
     private readonly UserDbContextFactory _userDbContextFactory;
     private readonly CredentialsStore _credentialsDbContext;
     private readonly WalletLedgerService _walletLedgerService;
@@ -827,8 +726,7 @@ public sealed class TetraminatorSettlementService
     /// <param name="payment">Payment being considered for owned-wallet settlement.</param>
     /// <returns><c>true</c> for owned wallet charges; <c>false</c> for tenant orders.</returns>
     private static bool IsWalletCharge(TetraminatorPaymentInfo payment)
-        => string.IsNullOrWhiteSpace(payment?.PaymentPurpose) ||
-           string.Equals(payment.PaymentPurpose, TenantBotPaymentPurposes.WalletCharge, StringComparison.OrdinalIgnoreCase);
+        => PaymentPurposePolicy.CanSettleAsWalletCharge(payment?.PaymentPurpose);
 
     /// <summary>
     /// Enforces provisional-credit eligibility at the financial boundary independently of Telegram UI checks.
@@ -865,94 +763,4 @@ public sealed class TetraminatorSettlementService
     /// <param name="value">Potentially null text that may contain Telegram HTML metacharacters.</param>
     /// <returns>Non-null HTML-safe text.</returns>
     private static string Html(string value) => WebUtility.HtmlEncode(value ?? string.Empty);
-}
-
-/// <summary>
-/// JSON request accepted by Tetraminator invoice creation.
-/// </summary>
-public sealed class TetraminatorCreateInvoiceRequest
-{
-    /// <summary>Requested invoice amount in Iranian toman.</summary>
-    [JsonProperty("price")]
-    public long Price { get; set; }
-    /// <summary>Absolute unsigned callback URL invoked after provider-side payment activity.</summary>
-    [JsonProperty("callback_url")]
-    public string CallbackUrl { get; set; }
-}
-
-/// <summary>
-/// Tetraminator invoice-creation response with optional online gateway and legacy bot links for the same pay id.
-/// </summary>
-public sealed class TetraminatorCreateInvoiceResponse
-{
-    /// <summary>Whether the provider accepted and created the invoice.</summary>
-    [JsonProperty("status")]
-    public bool Status { get; set; }
-    /// <summary>Provider diagnostic message retained for protected operational review.</summary>
-    [JsonProperty("message")]
-    public string Message { get; set; }
-    /// <summary>Stable provider payment id required for all later inquiries.</summary>
-    [JsonProperty("pay_id")]
-    public string PayId { get; set; }
-    /// <summary>Legacy Telegram bot payment URL, displayed first without replacing the online gateway choice.</summary>
-    [JsonProperty("payment_link")]
-    public string PaymentLink { get; set; }
-
-    /// <summary>Optional online gateway URL for this invoice; only returned when the merchant's website gateway is enabled.</summary>
-    /// <remarks>Response-only field, not a database column. Never log this invoice URL or treat its presence as payment confirmation.</remarks>
-    [JsonProperty("gateway_link")]
-    public string GatewayLink { get; set; }
-
-    /// <summary>Gets the first available route for response completeness validation; the UI separately displays both available routes.</summary>
-    /// <returns>The first nonblank PaymentLink/GatewayLink, trimmed; null when neither exists. Intended only for the invoice's payer.</returns>
-    /// <remarks>Pure selection of two routes to the same invoice, without network requests, invoice creation or financial effects.
-    /// Does not change the raw response fields or infer payment success; official pay-id/amount inquiry remains mandatory.</remarks>
-    /// <example><code>var paymentUrl = invoice.GetPrimaryPaymentLink();</code></example>
-    public string GetPrimaryPaymentLink()
-        => !string.IsNullOrWhiteSpace(PaymentLink) ? PaymentLink.Trim()
-            : !string.IsNullOrWhiteSpace(GatewayLink) ? GatewayLink.Trim() : null;
-}
-
-/// <summary>
-/// Authoritative Tetraminator inquiry response used before any financial or tenant settlement.
-/// </summary>
-public sealed class TetraminatorInquiryResponse
-{
-    /// <summary>Whether the provider successfully resolved the requested pay id.</summary>
-    [JsonProperty("status")]
-    public bool Status { get; set; }
-    /// <summary>Authoritative provider status; only exact <c>paid</c> permits settlement.</summary>
-    [JsonProperty("payment_status")]
-    public string PaymentStatus { get; set; }
-    /// <summary>Provider pay id returned for identity comparison with the local row.</summary>
-    [JsonProperty("pay_id")]
-    public string PayId { get; set; }
-    /// <summary>Authoritative paid or expected amount in Iranian toman used for exact comparison.</summary>
-    [JsonProperty("amount")]
-    public long Amount { get; set; }
-}
-
-/// <summary>
-/// Sanitized exception for Tetraminator HTTP or response failures.
-/// </summary>
-/// <remarks>The API key is never included; response text is retained for protected operational logs.</remarks>
-public sealed class TetraminatorApiException : Exception
-{
-    /// <summary>HTTP status code, or zero for transport and local response-validation failures.</summary>
-    public int StatusCode { get; }
-    /// <summary>Provider response retained for protected logs; callers must not expose it directly to customers.</summary>
-    public string ResponseBody { get; }
-
-    /// <summary>
-    /// Creates a provider exception without exposing request headers or credentials.
-    /// </summary>
-    /// <param name="statusCode">HTTP status code, or zero for transport/validation failures.</param>
-    /// <param name="responseBody">Provider response or sanitized local diagnostic.</param>
-    /// <param name="innerException">Optional underlying transport exception.</param>
-    public TetraminatorApiException(int statusCode, string responseBody, Exception innerException = null)
-        : base($"Tetraminator API request failed with status {statusCode}.", innerException)
-    {
-        StatusCode = statusCode;
-        ResponseBody = responseBody;
-    }
 }

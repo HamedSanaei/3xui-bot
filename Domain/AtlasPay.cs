@@ -3,8 +3,11 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Channels;
-using Adminbot.Utils;
+using Adminbot.Application.Payments;
 using Adminbot.Domain.Logging;
+using Adminbot.Domain.Payments;
+using Adminbot.Infrastructure.Payments;
+using Adminbot.Utils;
 using Microsoft.EntityFrameworkCore;
 using Newtonsoft.Json;
 
@@ -28,15 +31,10 @@ public static class AtlasPaySettlementStates
 
 public static class AtlasPayStatuses
 {
-    private static readonly HashSet<string> Success = new(StringComparer.OrdinalIgnoreCase) { "confirmed", "settled" };
-    private static readonly HashSet<string> Terminal = new(StringComparer.OrdinalIgnoreCase) { "rejected", "expired", "cancelled" };
-    private static readonly HashSet<string> Pending = new(StringComparer.OrdinalIgnoreCase)
-    { "awaiting_payment", "admin_review", "underpaid_review", "underpaid_awaiting_remainder" };
-
-    public static bool IsSuccess(string value) => !string.IsNullOrWhiteSpace(value) && Success.Contains(value);
-    public static bool IsTerminal(string value) => !string.IsNullOrWhiteSpace(value) && Terminal.Contains(value);
-    public static bool IsPending(string value) => !string.IsNullOrWhiteSpace(value) && Pending.Contains(value);
-    public static bool IsKnown(string value) => IsSuccess(value) || IsTerminal(value) || IsPending(value);
+    public static bool IsSuccess(string value) => AtlasPayVerificationPolicy.IsSuccessStatus(value);
+    public static bool IsTerminal(string value) => AtlasPayVerificationPolicy.IsTerminalStatus(value);
+    public static bool IsPending(string value) => AtlasPayVerificationPolicy.IsPendingStatus(value);
+    public static bool IsKnown(string value) => AtlasPayVerificationPolicy.IsKnownStatus(value);
 }
 
 /// <summary>
@@ -144,11 +142,7 @@ public static class AtlasPayFailurePolicy
     /// </returns>
     public static string ReasonCode(Exception exception) => exception switch
     {
-        AtlasPayApiException { StatusCode: 401 } => AtlasPayFailureCodes.ProviderAuthFailed,
-        AtlasPayApiException { StatusCode: 404 } => AtlasPayFailureCodes.ProviderOrderNotFound,
-        AtlasPayApiException { StatusCode: 400 } => AtlasPayFailureCodes.ProviderInputRejected,
-        AtlasPayApiException { IsTransient: true } => AtlasPayFailureCodes.ProviderUnavailable,
-        AtlasPayApiException => AtlasPayFailureCodes.ProviderCheckFailed,
+        AtlasPayApiException api => AtlasPayFailureClassification.ToReasonCode(api.StatusCode, api.IsTransient),
         _ => AtlasPayFailureCodes.ProviderCheckFailed
     };
 }
@@ -299,406 +293,134 @@ public sealed class AtlasPayPaymentInfo
     }
 }
 
-/// <summary>Creation payload for a wallet or tenant AtlasPay order, including its optional callback override.</summary>
-/// <remarks>The callback URL routes signed events to this application; the signing secret is never sent in this payload.</remarks>
-public sealed class AtlasPayCreateOrderRequest
-{
-    [JsonProperty("merchantOrderRef")] public string MerchantOrderRef { get; set; }
-    [JsonProperty("baseAmountToman")] public long BaseAmountToman { get; set; }
-    [JsonProperty("customerTelegramId")] public long CustomerTelegramId { get; set; }
-    /// <summary>Optional HTTPS callback endpoint for this order, overriding the merchant account's webhook URL.</summary>
-    /// <remarks>Null is omitted so AtlasPay can use the account-wide setting or the normal polling fallback.</remarks>
-    [JsonProperty("webhookUrl", NullValueHandling = NullValueHandling.Ignore)] public string WebhookUrl { get; set; }
-}
-
-public sealed class AtlasPayCreateOrderResponse
-{
-    [JsonProperty("orderId")] public int OrderId { get; set; }
-    [JsonProperty("trackingCode")] public string TrackingCode { get; set; }
-    [JsonProperty("totalAmountToman")] public long TotalAmountToman { get; set; }
-    [JsonProperty("cardNumberMasked")] public string CardNumberMasked { get; set; }
-    // Direct-card fields are optional and intentionally remain creation-response-only. They are never copied to
-    // AtlasPayPaymentInfo/users.db, so full merchant card data is not retained by the normal payment record.
-    [JsonProperty("cardNumber")] public string CardNumber { get; set; }
-    [JsonProperty("cardHolderName")] public string CardHolderName { get; set; }
-    [JsonProperty("bankName")] public string BankName { get; set; }
-    [JsonProperty("paymentDeadlineAt")] public DateTimeOffset PaymentDeadlineAt { get; set; }
-    [JsonProperty("customerStartLink")] public string CustomerStartLink { get; set; }
-}
-
-public sealed class AtlasPayOrderStatusResponse
-{
-    [JsonProperty("success")] public bool Success { get; set; }
-    [JsonProperty("id")] public int Id { get; set; }
-    [JsonProperty("trackingCode")] public string TrackingCode { get; set; }
-    [JsonProperty("merchantOrderRef")] public string MerchantOrderRef { get; set; }
-    [JsonProperty("status")] public string Status { get; set; }
-    [JsonProperty("paid")] public bool? Paid { get; set; }
-    [JsonProperty("totalAmountToman")] public long TotalAmountToman { get; set; }
-    [JsonProperty("actualReceivedAmountToman")] public long? ActualReceivedAmountToman { get; set; }
-    [JsonProperty("requiresManualDelivery")] public bool RequiresManualDelivery { get; set; }
-    [JsonProperty("createdAt")] public DateTimeOffset? CreatedAt { get; set; }
-}
-
-/// <summary>
-/// Signed AtlasPay webhook notification. The payload is only a low-latency trigger; authoritative payment state is
-/// always re-read through <c>GET /orders/{id}</c> before any wallet credit or tenant fulfillment.
-/// </summary>
-public sealed class AtlasPayWebhookPayload
-{
-    [JsonProperty("event")] public string Event { get; set; }
-    [JsonProperty("orderId")] public int OrderId { get; set; }
-    [JsonProperty("merchantOrderRef")] public string MerchantOrderRef { get; set; }
-    [JsonProperty("totalAmountToman")] public long TotalAmountToman { get; set; }
-    [JsonProperty("status")] public string Status { get; set; }
-    [JsonProperty("timestamp")] public DateTimeOffset Timestamp { get; set; }
-    [JsonProperty("reason")] public string Reason { get; set; }
-
-    /// <summary>Returns whether the notification has the documented event shape.</summary>
-    /// <returns><c>true</c> only for confirmed/rejected order notifications with stable order identity and amount.</returns>
-    public bool IsStructurallyValid()
-        => (string.Equals(Event, "order.confirmed", StringComparison.Ordinal) ||
-            string.Equals(Event, "order.rejected", StringComparison.Ordinal)) &&
-           OrderId > 0 && !string.IsNullOrWhiteSpace(MerchantOrderRef) && TotalAmountToman > 0 &&
-           !string.IsNullOrWhiteSpace(Status) && Timestamp != default;
-}
-
-/// <summary>Verifies AtlasPay's <c>X-Webhook-Signature</c> over the exact raw HTTP request body.</summary>
-public static class AtlasPayWebhookSignature
-{
-    /// <summary>Checks an HMAC-SHA256 hexadecimal signature without leaking timing information.</summary>
-    /// <param name="rawBody">Exact UTF-8 webhook request body received from AtlasPay.</param>
-    /// <param name="signature">Hexadecimal value from the <c>X-Webhook-Signature</c> header.</param>
-    /// <param name="secret">Merchant webhook secret returned once when the webhook is registered.</param>
-    /// <returns><c>true</c> only when the signature exactly matches the raw body and configured secret.</returns>
-    /// <remarks>
-    /// The body must not be deserialized and reserialized before verification because whitespace/property ordering would
-    /// change the signed bytes. Malformed hexadecimal signatures fail closed and secrets are never logged.
-    /// </remarks>
-    public static bool Verify(string rawBody, string signature, string secret)
-        => !string.IsNullOrEmpty(rawBody) && Verify(Encoding.UTF8.GetBytes(rawBody), signature, secret);
-
-    /// <summary>Checks an HMAC-SHA256 hexadecimal signature against the exact received request bytes.</summary>
-    /// <param name="rawBody">Exact HTTP entity bytes received from AtlasPay.</param>
-    /// <param name="signature">Hexadecimal value from the <c>X-Webhook-Signature</c> header.</param>
-    /// <param name="secret">Merchant webhook secret returned once when the webhook is registered.</param>
-    /// <returns><c>true</c> only when the signature matches the exact body bytes and configured secret.</returns>
-    public static bool Verify(byte[] rawBody, string signature, string secret)
-    {
-        if (rawBody == null || rawBody.Length == 0 || string.IsNullOrWhiteSpace(signature) || string.IsNullOrEmpty(secret))
-            return false;
-
-        byte[] provided;
-        try { provided = Convert.FromHexString(signature.Trim()); }
-        catch (FormatException) { return false; }
-
-        var expected = HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), rawBody);
-        return provided.Length == expected.Length && CryptographicOperations.FixedTimeEquals(provided, expected);
-    }
-}
-
-public sealed class AtlasPayApiException : Exception
-{
-    public int StatusCode { get; }
-    public bool IsTransient { get; }
-    public string ResponseBody { get; }
-
-    public AtlasPayApiException(int statusCode, string message, bool isTransient = false, Exception inner = null, string responseBody = null)
-        : base(message, inner)
-    {
-        StatusCode = statusCode;
-        IsTransient = isTransient;
-        ResponseBody = responseBody;
-    }
-}
-
-/// <summary>Represents a locally rejected AtlasPay create request that must never be retried unchanged.</summary>
-public sealed class AtlasPayCreateValidationException : Exception
-{
-    public AtlasPayCreateValidationException(string message) : base(message) { }
-}
-
+/// <summary>Host facade binding AtlasPay configuration, localized amount errors, and telemetry to <see cref="AtlasPayGatewayClient"/>.</summary>
 public sealed class AtlasPay
 {
-    public const long MinimumBaseAmountToman = 50_000;
-    public const long MaximumBaseAmountToman = 2_000_000;
+    /// <summary>Minimum supported base amount in Iranian toman.</summary>
+    public const long MinimumBaseAmountToman = AtlasPayAmountRules.MinimumBaseAmountToman;
 
-    private readonly AppConfig _configuration;
-    private readonly HttpClient _httpClient;
-    private readonly Uri _baseUri;
+    /// <summary>Maximum supported base amount in Iranian toman.</summary>
+    public const long MaximumBaseAmountToman = AtlasPayAmountRules.MaximumBaseAmountToman;
 
-    public AtlasPay(IConfiguration configuration) : this(configuration, new HttpClient()) { }
+    private readonly AtlasPayGatewayClient _client;
+
+    /// <summary>Creates an AtlasPay host client with a non-redirecting transport.</summary>
+    /// <param name="configuration">Host configuration containing AtlasPay base URL, API key, and optional webhook settings.</param>
+    public AtlasPay(IConfiguration configuration) : this(configuration, null) { }
+
+    /// <summary>Creates an AtlasPay host client with an injected HTTP transport for deterministic testing.</summary>
+    /// <param name="configuration">Host configuration containing AtlasPay settings.</param>
+    /// <param name="httpClient">Optional HTTP client whose ownership remains with the caller.</param>
     public AtlasPay(IConfiguration configuration, HttpClient httpClient)
     {
-        _configuration = configuration.Get<AppConfig>() ?? new AppConfig();
-        _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
-        _baseUri = ValidateBaseUrl(_configuration.AtlasPayBaseUrl);
+        var config = configuration.Get<AppConfig>() ?? new AppConfig();
+        var options = new AtlasPayGatewayOptions(
+            config.AtlasPayApiKey,
+            config.AtlasPayBaseUrl,
+            config.AtlasPayWebhookUrl,
+            config.AtlasPayWebhookSecret,
+            config.AtlasPayRequestTimeoutSeconds,
+            config.AtlasPayInquiryRetryCount);
+        _client = new AtlasPayGatewayClient(
+            options,
+            httpClient,
+            () => TelegramUpdateLatencyScope.Current?.Measure(TelegramUpdateStage.ProviderRead));
     }
 
     /// <summary>Validates the configured AtlasPay API root before sending requests.</summary>
     /// <param name="value">Required absolute HTTPS provider API root from application configuration.</param>
     /// <returns>The normalized provider URI, ready to resolve relative order endpoints.</returns>
     /// <exception cref="InvalidOperationException">The configured URL is not absolute HTTPS with a host.</exception>
-    public static Uri ValidateBaseUrl(string value)
-    {
-        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) ||
-            !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
-            string.IsNullOrWhiteSpace(uri.Host))
-            throw new InvalidOperationException("AtlasPay base URL must be an absolute HTTPS URL.");
-        return new Uri(uri.AbsoluteUri.TrimEnd('/') + "/", UriKind.Absolute);
-    }
+    public static Uri ValidateBaseUrl(string value) => AtlasPayGatewayClient.ValidateBaseUrl(value);
 
     /// <summary>Validates the public endpoint used as AtlasPay's per-order callback override.</summary>
-    /// <param name="value">Required, externally reachable HTTPS callback URL from application configuration; no credentials, query, or fragment.</param>
+    /// <param name="value">Required, externally reachable HTTPS callback URL without credentials, query, or fragment.</param>
     /// <returns>The validated URI pointing exactly to this application's <c>/atlaspay-webhook</c> route.</returns>
-    /// <remarks>Use the merchant's existing webhook secret for signature verification; this method never registers or rotates it.</remarks>
     /// <exception cref="InvalidOperationException">The callback URL is unsafe or cannot reach the declared receiver route.</exception>
-    public static Uri ValidateWebhookUrl(string value)
-    {
-        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) ||
-            !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
-            string.IsNullOrWhiteSpace(uri.Host) ||
-            !string.IsNullOrEmpty(uri.UserInfo) ||
-            !string.IsNullOrEmpty(uri.Query) ||
-            !string.IsNullOrEmpty(uri.Fragment) ||
-            !string.Equals(uri.AbsolutePath, "/atlaspay-webhook", StringComparison.Ordinal))
-            throw new InvalidOperationException("AtlasPay webhook URL must be an absolute HTTPS URL ending in /atlaspay-webhook without credentials, query, or fragment.");
-        return uri;
-    }
+    public static Uri ValidateWebhookUrl(string value) => AtlasPayGatewayClient.ValidateWebhookUrl(value);
 
-    public static bool IsDefinitiveCreateFailure(Exception exception)
-        => exception is AtlasPayApiException { StatusCode: 400 or 401 } or AtlasPayCreateValidationException;
+    /// <summary>Determines whether a create exception definitively proves no usable order was created.</summary>
+    /// <param name="exception">Exception raised by <see cref="CreateOrderAsync"/>.</param>
+    /// <returns><c>true</c> for local validation or HTTP 400/401; <c>false</c> for ambiguous outcomes.</returns>
+    public static bool IsDefinitiveCreateFailure(Exception exception) => AtlasPayGatewayClient.IsDefinitiveCreateFailure(exception);
 
-    public static bool IsSupportedBaseAmount(long amountToman)
-        => amountToman is >= MinimumBaseAmountToman and <= MaximumBaseAmountToman;
+    /// <summary>Checks whether a base amount in Iranian toman lies within AtlasPay's inclusive limits.</summary>
+    /// <param name="amountToman">Base amount in Iranian toman.</param>
+    /// <returns><c>true</c> for 50,000 through 2,000,000 toman inclusive.</returns>
+    public static bool IsSupportedBaseAmount(long amountToman) => AtlasPayAmountRules.IsValid(amountToman);
 
-    public static string SafeCreateErrorMessage(Exception exception)
-        => exception switch
-        {
-            AtlasPayApiException api => SafeProviderErrorMessage(api),
-            AtlasPayCreateValidationException validation => validation.Message,
-            _ => null
-        };
+    /// <summary>Extracts a safe bounded create error message without exposing raw payloads.</summary>
+    /// <param name="exception">Create exception.</param>
+    /// <returns>Safe error summary or null.</returns>
+    public static string SafeCreateErrorMessage(Exception exception) => AtlasPayGatewayClient.SafeCreateErrorMessage(exception);
 
-    public static string SafeProviderErrorMessage(AtlasPayApiException exception)
-    {
-        var body = exception?.ResponseBody;
-        if (string.IsNullOrWhiteSpace(body)) return null;
-
-        string value = null;
-        try
-        {
-            var token = Newtonsoft.Json.Linq.JToken.Parse(body);
-            var message = token["message"];
-            value = message?.Type == Newtonsoft.Json.Linq.JTokenType.String ? message.ToString() : null;
-            var error = token["error"];
-            if (string.IsNullOrWhiteSpace(value) && error != null)
-            {
-                if (error.Type == Newtonsoft.Json.Linq.JTokenType.String)
-                    value = error.ToString();
-                else
-                {
-                    var nestedMessage = error["message"];
-                    var nestedError = error["error"];
-                    value = nestedMessage?.Type == Newtonsoft.Json.Linq.JTokenType.String
-                        ? nestedMessage.ToString()
-                        : nestedError?.Type == Newtonsoft.Json.Linq.JTokenType.String
-                            ? nestedError.ToString()
-                            : null;
-                }
-            }
-        }
-        catch (JsonException)
-        {
-            return null;
-        }
-
-        if (string.IsNullOrWhiteSpace(value)) return null;
-        value = string.Join(" ", value.Split((char[])null, StringSplitOptions.RemoveEmptyEntries));
-        return value.Length <= 500 ? value : value[..500];
-    }
+    /// <summary>Extracts a safe bounded provider error message from an AtlasPay JSON error body.</summary>
+    /// <param name="exception">Provider API exception.</param>
+    /// <returns>Safe error summary or null.</returns>
+    public static string SafeProviderErrorMessage(AtlasPayApiException exception) => AtlasPayGatewayClient.SafeProviderErrorMessage(exception);
 
     /// <summary>Creates one AtlasPay order with the configured per-order signed webhook destination when available.</summary>
-    /// <param name="merchantOrderRef">Required unique merchant reference persisted with the owned or tenant payment before this non-retried POST.</param>
-    /// <param name="baseAmountToman">Customer base amount in Iranian toman; must be within AtlasPay's supported 50,000–2,000,000 range.</param>
-    /// <param name="customerTelegramId">Positive Telegram user id of the purchasing customer, from the persisted payment row.</param>
-    /// <param name="cancellationToken">Cancellation of the outbound provider request; a timeout can leave creation ambiguous.</param>
-    /// <returns>Provider order metadata to persist before showing the payment link; not proof of payment or fulfillment.</returns>
-    /// <remarks>
-    /// Both wallet and tenant callers share this request. The webhook override is sent only with a valid HTTPS endpoint
-    /// and the account's already registered signing secret. No webhook receipt directly settles a payment: the existing
-    /// controller verifies the signature and the worker fetches the authoritative order; polling still recovers missed events.
-    /// Never retry an ambiguous creation because AtlasPay creation has no idempotency guarantee.
-    /// </remarks>
-    /// <exception cref="AtlasPayCreateValidationException">A required order identity or supported amount is invalid.</exception>
-    /// <exception cref="InvalidOperationException">The API key or configured webhook destination/secret is unusable.</exception>
-    /// <exception cref="AtlasPayApiException">The provider rejects, times out, or returns an invalid creation response.</exception>
-    /// <example><code>var invoice = await atlasPay.CreateOrderAsync(payment.MerchantOrderRef, payment.BaseAmountToman, payment.TelegramUserId, cancellationToken);</code></example>
-    public async Task<AtlasPayCreateOrderResponse> CreateOrderAsync(string merchantOrderRef, long baseAmountToman,
+    /// <param name="merchantOrderRef">Required unique merchant reference persisted before this non-retried POST.</param>
+    /// <param name="baseAmountToman">Customer base amount in Iranian toman within 50,000..2,000,000.</param>
+    /// <param name="customerTelegramId">Positive Telegram user id of the purchasing customer.</param>
+    /// <param name="cancellationToken">Cancellation of the outbound provider request.</param>
+    /// <returns>Provider order metadata to persist before showing the payment link.</returns>
+    public Task<AtlasPayCreateOrderResponse> CreateOrderAsync(string merchantOrderRef, long baseAmountToman,
         long customerTelegramId, CancellationToken cancellationToken = default)
-    {
-        EnsureConfigured();
-        if (string.IsNullOrWhiteSpace(merchantOrderRef))
-            throw new AtlasPayCreateValidationException("AtlasPay merchant order reference is required.");
-        if (customerTelegramId <= 0)
-            throw new AtlasPayCreateValidationException("AtlasPay customer Telegram id must be a positive integer.");
-        if (!IsSupportedBaseAmount(baseAmountToman))
-            throw new AtlasPayCreateValidationException(
-                $"مبلغ سفارش اطلس‌پی باید بین {MinimumBaseAmountToman:N0} تا {MaximumBaseAmountToman:N0} تومان باشد.");
+        => _client.CreateOrderAsync(
+            merchantOrderRef,
+            baseAmountToman,
+            customerTelegramId,
+            $"مبلغ سفارش اطلس‌پی باید بین {MinimumBaseAmountToman:N0} تا {MaximumBaseAmountToman:N0} تومان باشد.",
+            cancellationToken);
 
-        string webhookUrl = null;
-        if (!string.IsNullOrWhiteSpace(_configuration.AtlasPayWebhookUrl))
-        {
-            if (string.IsNullOrWhiteSpace(_configuration.AtlasPayWebhookSecret))
-                throw new InvalidOperationException("AtlasPay per-order webhook requires a configured signing secret.");
-            webhookUrl = ValidateWebhookUrl(_configuration.AtlasPayWebhookUrl).AbsoluteUri;
-        }
+    /// <summary>Reads the authoritative AtlasPay order status with bounded transient-only retries.</summary>
+    /// <param name="providerOrderId">Positive provider order id persisted at creation.</param>
+    /// <param name="cancellationToken">Cancellation token for retries and HTTP requests.</param>
+    /// <returns>Validated status response.</returns>
+    public Task<AtlasPayOrderStatusResponse> GetOrderAsync(int providerOrderId, CancellationToken cancellationToken = default)
+        => _client.GetOrderAsync(providerOrderId, cancellationToken);
 
-        var request = new AtlasPayCreateOrderRequest
-        {
-            MerchantOrderRef = merchantOrderRef, BaseAmountToman = baseAmountToman,
-            CustomerTelegramId = customerTelegramId, WebhookUrl = webhookUrl
-        };
-        var response = await SendAsync(HttpMethod.Post, "orders", request, retryReadOnly: false, cancellationToken);
-        AtlasPayCreateOrderResponse result;
-        try { result = JsonConvert.DeserializeObject<AtlasPayCreateOrderResponse>(response); }
-        catch (JsonException ex) { throw new AtlasPayApiException(0, "AtlasPay create response was malformed.", false, ex); }
-        ValidateCreateResponse(result);
-        return result;
-    }
+    /// <summary>Calls AtlasPay's explicit verification endpoint once without automatic retry.</summary>
+    /// <param name="providerOrderId">Positive provider order id persisted at creation.</param>
+    /// <param name="cancellationToken">Cancellation token for the single verify POST.</param>
+    /// <returns>Validated verify response including the mandatory <c>paid</c> boolean.</returns>
+    public Task<AtlasPayOrderStatusResponse> VerifyOrderAsync(int providerOrderId, CancellationToken cancellationToken = default)
+        => _client.VerifyOrderAsync(providerOrderId, cancellationToken);
 
-    public async Task<AtlasPayOrderStatusResponse> GetOrderAsync(int providerOrderId, CancellationToken cancellationToken = default)
-    {
-        EnsureConfigured();
-        if (providerOrderId <= 0) throw new ArgumentOutOfRangeException(nameof(providerOrderId));
-        var json = await SendAsync(HttpMethod.Get, $"orders/{providerOrderId}", null, retryReadOnly: true, cancellationToken);
-        return ParseStatusResponse(json, "inquiry");
-    }
-
-    public async Task<AtlasPayOrderStatusResponse> VerifyOrderAsync(int providerOrderId, CancellationToken cancellationToken = default)
-    {
-        EnsureConfigured();
-        if (providerOrderId <= 0) throw new ArgumentOutOfRangeException(nameof(providerOrderId));
-        var json = await SendAsync(HttpMethod.Post, $"orders/{providerOrderId}/verify", null, retryReadOnly: false, cancellationToken);
-        // The documented verify contract returns the inquiry payload plus a mandatory boolean paid field, so a verify
-        // response that omits paid is treated as invalid evidence instead of being optimistically parsed.
-        return ParseStatusResponse(json, "verify", requirePaidField: true);
-    }
-
-    /// <summary>Sends one logical AtlasPay operation with the existing inquiry-only retry policy.</summary>
-    /// <param name="method">Existing provider HTTP verb, unchanged by measurement.</param>
-    /// <param name="relativePath">Provider-relative path; order ids and paths are never telemetry metadata.</param>
-    /// <param name="body">Optional existing request body, never retained by diagnostics.</param>
-    /// <param name="retryReadOnly">Existing authorization for read-only inquiry retries; creation and verification remain non-replayed.</param>
-    /// <param name="cancellationToken">Caller cancellation for provider requests and existing retry delays.</param>
-    /// <returns>Original successful provider response for the caller's existing payment proof validation.</returns>
-    /// <remarks>Only logical awaited wall time is attributed to payment_gateway. Existing timeouts/backoff are included; no balances, ledger, settlement, idempotency, or financial authorization changes.</remarks>
-    /// <exception cref="AtlasPayApiException">Original rejection or exhausted read-only transport failure.</exception>
-    /// <exception cref="OperationCanceledException">The caller cancels the existing provider operation.</exception>
-    private async Task<string> SendAsync(HttpMethod method, string relativePath, object body, bool retryReadOnly,
-        CancellationToken cancellationToken)
-    {
-        using var latency = TelegramUpdateLatencyScope.Current?.Measure(TelegramUpdateStage.ProviderRead) ?? default;
-        var retryCount = retryReadOnly ? Math.Clamp(_configuration.AtlasPayInquiryRetryCount, 0, 10) : 0;
-        for (var attempt = 0; ; attempt++)
-        {
-            using var request = new HttpRequestMessage(method, new Uri(_baseUri, relativePath));
-            request.Headers.TryAddWithoutValidation("X-API-Key", _configuration.AtlasPayApiKey);
-            if (body != null)
-                request.Content = new StringContent(JsonConvert.SerializeObject(body), Encoding.UTF8, "application/json");
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(_configuration.AtlasPayRequestTimeoutSeconds, 1, 120)));
-            try
-            {
-                using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseContentRead, timeout.Token);
-                var text = await response.Content.ReadAsStringAsync(cancellationToken);
-                if (response.IsSuccessStatusCode) return text;
-                var code = (int)response.StatusCode;
-                var transient = code is 408 or 429 || code >= 500;
-                if (retryReadOnly && transient && attempt < retryCount)
-                { await Task.Delay(TimeSpan.FromMilliseconds(100 * (attempt + 1)), cancellationToken); continue; }
-                throw new AtlasPayApiException(code, $"AtlasPay request failed with HTTP {code}.", transient, responseBody: text);
-            }
-            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
-            {
-                if (retryReadOnly && attempt < retryCount)
-                { await Task.Delay(TimeSpan.FromMilliseconds(100 * (attempt + 1)), cancellationToken); continue; }
-                throw new AtlasPayApiException(0, "AtlasPay request timed out.", true, ex);
-            }
-            catch (HttpRequestException ex)
-            {
-                if (retryReadOnly && attempt < retryCount)
-                { await Task.Delay(TimeSpan.FromMilliseconds(100 * (attempt + 1)), cancellationToken); continue; }
-                throw new AtlasPayApiException(0, "AtlasPay transport failed.", true, ex);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Parses an AtlasPay inquiry or verify payload into the shared status response model.
-    /// </summary>
-    /// <param name="json">Raw JSON body returned by AtlasPay. Never persisted or logged verbatim.</param>
-    /// <param name="operation">Operation label used to build a safe, secret-free diagnostic message.</param>
-    /// <param name="requirePaidField">
-    /// When <c>true</c> (the documented verify path) the response must contain the boolean <c>paid</c> field. A response
-    /// without it is rejected as structurally invalid, so a malformed or partial verify payload can never be
-    /// interpreted as successful payment evidence.
-    /// </param>
-    /// <returns>The parsed, structurally validated provider response.</returns>
-    /// <exception cref="AtlasPayApiException">
-    /// Thrown when the payload is malformed, not successful, missing the order id, status, positive total amount, or the
-    /// required <c>paid</c> field. The exception is non-transient, because retrying a malformed payload cannot help.
-    /// </exception>
-    private static AtlasPayOrderStatusResponse ParseStatusResponse(string json, string operation, bool requirePaidField = false)
-    {
-        AtlasPayOrderStatusResponse result;
-        try { result = JsonConvert.DeserializeObject<AtlasPayOrderStatusResponse>(json); }
-        catch (JsonException ex) { throw new AtlasPayApiException(0, $"AtlasPay {operation} response was malformed.", false, ex); }
-        if (result == null || !result.Success || result.Id <= 0 || string.IsNullOrWhiteSpace(result.Status) || result.TotalAmountToman <= 0)
-            throw new AtlasPayApiException(0, $"AtlasPay {operation} response was structurally invalid.");
-        if (requirePaidField && !result.Paid.HasValue)
-            throw new AtlasPayApiException(0, $"AtlasPay {operation} response omitted the documented paid field.");
-        return result;
-    }
-
-    private static void ValidateCreateResponse(AtlasPayCreateOrderResponse response)
-    {
-        if (response == null || response.OrderId <= 0 || string.IsNullOrWhiteSpace(response.TrackingCode) ||
-            response.TotalAmountToman <= 0 || response.PaymentDeadlineAt == default || !IsSafeCustomerLink(response.CustomerStartLink))
-            throw new AtlasPayApiException(0, "AtlasPay create response was structurally invalid.");
-    }
-
-    internal static bool IsSafeCustomerLink(string value)
-        => Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
-           string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
-           !string.IsNullOrWhiteSpace(uri.Host);
-
-    private void EnsureConfigured()
-    {
-        if (string.IsNullOrWhiteSpace(_configuration.AtlasPayApiKey))
-            throw new InvalidOperationException("AtlasPay is not configured.");
-    }
+    internal static bool IsSafeCustomerLink(string value) => AtlasPayGatewayClient.IsSafeCustomerLink(value);
 }
 
+/// <summary>Adapter delegating AtlasPay automatic-settlement verification to <see cref="AtlasPayVerificationPolicy"/>.</summary>
 public static class AtlasPayPaymentVerifier
 {
+    /// <summary>Verifies an AtlasPay inquiry or verify response before automatic settlement.</summary>
+    /// <param name="payment">Persisted AtlasPay row supplying immutable local order identity and total amount.</param>
+    /// <param name="response">Authoritative provider status payload.</param>
+    /// <param name="errorCode">Receives a stable non-sensitive error code when verification fails.</param>
+    /// <param name="manualReview">Receives <c>true</c> when provider evidence requires manual delivery review.</param>
+    /// <returns><c>true</c> only when safe for automatic settlement.</returns>
     public static bool IsVerifiedForAutomaticSettlement(AtlasPayPaymentInfo payment, AtlasPayOrderStatusResponse response,
         out string errorCode, out bool manualReview)
     {
-        errorCode = null; manualReview = false;
-        if (payment == null || response == null || !response.Success) { errorCode = "provider_response_invalid"; return false; }
-        if (!payment.ProviderOrderId.HasValue || response.Id != payment.ProviderOrderId.Value) { errorCode = "provider_order_id_mismatch"; return false; }
-        if (!string.Equals(response.MerchantOrderRef, payment.MerchantOrderRef, StringComparison.Ordinal)) { errorCode = "merchant_order_ref_mismatch"; return false; }
-        if (!string.IsNullOrWhiteSpace(response.TrackingCode) && !string.IsNullOrWhiteSpace(payment.TrackingCode) &&
-            !string.Equals(response.TrackingCode, payment.TrackingCode, StringComparison.Ordinal)) { errorCode = "tracking_code_mismatch"; return false; }
-        if (!payment.TotalAmountToman.HasValue || response.TotalAmountToman != payment.TotalAmountToman.Value)
-        { errorCode = "total_amount_mismatch"; return false; }
-        if (!AtlasPayStatuses.IsKnown(response.Status)) { errorCode = "unknown_provider_status"; return false; }
-        var successful = AtlasPayStatuses.IsSuccess(response.Status) && (response.Paid != false);
-        if (response.RequiresManualDelivery && (successful || response.Paid == true))
-        { manualReview = true; errorCode = "requires_manual_delivery"; return false; }
-        if (!successful) { errorCode = "provider_not_paid"; return false; }
-        return true;
+        var result = payment == null || response == null
+            ? PaymentVerificationResult.Rejected("provider_response_invalid")
+            : AtlasPayVerificationPolicy.VerifyAutomaticSettlement(
+                payment.ProviderOrderId,
+                payment.MerchantOrderRef,
+                payment.TrackingCode,
+                payment.TotalAmountToman,
+                response.Success,
+                response.Id,
+                response.MerchantOrderRef,
+                response.TrackingCode,
+                response.TotalAmountToman,
+                response.Status,
+                response.Paid,
+                response.RequiresManualDelivery);
+        errorCode = result.ErrorCode;
+        manualReview = result.RequiresManualReview;
+        return result.IsVerified;
     }
 }
 
@@ -746,14 +468,8 @@ public static class AtlasPayManualCheckPolicy
     public static bool IsWithinCooldown(AtlasPayPaymentInfo payment, int minIntervalSeconds, DateTime nowUtc,
         out long remainingSeconds)
     {
-        remainingSeconds = 0;
-        if (payment?.LastInquiryAtUtc == null) return false;
-        var interval = Math.Clamp(minIntervalSeconds, 0, 3600);
-        if (interval <= 0) return false;
-        var elapsed = nowUtc - payment.LastInquiryAtUtc.Value;
-        if (elapsed >= TimeSpan.FromSeconds(interval)) return false;
-        remainingSeconds = (long)Math.Ceiling((TimeSpan.FromSeconds(interval) - elapsed).TotalSeconds);
-        return true;
+        remainingSeconds = AtlasPayWebhookPolicy.GetManualCheckRemainingSeconds(payment?.LastInquiryAtUtc, minIntervalSeconds, nowUtc);
+        return remainingSeconds > 0;
     }
 }
 

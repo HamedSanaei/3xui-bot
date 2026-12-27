@@ -50,6 +50,7 @@ elif [[ "$step" == msbuild ]]; then
       if [[ "${MOCK_FAIL:-}" == domain-sdk ]]; then packages='{"Identity":"Telegram.Bot"}'; fi ;;
     src/Adminbot.Infrastructure/*)
       if [[ "${MOCK_FAIL:-}" == infrastructure-host ]]; then references='{"FullPath":"Adminbot.csproj"}'; fi
+      if [[ "${MOCK_FAIL:-}" == infrastructure-telegram ]]; then references='{"FullPath":"src/Adminbot.Telegram/Adminbot.Telegram.csproj"}'; fi
       if [[ "${MOCK_FAIL:-}" == infrastructure-sdk ]]; then packages='{"Identity":"Telegram.Bot"}'; fi ;;
     src/Adminbot.Telegram/*)
       if [[ "${MOCK_FAIL:-}" == telegram-outward ]]; then references='{"FullPath":"Adminbot.csproj"}'; fi
@@ -126,7 +127,7 @@ XML
 
 # Deliberately call under an OR-list, reproducing the Bash errexit suppression behind failed run 37996826248.
 for step in tool restore build sln omitted msbuild outward domain-sdk telegram-outward telegram-domain telegram-ef duplicate discovery test second-suite incomplete emptytests \
-            infrastructure-host infrastructure-sdk user-ef credentials-ef publish missingexec missinglib missingtelegramlib missinginfra extrahost testdep fresh-migration identity; do
+            infrastructure-host infrastructure-telegram infrastructure-sdk user-ef credentials-ef publish missingexec missinglib missingtelegramlib missinginfra extrahost testdep fresh-migration identity; do
   : > "$test_root/gate.log"
   export MOCK_FAIL="$step"
   if ( verify_release "$sha" "$test_root/output-$step" "$test_root/source" ) > "$test_root/failure.log" 2>&1; then

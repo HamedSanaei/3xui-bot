@@ -55,6 +55,22 @@
   sender, bot, panel, action and live client identity before management. Conflicting positive owners deny access.
   List/search share handlers; old unsigned actions require reselection. Comments, expired previews and link
   confirmations recheck the original target. Never treat a renewed or paid account as owned. See `AccountManagementTests.cs`.
+- Phase 10 (payment gateways): `src/Adminbot.Domain/Payments/PaymentGatewayRules.cs` owns currency units, exact
+  amount bounds, explicit NOWPayments IRT conversion/fallback unit rules, strict `PaymentPurposePolicy` and fail-closed
+  evidence verification for all five live gateways (Tetraminator, HooshPay, UniquePay, AtlasPay, NOWPayments).
+  `src/Adminbot.Application/Payments/PaymentCallbackRouting.cs` owns `PaymentRoutingPolicy`, `TetraminatorCallbackLookup`
+  (canonical `order_id` plus safe legacy `orderId` lookup for in-flight tenant wallet invoices) and AtlasPay webhook/
+  cooldown/failure policies. `src/Adminbot.Infrastructure/Payments/` (`PaymentGatewayHttp` and the five gateway clients/
+  wire contracts/signatures) sends non-redirecting, single-attempt POSTs on create/verify and bounded transient retries
+  only on read-only inquiries (`Adminbot.Infrastructure` now references `Adminbot.Application` and `Adminbot.Domain`).
+  `Controllers/PaymentController.cs` is decoupled from `TenantBotService` via `ITenantGatewayOrderFulfiller`, validates
+  signed HooshPay/NOWPayments IPNs fail-closed before row mutation (HTTP 409 on mismatch), and coordinates callback row
+  writes with each settlement service's per-invoice gate (`EnterPaymentGateAsync`) to prevent concurrency races with
+  provisional/partial settlement. `NowPaymentsSettlementService.ApplyPartialPaymentAsync` and tenant direct-order
+  overloads enforce strict purpose separation. Legacy Zibal (`ZibalAPI`/`ZibalPaymentInfos`, still read by referrals
+  and historical Telegram handlers) and the live `SwapinoPaymentInfos` table remain untouched; unused `Domain/Swapino.cs`
+  and unregistered `ZibalHttpServer`/`ZibalPaymentCheckerService` are retained without removing migrations.
+  See `PaymentGatewayContractTests.cs` and `ArchitectureTests.cs`.
 
 - Issues #9/#11 connection guide: `ConnectionGuideFlow` renders the shared Android/v2rayNG, iOS/V2Box and Windows/v2rayN
   chooser for owned and tenant home menus, legacy installation entries and new-purchase delivery. The guide opens a

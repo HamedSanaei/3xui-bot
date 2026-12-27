@@ -9942,12 +9942,7 @@ public partial class TelegramBotService
     /// <param name="orderId">Unique local order id used only to find the saved payment before provider inquiry.</param>
     /// <returns>An absolute callback URL whose existing query parameters are preserved.</returns>
     private string BuildTetraminatorCallbackUrl(string orderId)
-    {
-        var builder = new UriBuilder(_appConfig.TetraminatorCallbackUrl);
-        var prefix = string.IsNullOrWhiteSpace(builder.Query) ? string.Empty : builder.Query.TrimStart('?') + "&";
-        builder.Query = prefix + "order_id=" + Uri.EscapeDataString(orderId);
-        return builder.Uri.AbsoluteUri;
-    }
+        => Adminbot.Application.Payments.TetraminatorCallbackLookup.BuildCallbackUrl(_appConfig.TetraminatorCallbackUrl, orderId);
 
     /// <summary>
     /// Builds the customer-safe error message for a rejected HooshPay invoice request.

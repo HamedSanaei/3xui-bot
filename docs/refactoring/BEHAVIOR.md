@@ -58,10 +58,20 @@ identity, family, visible options and quote again at the order and effect bounda
 
 Match the origin bot, store, purpose, invoice, payer, expected amount and unit **before** deciding
 which workflow owns the effect. A gateway gross amount including fees is not wallet principal.
-`HooshPayAmountPolicy` accepts 50,000–1,000,000 inclusive. `UniquePayAmountPolicy` requires more than
-50,000. A timeout or upstream 5xx is not proof of non-creation: keep the saved identity, inquire
-or escalate according to that adapter's contract. For instance, `UniquePayReconciliationHostedService`
-does not receive authority for another invoice creation just because an inquiry failed.
+`HooshPayAmountRules` accepts 50,000–1,000,000 inclusive; `UniquePayAmountRules` requires more than
+50,000; `AtlasPayAmountRules` accepts 50,000–2,000,000 inclusive; `TetraminatorAmountRules` requires at
+least `max(50,000, configured)`; `NowPaymentsRateRules` uses explicit canonical IRT or declared fallback
+units without magnitude guessing. A timeout, transport drop, redirect, malformed JSON or upstream 5xx is
+never proof of non-creation: all five Infrastructure clients send create/verify POSTs once and never issue
+a second invoice. Signed HooshPay and NOWPayments IPNs reject identity, amount, currency or fee mismatches
+with HTTP 409 before mutating saved rows, and callback persistence synchronizes with each settlement gate
+so concurrent webhooks, inquiries and provisional/partial approvals produce exactly one financial outcome.
+Direct `tenant_order` payments route only to `ITenantGatewayOrderFulfiller` and are blocked from official,
+provisional and partial wallet settlement. Anchors: `All_five_gateways_enforce_exact_currency_units_and_amount_bounds`,
+`Ambiguous_invoice_create_never_issues_a_second_post`,
+`Signed_ipns_with_mismatched_identity_amount_or_fee_return_conflict_without_mutation`,
+`Concurrent_webhook_inquiry_and_admin_verification_produce_one_financial_outcome_per_gateway`,
+`Direct_tenant_order_payments_never_convert_to_wallet_charges_across_all_five_gateways`.
 
 | Event | Authority and invariant | Test anchor |
 |---|---|---|

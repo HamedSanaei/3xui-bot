@@ -3,6 +3,8 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using Adminbot.Domain.Logging;
+using Adminbot.Domain.Payments;
+using Adminbot.Infrastructure.Payments;
 using Adminbot.Utils;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
@@ -442,7 +444,7 @@ public static class UniquePayStatuses
     /// <param name="status">Local payment status; null and unknown values are rejected.</param>
     /// <returns><c>true</c> only for exact case-insensitive <c>paid</c>.</returns>
     public static bool IsPaid(string status)
-        => string.Equals(status?.Trim(), Paid, StringComparison.OrdinalIgnoreCase);
+        => UniquePayVerificationPolicy.IsPaidStatus(status);
 
     /// <summary>
     /// Determines whether a local UniquePay status must no longer be polled automatically.
@@ -450,9 +452,7 @@ public static class UniquePayStatuses
     /// <param name="status">Local status stored in users.db; null and unknown values remain non-terminal.</param>
     /// <returns><c>true</c> for failed, expired, or cancelled; otherwise <c>false</c>.</returns>
     public static bool IsTerminal(string status)
-        => string.Equals(status?.Trim(), Failed, StringComparison.OrdinalIgnoreCase) ||
-           string.Equals(status?.Trim(), Expired, StringComparison.OrdinalIgnoreCase) ||
-           string.Equals(status?.Trim(), Cancelled, StringComparison.OrdinalIgnoreCase);
+        => UniquePayVerificationPolicy.IsTerminalStatus(status);
 
     /// <summary>
     /// Maps optional provider lifecycle fields to a safe terminal local state without treating them as payment proof.
@@ -463,30 +463,15 @@ public static class UniquePayStatuses
     /// </param>
     /// <returns>Expired, cancelled, failed, or <c>null</c> when the invoice should remain pending.</returns>
     public static string GetProviderTerminalStatus(UniquePayInvoiceData invoice)
-    {
-        if (invoice == null || invoice.IsPaid)
-            return null;
-        if (invoice.IsExpired == true)
-            return Expired;
-        if (invoice.IsCancelled == true || invoice.IsCanceled == true)
-            return Cancelled;
-
-        var providerStatus = (invoice.PaymentStatus ?? invoice.ProviderStatus)?.Trim();
-        if (string.Equals(providerStatus, "expired", StringComparison.OrdinalIgnoreCase))
-            return Expired;
-        if (string.Equals(providerStatus, "cancelled", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(providerStatus, "canceled", StringComparison.OrdinalIgnoreCase))
-        {
-            return Cancelled;
-        }
-        if (string.Equals(providerStatus, "failed", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(providerStatus, "rejected", StringComparison.OrdinalIgnoreCase))
-        {
-            return Failed;
-        }
-
-        return null;
-    }
+        => invoice == null
+            ? null
+            : UniquePayVerificationPolicy.MapProviderTerminalStatus(
+                invoice.IsPaid,
+                invoice.IsExpired,
+                invoice.IsCancelled,
+                invoice.IsCanceled,
+                invoice.PaymentStatus,
+                invoice.ProviderStatus);
 }
 
 /// <summary>
@@ -536,124 +521,33 @@ public static class UniquePayPaymentVerifier
         UniquePayCheckInvoiceResponse response,
         out string errorCode)
     {
-        if (payment == null || response == null || !response.Status || response.Code != 200 || response.Invoice == null)
-        {
-            errorCode = "provider_inquiry_unsuccessful";
-            return false;
-        }
-
-        if (string.IsNullOrWhiteSpace(payment.HashId) ||
-            (!string.IsNullOrWhiteSpace(response.HashId) &&
-             !string.Equals(payment.HashId.Trim(), response.HashId.Trim(), StringComparison.Ordinal)))
-        {
-            errorCode = "provider_hash_id_mismatch";
-            return false;
-        }
-
-        // Production check-invoice responses can omit the root hashId even though the inquiry was made with the
-        // persisted merchant hash. Reject a conflicting returned hash, and bind the result to the create-time RefId
-        // through invoice.id so an omitted optional echo cannot either block or weaken financial verification.
-        var providerInvoiceIdentity = !string.IsNullOrWhiteSpace(response.RefId)
-            ? response.RefId.Trim()
-            : response.Invoice.InvoiceId;
-        if (!string.IsNullOrWhiteSpace(payment.RefId) &&
-            !string.Equals(payment.RefId.Trim(), providerInvoiceIdentity, StringComparison.Ordinal))
-        {
-            errorCode = "provider_ref_id_mismatch";
-            return false;
-        }
-        if (string.IsNullOrWhiteSpace(payment.RefId) && string.IsNullOrWhiteSpace(providerInvoiceIdentity))
-        {
-            errorCode = "provider_invoice_identity_missing";
-            return false;
-        }
-
-        var currency = response.Invoice.Currency?.Trim();
-        if (!string.Equals(currency, "IRT", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(currency, "toman", StringComparison.OrdinalIgnoreCase))
-        {
-            errorCode = "provider_currency_mismatch";
-            return false;
-        }
-
-        var feePayer = response.Invoice.FeePayer?.Trim();
-        var legacyBuyerPaysFee = string.Equals(feePayer, "buyer", StringComparison.OrdinalIgnoreCase);
-        var userPaysFee = string.Equals(feePayer, "user", StringComparison.OrdinalIgnoreCase);
-        var buyerPaysFee = legacyBuyerPaysFee || userPaysFee;
-        var ownerPaysFee = string.Equals(feePayer, "owner", StringComparison.OrdinalIgnoreCase);
-        if (!buyerPaysFee && !ownerPaysFee)
-        {
-            errorCode = "provider_fee_payer_mismatch";
-            return false;
-        }
-
-        var expectedFee = decimal.Round(
-            payment.BaseAmountToman * payment.FeePercent / 100m,
-            decimals: 0,
-            MidpointRounding.AwayFromZero);
-        if (Math.Abs(response.Invoice.Fee - expectedFee) > 1m)
-        {
-            errorCode = "provider_fee_mismatch";
-            return false;
-        }
-
-        var hasPayableAmount = response.Invoice.PayableAmount.HasValue;
-        var hasUniqueAmount = response.Invoice.UniqueAmount.HasValue;
-        if (userPaysFee || hasPayableAmount || hasUniqueAmount)
-        {
-            if (response.Invoice.Amount != payment.BaseAmountToman)
-            {
-                errorCode = "provider_base_amount_mismatch";
-                return false;
-            }
-            if (!hasPayableAmount ||
-                !hasUniqueAmount ||
-                response.Invoice.UniqueAmount.Value < 0)
-            {
-                errorCode = "provider_payable_amount_mismatch";
-                return false;
-            }
-
-            // The live API separates the immutable merchant base from the actual card-transfer total. Validate the
-            // complete equation so neither an altered buyer fee nor an altered unique amount can settle a wallet.
-            var expectedPayableAmount = (decimal)payment.BaseAmountToman +
-                                        (buyerPaysFee ? response.Invoice.Fee : 0L) +
-                                        response.Invoice.UniqueAmount.Value;
-            if (response.Invoice.PayableAmount.Value != expectedPayableAmount)
-            {
-                errorCode = "provider_payable_amount_mismatch";
-                return false;
-            }
-        }
-        else
-        {
-            // Backward compatibility for the documented legacy shape, which placed a buyer-paid fee inside amount
-            // and did not return payableAmount/uniqueAmount.
-            var providerBaseAmount = legacyBuyerPaysFee
-                ? response.Invoice.Amount - response.Invoice.Fee
-                : response.Invoice.Amount;
-            if (providerBaseAmount != payment.BaseAmountToman)
-            {
-                errorCode = "provider_base_amount_mismatch";
-                return false;
-            }
-        }
-
-        // A provisional decision may use only a structurally and financially consistent pending invoice. Validate
-        // every immutable provider field before returning provider_not_paid to the super-admin flow.
-        if (!response.Invoice.IsPaid)
-        {
-            errorCode = "provider_not_paid";
-            return false;
-        }
-
-        errorCode = null;
-        return true;
+        var result = payment == null || response == null
+            ? PaymentVerificationResult.Rejected("provider_inquiry_unsuccessful")
+            : UniquePayVerificationPolicy.VerifyInquiry(
+                payment.HashId,
+                payment.RefId,
+                payment.BaseAmountToman,
+                payment.FeePercent,
+                response.Status,
+                response.Code,
+                response.Invoice != null,
+                response.HashId,
+                response.RefId,
+                response.Invoice?.InvoiceId,
+                response.Invoice?.Currency,
+                response.Invoice?.FeePayer,
+                response.Invoice?.Amount ?? 0,
+                response.Invoice?.Fee ?? 0,
+                response.Invoice?.PayableAmount,
+                response.Invoice?.UniqueAmount,
+                response.Invoice?.IsPaid ?? false);
+        errorCode = result.ErrorCode;
+        return result.IsVerified;
     }
 }
 
 /// <summary>
-/// UniquePay HTTP client for generic form-encoded invoice creation and authoritative polling.
+/// Host facade binding runtime configuration and latency telemetry to <see cref="UniquePayGatewayClient"/>.
 /// </summary>
 /// <remarks>
 /// Creation is executed once because duplicate/ambiguous requests must be resolved by their merchant hash. Only
@@ -661,15 +555,14 @@ public static class UniquePayPaymentVerifier
 /// </remarks>
 public sealed class UniquePay
 {
-    private readonly AppConfig _configuration;
-    private readonly HttpClient _httpClient;
+    private readonly UniquePayGatewayClient _client;
 
     /// <summary>
     /// Creates the production UniquePay client from application configuration.
     /// </summary>
     /// <param name="configuration">Configuration containing UniquePay host, bearer token, timeout, and inquiry retry count.</param>
     public UniquePay(IConfiguration configuration)
-        : this(configuration, new HttpClient())
+        : this(configuration, null)
     {
     }
 
@@ -677,423 +570,56 @@ public sealed class UniquePay
     /// Creates a UniquePay client with an injected HTTP transport for tests or custom runtime transport.
     /// </summary>
     /// <param name="configuration">Configuration containing startup UniquePay values; the token may be empty while disabled.</param>
-    /// <param name="httpClient">HTTP client whose ownership remains with the caller.</param>
+    /// <param name="httpClient">Optional HTTP client whose ownership remains with the caller.</param>
     public UniquePay(IConfiguration configuration, HttpClient httpClient)
     {
-        _configuration = configuration.Get<AppConfig>() ?? new AppConfig();
-        _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
-        var baseUrl = (_configuration.UniquePayBaseUrl ?? string.Empty).TrimEnd('/') + "/";
-        if (_httpClient.BaseAddress == null &&
-            Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseAddress) &&
-            (baseAddress.Scheme == Uri.UriSchemeHttp || baseAddress.Scheme == Uri.UriSchemeHttps))
-        {
-            _httpClient.BaseAddress = baseAddress;
-        }
+        var config = configuration.Get<AppConfig>() ?? new AppConfig();
+        var options = new UniquePayGatewayOptions(
+            config.UniquePayBusinessToken,
+            config.UniquePayBaseUrl,
+            config.UniquePayRequestTimeoutSeconds,
+            config.UniquePayInquiryRetryCount);
+        _client = new UniquePayGatewayClient(
+            options,
+            httpClient,
+            () => TelegramUpdateLatencyScope.Current?.Measure(TelegramUpdateStage.ProviderRead));
     }
 
     /// <summary>
     /// Creates one UniquePay invoice without automatic retry.
     /// </summary>
     /// <param name="hashId">Globally unique merchant hash already persisted in users.db.</param>
-    /// <param name="amountToman">
-    /// Base amount in Iranian toman/IRT, excluding the gateway fee. It must be greater than 50,000 toman; exactly
-    /// 50,000 is not accepted by the current provider contract.
-    /// </param>
-    /// <param name="redirectUrl">
-    /// Absolute platform return URL containing the merchant hash only as a lookup hint; it is not payment proof.
-    /// </param>
-    /// <param name="callbackUrl">
-    /// Absolute platform callback URL containing the merchant hash. UniquePay's unsigned notification only triggers
-    /// an authoritative inquiry and must never be interpreted as proof of payment.
-    /// </param>
+    /// <param name="amountToman">Base amount in Iranian toman strictly greater than 50,000.</param>
+    /// <param name="redirectUrl">Absolute platform return URL containing the merchant hash as a lookup hint.</param>
+    /// <param name="callbackUrl">Absolute platform unsigned callback URL containing the merchant hash.</param>
     /// <param name="cancellationToken">Cancellation token for the single create request.</param>
     /// <returns>A validated response containing matching hash id, provider reference, and payment link.</returns>
-    /// <exception cref="ArgumentOutOfRangeException">
-    /// Thrown before request construction when <paramref name="amountToman"/> is 50,000 toman or less.
-    /// </exception>
-    /// <exception cref="UniquePayApiException">Thrown for provider rejection or malformed/incomplete response.</exception>
-    /// <remarks>
-    /// Uses UniquePay's documented bot-compatible <c>/api/ddbot/create-invoice</c> route because the generic route
-    /// reserves callback delivery for future use. Creation is never retried, preventing duplicate invoices after an
-    /// ambiguous transport failure. The callback remains unsigned and cannot settle without <c>check-invoice</c>.
-    /// </remarks>
-    /// <example>
-    /// <code>
-    /// var invoice = await uniquePay.CreateInvoiceAsync(
-    ///     payment.HashId,
-    ///     amountToman: 50001,
-    ///     redirectUrl: "https://merchant.example/uniquepay-return?hashId=example",
-    ///     callbackUrl: "https://merchant.example/uniquepay-callback?hashId=example",
-    ///     cancellationToken);
-    /// </code>
-    /// </example>
-    public async Task<UniquePayCreateInvoiceResponse> CreateInvoiceAsync(
+    public Task<UniquePayCreateInvoiceResponse> CreateInvoiceAsync(
         string hashId,
         long amountToman,
         string redirectUrl,
         string callbackUrl,
         CancellationToken cancellationToken = default)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(hashId);
-        UniquePayAmountPolicy.EnsureValid(amountToman);
-
-        var fields = new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["hashId"] = hashId,
-            ["amount"] = amountToman.ToString(CultureInfo.InvariantCulture)
-        };
-        if (!string.IsNullOrWhiteSpace(redirectUrl))
-            fields["redirectUrl"] = redirectUrl;
-        if (!string.IsNullOrWhiteSpace(callbackUrl))
-            fields["callbackUrl"] = callbackUrl;
-        fields["orderId"] = hashId;
-
-        var response = await SendFormAsync<UniquePayCreateInvoiceResponse>(
-            "api/ddbot/create-invoice",
-            fields,
-            retryInquiry: false,
-            cancellationToken);
-
-        if (!response.Status ||
-            response.Code != 200 ||
-            !string.Equals(response.HashId?.Trim(), hashId.Trim(), StringComparison.Ordinal) ||
-            string.IsNullOrWhiteSpace(response.RefId) ||
-            string.IsNullOrWhiteSpace(response.PaymentLink))
-        {
-            throw new UniquePayApiException(
-                response.Code,
-                response.RawResponseJson,
-                "UniquePay returned an incomplete or mismatched invoice response.");
-        }
-
-        return response;
-    }
+        => _client.CreateInvoiceAsync(hashId, amountToman, redirectUrl, callbackUrl, cancellationToken);
 
     /// <summary>
     /// Reads the authoritative state and financial fields for one saved merchant hash.
     /// </summary>
     /// <param name="hashId">Exact merchant hash persisted before invoice creation.</param>
     /// <param name="cancellationToken">Cancellation token for bounded retry delays and HTTP attempts.</param>
-    /// <returns>
-    /// Parsed provider response. Callers must pass it through <see cref="UniquePayPaymentVerifier"/> before settlement.
-    /// </returns>
+    /// <returns>Parsed provider response to pass through <see cref="UniquePayPaymentVerifier"/> before settlement.</returns>
     public Task<UniquePayCheckInvoiceResponse> CheckInvoiceAsync(
         string hashId,
         CancellationToken cancellationToken = default)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(hashId);
-        return SendFormAsync<UniquePayCheckInvoiceResponse>(
-            "api/check-invoice",
-            new Dictionary<string, string>(StringComparer.Ordinal) { ["hashId"] = hashId },
-            retryInquiry: true,
-            cancellationToken);
-    }
-
-    /// <summary>
-    /// Sends one authenticated form request and parses its JSON response.
-    /// </summary>
-    /// <typeparam name="T">Expected UniquePay response DTO type.</typeparam>
-    /// <param name="relativePath">Official provider-relative API route without credentials.</param>
-    /// <param name="fields">Form fields; the collection must never include the bearer token.</param>
-    /// <param name="retryInquiry">Whether transient read-only failures may be retried.</param>
-    /// <param name="cancellationToken">Cancellation token for requests and backoff.</param>
-    /// <returns>Deserialized response with its raw JSON attached for protected diagnostics.</returns>
-    /// <exception cref="InvalidOperationException">Thrown when token or base URL is absent.</exception>
-    /// <exception cref="UniquePayApiException">Thrown after a provider rejection, malformed response, or exhausted retry.</exception>
-    /// <remarks>The complete existing awaited provider operation, including inquiry retries/backoff, is attributed to payment_gateway. No invoice body, bearer token, hash, financial settlement, balance, or retry policy is changed or recorded.</remarks>
-    private async Task<T> SendFormAsync<T>(
-        string relativePath,
-        IReadOnlyDictionary<string, string> fields,
-        bool retryInquiry,
-        CancellationToken cancellationToken)
-        where T : UniquePayResponseBase
-    {
-        using var latency = TelegramUpdateLatencyScope.Current?.Measure(TelegramUpdateStage.ProviderRead) ?? default;
-        if (string.IsNullOrWhiteSpace(_configuration.UniquePayBusinessToken))
-            throw new InvalidOperationException("UniquePay business token is not configured.");
-        if (_httpClient.BaseAddress == null)
-            throw new InvalidOperationException("UniquePay API base URL is not configured.");
-
-        var attempts = retryInquiry ? Math.Max(1, _configuration.UniquePayInquiryRetryCount + 1) : 1;
-        Exception lastError = null;
-        for (var attempt = 1; attempt <= attempts; attempt++)
-        {
-            using var request = new HttpRequestMessage(HttpMethod.Post, relativePath);
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _configuration.UniquePayBusinessToken);
-            request.Content = new FormUrlEncodedContent(fields);
-
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(_configuration.UniquePayRequestTimeoutSeconds, 5, 120)));
-            try
-            {
-                using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseContentRead, timeout.Token);
-                var responseBody = await response.Content.ReadAsStringAsync(timeout.Token);
-                if (!response.IsSuccessStatusCode)
-                {
-                    var error = new UniquePayApiException(
-                        (int)response.StatusCode,
-                        responseBody,
-                        $"UniquePay returned HTTP {(int)response.StatusCode}.");
-                    if (!retryInquiry || !IsTransientStatus(response.StatusCode) || attempt == attempts)
-                        throw error;
-                    lastError = error;
-                }
-                else
-                {
-                    T parsed;
-                    try
-                    {
-                        parsed = JsonConvert.DeserializeObject<T>(responseBody);
-                    }
-                    catch (JsonException ex)
-                    {
-                        throw new UniquePayApiException(
-                            (int)response.StatusCode,
-                            responseBody,
-                            "UniquePay returned malformed JSON.",
-                            ex);
-                    }
-
-                    if (parsed == null)
-                        throw new UniquePayApiException((int)response.StatusCode, responseBody, "UniquePay returned empty JSON.");
-                    parsed.RawResponseJson = responseBody;
-                    return parsed;
-                }
-            }
-            catch (Exception ex) when (retryInquiry && IsTransientException(ex, cancellationToken))
-            {
-                lastError = ex;
-            }
-
-            if (attempt < attempts)
-                await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(500 * attempt, 2000)), cancellationToken);
-        }
-
-        throw lastError as UniquePayApiException ??
-              new UniquePayApiException(0, null, "UniquePay inquiry failed after transient retries.", lastError);
-    }
-
-    /// <summary>
-    /// Identifies HTTP results safe to retry for a read-only UniquePay inquiry.
-    /// </summary>
-    /// <param name="statusCode">Provider HTTP status.</param>
-    /// <returns><c>true</c> for request timeout, rate limiting, and server errors.</returns>
-    private static bool IsTransientStatus(HttpStatusCode statusCode)
-        => statusCode == HttpStatusCode.RequestTimeout ||
-           (int)statusCode == 429 ||
-           (int)statusCode >= 500;
-
-    /// <summary>
-    /// Identifies retryable transport errors while preserving caller-requested cancellation.
-    /// </summary>
-    /// <param name="exception">Transport or timeout exception.</param>
-    /// <param name="callerToken">Original token used to distinguish timeout from requested cancellation.</param>
-    /// <returns><c>true</c> for HTTP transport failure or internal timeout.</returns>
-    private static bool IsTransientException(Exception exception, CancellationToken callerToken)
-        => exception is HttpRequestException ||
-           (exception is OperationCanceledException && !callerToken.IsCancellationRequested);
+        => _client.CheckInvoiceAsync(hashId, cancellationToken);
 
     /// <summary>
     /// Determines whether a failed create attempt is known not to have produced a usable provider invoice.
     /// </summary>
     /// <param name="exception">Exception raised by the one allowed create attempt.</param>
-    /// <returns>
-    /// <c>true</c> for local configuration failures and definitive provider validation/authentication codes;
-    /// <c>false</c> for transport timeouts, rate limits, server failures, malformed success responses, and duplicate
-    /// hash responses that must remain inquiry-eligible because provider creation may have succeeded.
-    /// </returns>
-    /// <remarks>
-    /// Callers use this classification only to schedule polling. It never marks an invoice paid and never retries the
-    /// mutating create endpoint.
-    /// </remarks>
+    /// <returns><c>true</c> for local config or definitive 4xx rejections; <c>false</c> for ambiguous results.</returns>
     public static bool IsDefinitiveCreateFailure(Exception exception)
-    {
-        if (exception is InvalidOperationException)
-            return true;
-        if (exception is not UniquePayApiException providerError)
-            return false;
-
-        var code = providerError.StatusCode;
-        return code is > 0 and < 500 &&
-               code is not 103 and not 200 and not 408 and not 429;
-    }
-}
-
-/// <summary>
-/// Common fields returned by UniquePay API operations.
-/// </summary>
-public abstract class UniquePayResponseBase
-{
-    /// <summary>Whether UniquePay completed the requested API operation.</summary>
-    [JsonProperty("status")]
-    public bool Status { get; set; }
-
-    /// <summary>Provider result/error code.</summary>
-    [JsonProperty("code")]
-    public int Code { get; set; }
-
-    /// <summary>
-    /// Optional merchant hash echo returned by the provider; production inquiry responses may omit this field.
-    /// </summary>
-    [JsonProperty("hashId")]
-    public string HashId { get; set; }
-
-    /// <summary>Raw numeric or string provider reference token.</summary>
-    [JsonProperty("refId")]
-    public JToken RefIdValue { get; set; }
-
-    /// <summary>Provider reference normalized to invariant text for storage and comparison.</summary>
-    [JsonIgnore]
-    public string RefId => RefIdValue?.Type == JTokenType.Null ? null : RefIdValue?.ToString();
-
-    /// <summary>Raw provider JSON retained for protected diagnostics; never includes the request bearer token.</summary>
-    [JsonIgnore]
-    public string RawResponseJson { get; set; }
-}
-
-/// <summary>
-/// Successful or rejected UniquePay invoice-creation response.
-/// </summary>
-public sealed class UniquePayCreateInvoiceResponse : UniquePayResponseBase
-{
-    /// <summary>Provider-hosted payment page URL.</summary>
-    [JsonProperty("paymentLink")]
-    public string PaymentLink { get; set; }
-
-    /// <summary>Optional provider diagnostic text.</summary>
-    [JsonProperty("message")]
-    public string Message { get; set; }
-}
-
-/// <summary>
-/// Authoritative UniquePay invoice inquiry response.
-/// </summary>
-public sealed class UniquePayCheckInvoiceResponse : UniquePayResponseBase
-{
-    /// <summary>Authoritative invoice financial and payment fields.</summary>
-    [JsonProperty("invoice")]
-    public UniquePayInvoiceData Invoice { get; set; }
-
-    /// <summary>Optional provider diagnostic text.</summary>
-    [JsonProperty("message")]
-    public string Message { get; set; }
-}
-
-/// <summary>
-/// Financial fields returned inside a UniquePay <c>check-invoice</c> result.
-/// </summary>
-public sealed class UniquePayInvoiceData
-{
-    /// <summary>Provider internal invoice identifier retained only for diagnostics.</summary>
-    [JsonProperty("id")]
-    public JToken IdValue { get; set; }
-
-    /// <summary>
-    /// Provider invoice identifier normalized to invariant text for comparison with the create response reference.
-    /// </summary>
-    [JsonIgnore]
-    public string InvoiceId => IdValue?.Type == JTokenType.Null ? null : IdValue?.ToString();
-
-    /// <summary>
-    /// Optional provider lifecycle value when exposed as <c>status</c>; it is never accepted as proof of payment.
-    /// </summary>
-    [JsonProperty("status")]
-    public string ProviderStatus { get; set; }
-
-    /// <summary>
-    /// Optional provider lifecycle value when exposed as <c>paymentStatus</c>; only explicit terminal values are mapped.
-    /// </summary>
-    [JsonProperty("paymentStatus")]
-    public string PaymentStatus { get; set; }
-
-    /// <summary>Optional provider expiry flag; absent values remain pending.</summary>
-    [JsonProperty("isExpired")]
-    public bool? IsExpired { get; set; }
-
-    /// <summary>Optional British-spelling provider cancellation flag; absent values remain pending.</summary>
-    [JsonProperty("isCancelled")]
-    public bool? IsCancelled { get; set; }
-
-    /// <summary>Optional American-spelling provider cancellation flag; absent values remain pending.</summary>
-    [JsonProperty("isCanceled")]
-    public bool? IsCanceled { get; set; }
-
-    /// <summary>
-    /// Provider invoice amount in IRT/toman. Current responses keep this at the merchant base amount; legacy
-    /// <c>buyer</c> responses may include the fee here when payable fields are absent.
-    /// </summary>
-    [JsonProperty("amount")]
-    public long Amount { get; set; }
-
-    /// <summary>
-    /// Final card-transfer amount in IRT/toman after the applicable buyer fee and provider unique amount are added.
-    /// </summary>
-    [JsonProperty("payableAmount")]
-    public long? PayableAmount { get; set; }
-
-    /// <summary>
-    /// Non-negative provider-selected amount in IRT/toman added to make the card transfer uniquely identifiable.
-    /// </summary>
-    [JsonProperty("uniqueAmount")]
-    public long? UniqueAmount { get; set; }
-
-    /// <summary>Provider currency code; settlement accepts only case-insensitive <c>IRT</c> or <c>toman</c>.</summary>
-    [JsonProperty("currency")]
-    public string Currency { get; set; }
-
-    /// <summary>Provider-reported fee in Iranian toman.</summary>
-    [JsonProperty("fee")]
-    public long Fee { get; set; }
-
-    /// <summary>
-    /// Party paying the fee; settlement accepts <c>user</c>/<c>buyer</c> as buyer aliases or <c>owner</c>, each with
-    /// its matching amount equation.
-    /// </summary>
-    [JsonProperty("feePayer")]
-    public string FeePayer { get; set; }
-
-    /// <summary>Authoritative provider paid flag required for settlement.</summary>
-    [JsonProperty("isPaid")]
-    public bool IsPaid { get; set; }
-
-    /// <summary>Future/optional provider verification flag retained for audit but not used as a paid condition.</summary>
-    [JsonProperty("isVerified")]
-    public bool IsVerified { get; set; }
-
-    /// <summary>Return URL stored by UniquePay for the invoice.</summary>
-    [JsonProperty("redirectUrl")]
-    public string RedirectUrl { get; set; }
-}
-
-/// <summary>
-/// Sanitized UniquePay provider exception.
-/// </summary>
-/// <remarks>The bearer token and request headers are never retained on this exception.</remarks>
-public sealed class UniquePayApiException : Exception
-{
-    /// <summary>HTTP or provider result code; zero represents local transport/validation failure.</summary>
-    public int StatusCode { get; }
-
-    /// <summary>Provider response body retained for protected diagnostics and never shown verbatim to customers.</summary>
-    public string ResponseBody { get; }
-
-    /// <summary>
-    /// Creates an exception that contains only non-credential provider diagnostics.
-    /// </summary>
-    /// <param name="statusCode">HTTP/provider code, or zero for local validation and transport failures.</param>
-    /// <param name="responseBody">Provider response body; it must not contain request headers or bearer token.</param>
-    /// <param name="message">Safe local explanation.</param>
-    /// <param name="innerException">Optional underlying transport or JSON exception.</param>
-    public UniquePayApiException(
-        int statusCode,
-        string responseBody,
-        string message,
-        Exception innerException = null)
-        : base(message, innerException)
-    {
-        StatusCode = statusCode;
-        ResponseBody = responseBody;
-    }
+        => UniquePayGatewayClient.IsDefinitiveCreateFailure(exception);
 }
 
 /// <summary>
@@ -1778,8 +1304,7 @@ public sealed class UniquePaySettlementService
     /// <param name="payment">Payment proposed for wallet settlement.</param>
     /// <returns><c>true</c> for wallet charges and <c>false</c> for tenant orders.</returns>
     private static bool IsOwnedWalletCharge(UniquePayPaymentInfo payment)
-        => string.IsNullOrWhiteSpace(payment?.PaymentPurpose) ||
-           string.Equals(payment.PaymentPurpose, TenantBotPaymentPurposes.WalletCharge, StringComparison.OrdinalIgnoreCase);
+        => PaymentPurposePolicy.CanSettleAsWalletCharge(payment?.PaymentPurpose);
 
     /// <summary>HTML-encodes provider and audit values before Telegram delivery.</summary>
     /// <param name="value">Potentially null user/provider text.</param>

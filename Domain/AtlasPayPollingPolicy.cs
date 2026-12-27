@@ -1,3 +1,5 @@
+using Adminbot.Application.Payments;
+
 namespace Adminbot.Domain;
 
 /// <summary>Defines webhook-first AtlasPay automatic confirmation with bounded polling fallback.</summary>
@@ -19,5 +21,5 @@ public static class AtlasPayPollingPolicy
     /// <param name="nowUtc">Current UTC time supplied by the caller.</param>
     /// <returns>The first fallback poll time. Webhook delivery may reconcile the payment earlier.</returns>
     public static DateTime? GetInitialNextInquiryUtc(AppConfig configuration, DateTime nowUtc)
-        => nowUtc.AddSeconds(Math.Clamp(configuration?.AtlasPayReconciliationIntervalSeconds ?? 30, 10, 3600));
+        => AtlasPayWebhookPolicy.GetInitialNextInquiryUtc(configuration?.AtlasPayReconciliationIntervalSeconds ?? 30, nowUtc);
 }

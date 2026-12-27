@@ -4,6 +4,8 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using Adminbot.Domain.Logging;
+using Adminbot.Domain.Payments;
+using Adminbot.Infrastructure.Payments;
 using Adminbot.Utils;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
@@ -179,29 +181,22 @@ namespace Adminbot.Domain
     }
 
     /// <summary>
-    /// Minimal HooshPay API client used by wallet charges and tenant storefront purchases.
+    /// Host facade for HooshPay wallet charges and tenant storefront purchases, delegating HTTP work to <see cref="HooshPayGatewayClient"/>.
     /// </summary>
     /// <remarks>
-    /// The client sends <c>X-API-KEY</c>, always requests <c>fee_mode = buyer</c>, and stores raw request/response
-    /// data in the caller's payment row for auditability.
+    /// The adapter sends <c>X-API-KEY</c>, always requests <c>fee_mode = buyer</c>, validates <see cref="HooshPayAmountRules"/>
+    /// before any outbound network call, and never automatically retries invoice creation or verification POSTs.
     /// </remarks>
     public class HooshPay
     {
-        private static readonly JsonSerializerSettings RequestJsonSettings = new JsonSerializerSettings
-        {
-            NullValueHandling = NullValueHandling.Ignore,
-            Culture = CultureInfo.InvariantCulture
-        };
-
-        private readonly AppConfig _appConfig;
-        private readonly HttpClient _httpClient;
+        private readonly HooshPayGatewayClient _client;
 
         /// <summary>
-        /// Creates a HooshPay client with a default <see cref="HttpClient"/>.
+        /// Creates a HooshPay client with a non-redirecting <see cref="HttpClient"/>.
         /// </summary>
         /// <param name="configuration">Application configuration containing HooshPay API settings.</param>
         public HooshPay(IConfiguration configuration)
-            : this(configuration, new HttpClient())
+            : this(configuration, null)
         {
         }
 
@@ -209,12 +204,19 @@ namespace Adminbot.Domain
         /// Creates a HooshPay client with an injected HTTP client for runtime use or tests.
         /// </summary>
         /// <param name="configuration">Application configuration containing HooshPay API settings.</param>
-        /// <param name="httpClient">HTTP client used for HooshPay API calls.</param>
+        /// <param name="httpClient">Optional HTTP client used for HooshPay API calls.</param>
         public HooshPay(IConfiguration configuration, HttpClient httpClient)
         {
-            _appConfig = configuration.Get<AppConfig>() ?? new AppConfig();
-            _httpClient = httpClient;
-            _httpClient.BaseAddress ??= BuildBaseApiUri(_appConfig.HooshPayBaseUrl);
+            var appConfig = configuration.Get<AppConfig>() ?? new AppConfig();
+            var options = new HooshPayGatewayOptions(
+                appConfig.HooshPayApiKey,
+                appConfig.HooshPayBaseUrl,
+                appConfig.HooshPayIpnUrl,
+                appConfig.HooshPayReturnUrl);
+            _client = new HooshPayGatewayClient(
+                options,
+                httpClient,
+                () => TelegramUpdateLatencyScope.Current?.Measure(TelegramUpdateStage.ProviderRead));
         }
 
         /// <summary>
@@ -231,37 +233,14 @@ namespace Adminbot.Domain
         /// Thrown before request construction when <paramref name="amountToman"/> is outside HooshPay's inclusive
         /// 50,000 through 1,000,000 toman provider range.
         /// </exception>
-        /// <remarks>
-        /// Amount validation is intentionally repeated at this provider boundary. UI guards improve the customer
-        /// experience, while this method guarantees that a future caller or stale callback cannot send an unsupported
-        /// amount to HooshPay.
-        /// </remarks>
-        public async Task<HooshPayCreateInvoiceResponse> CreateInvoiceAsync(
+        public Task<HooshPayCreateInvoiceResponse> CreateInvoiceAsync(
             long amountToman,
             string orderId,
             string description,
             string callbackUrl = null,
             string returnUrl = null,
             CancellationToken cancellationToken = default)
-        {
-            HooshPayAmountPolicy.EnsureValid(amountToman);
-
-            var request = new HooshPayCreateInvoiceRequest
-            {
-                amount = amountToman,
-                fee_mode = HooshPayFeeModes.Buyer,
-                order_id = orderId,
-                description = description,
-                callback_url = string.IsNullOrWhiteSpace(callbackUrl) ? _appConfig.HooshPayIpnUrl : callbackUrl,
-                return_url = string.IsNullOrWhiteSpace(returnUrl) ? _appConfig.HooshPayReturnUrl : returnUrl
-            };
-
-            return await SendAsync<HooshPayCreateInvoiceResponse>(
-                HttpMethod.Post,
-                "invoices",
-                request,
-                cancellationToken);
-        }
+            => _client.CreateInvoiceAsync(amountToman, orderId, description, callbackUrl, returnUrl, cancellationToken);
 
         /// <summary>
         /// Reads the latest invoice state from HooshPay.
@@ -269,16 +248,10 @@ namespace Adminbot.Domain
         /// <param name="invoiceUid">HooshPay invoice uid.</param>
         /// <param name="cancellationToken">Cancellation token for the HTTP call.</param>
         /// <returns>Invoice response with the current gateway data.</returns>
-        public async Task<HooshPayInvoiceResponse> GetInvoiceAsync(
+        public Task<HooshPayInvoiceResponse> GetInvoiceAsync(
             string invoiceUid,
             CancellationToken cancellationToken = default)
-        {
-            return await SendAsync<HooshPayInvoiceResponse>(
-                HttpMethod.Get,
-                $"invoices/{Uri.EscapeDataString(invoiceUid)}",
-                null,
-                cancellationToken);
-        }
+            => _client.GetInvoiceAsync(invoiceUid, cancellationToken);
 
         /// <summary>
         /// Verifies an invoice and asks HooshPay whether the payment is paid.
@@ -286,90 +259,10 @@ namespace Adminbot.Domain
         /// <param name="invoiceUid">HooshPay invoice uid.</param>
         /// <param name="cancellationToken">Cancellation token for the HTTP call.</param>
         /// <returns>Verification response including the boolean paid flag and invoice data.</returns>
-        public async Task<HooshPayVerifyResponse> VerifyInvoiceAsync(
+        public Task<HooshPayVerifyResponse> VerifyInvoiceAsync(
             string invoiceUid,
             CancellationToken cancellationToken = default)
-        {
-            return await SendAsync<HooshPayVerifyResponse>(
-                HttpMethod.Post,
-                $"invoices/{Uri.EscapeDataString(invoiceUid)}/verify",
-                null,
-                cancellationToken);
-        }
-
-        /// <summary>
-        /// Sends a JSON request to the HooshPay API and deserializes the response.
-        /// </summary>
-        /// <typeparam name="T">Expected response DTO type.</typeparam>
-        /// <param name="method">HTTP method.</param>
-        /// <param name="relativeUrl">API path relative to <c>/api/v1/</c>.</param>
-        /// <param name="body">Optional JSON request body.</param>
-        /// <param name="cancellationToken">Cancellation token for the HTTP call.</param>
-        /// <returns>Deserialized HooshPay response.</returns>
-        /// <exception cref="InvalidOperationException">Thrown when the API key is missing.</exception>
-        /// <exception cref="HooshPayApiException">Thrown when HooshPay returns an error or empty response.</exception>
-        /// <remarks>The logical awaited provider request and parsing are attributed to payment_gateway. Existing financial proof, invoice settlement, request body, timeout, and retry behavior remain unchanged; diagnostics never retain URL, credentials, or response content.</remarks>
-        private async Task<T> SendAsync<T>(
-            HttpMethod method,
-            string relativeUrl,
-            object body,
-            CancellationToken cancellationToken)
-        {
-            using var latency = TelegramUpdateLatencyScope.Current?.Measure(TelegramUpdateStage.ProviderRead) ?? default;
-            if (string.IsNullOrWhiteSpace(_appConfig.HooshPayApiKey))
-                throw new InvalidOperationException("HooshPay API key is not configured.");
-
-            var requestJson = body == null ? null : JsonConvert.SerializeObject(body, RequestJsonSettings);
-            var requestUri = new Uri(_httpClient.BaseAddress, relativeUrl);
-
-            Console.WriteLine($"[HooshPay] -> {method} {requestUri}");
-            if (!string.IsNullOrWhiteSpace(requestJson))
-                Console.WriteLine($"[HooshPay] request body: {requestJson}");
-
-            using var request = new HttpRequestMessage(method, relativeUrl);
-            request.Headers.TryAddWithoutValidation("X-API-KEY", _appConfig.HooshPayApiKey);
-            if (!string.IsNullOrWhiteSpace(requestJson))
-                request.Content = new StringContent(requestJson, Encoding.UTF8, "application/json");
-
-            using var response = await _httpClient.SendAsync(request, cancellationToken);
-            var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
-
-            Console.WriteLine($"[HooshPay] <- {(int)response.StatusCode} {response.ReasonPhrase}");
-            Console.WriteLine($"[HooshPay] response body: {responseBody}");
-
-            if (!response.IsSuccessStatusCode)
-                throw new HooshPayApiException(
-                    method.ToString(),
-                    requestUri.ToString(),
-                    (int)response.StatusCode,
-                    responseBody,
-                    requestJson);
-
-            var result = JsonConvert.DeserializeObject<T>(responseBody);
-            if (result == null)
-                throw new HooshPayApiException(
-                    method.ToString(),
-                    requestUri.ToString(),
-                    (int)response.StatusCode,
-                    "HooshPay returned an empty response.",
-                    requestJson);
-
-            return result;
-        }
-
-        /// <summary>
-        /// Normalizes the configured HooshPay base URL into the API root URI.
-        /// </summary>
-        /// <param name="baseUrl">Configured root URL; empty values use the official HooshPay host.</param>
-        /// <returns>Absolute URI ending in <c>/api/v1/</c>.</returns>
-        private static Uri BuildBaseApiUri(string baseUrl)
-        {
-            var root = string.IsNullOrWhiteSpace(baseUrl)
-                ? "https://pay.hooshnet.com"
-                : baseUrl.TrimEnd('/');
-
-            return new Uri(root + "/api/v1/");
-        }
+            => _client.VerifyInvoiceAsync(invoiceUid, cancellationToken);
     }
 
     /// <summary>
@@ -389,6 +282,19 @@ namespace Adminbot.Domain
         /// observe the same unpaid row and create duplicate balance or ledger mutations.
         /// </remarks>
         private static readonly AsyncKeyedGate WalletSettlementGate = new();
+
+        /// <summary>
+        /// Acquires the per-invoice synchronization lease shared between wallet settlement and signed IPN persistence.
+        /// </summary>
+        /// <param name="paymentId">Internal <see cref="HooshPayPaymentInfo.Id"/> database identifier.</param>
+        /// <param name="cancellationToken">Cancellation token while waiting for an in-flight writer on the same invoice.</param>
+        /// <returns>An exclusive disposable lease; callers must release it before invoking settlement methods to avoid re-entry.</returns>
+        /// <remarks>
+        /// Prevents a concurrent HooshPay IPN save from advancing the SQLite row version between a provisional
+        /// approval's wallet credit and its payment-row commit.
+        /// </remarks>
+        internal static Task<IDisposable> EnterPaymentGateAsync(int paymentId, CancellationToken cancellationToken = default) =>
+            WalletSettlementGate.EnterAsync(paymentId.ToString(CultureInfo.InvariantCulture), cancellationToken);
         private readonly UserDbContextFactory _userDbContextFactory;
         private readonly CredentialsStore _credentialsDbContext;
         private readonly BotClientProvider _botClientProvider;
@@ -903,13 +809,7 @@ namespace Adminbot.Domain
         /// Legacy pre-tenant rows have a null purpose and must remain compatible with normal wallet settlement.
         /// </remarks>
         private static bool IsWalletChargePayment(HooshPayPaymentInfo payment)
-        {
-            return string.IsNullOrWhiteSpace(payment?.PaymentPurpose) ||
-                   string.Equals(
-                       payment.PaymentPurpose,
-                       TenantBotPaymentPurposes.WalletCharge,
-                       StringComparison.OrdinalIgnoreCase);
-        }
+            => PaymentPurposePolicy.CanSettleAsWalletCharge(payment?.PaymentPurpose);
 
         /// <summary>
         /// Encodes text before inserting it into Telegram HTML messages.
@@ -934,231 +834,6 @@ namespace Adminbot.Domain
                 Config = bot,
                 Client = _botClientProvider.GetClient(bot?.Id)
             };
-        }
-    }
-
-    /// <summary>
-    /// HooshPay fee policy values accepted by the invoice API.
-    /// </summary>
-    public static class HooshPayFeeModes
-    {
-        public const string Seller = "seller";
-        public const string Buyer = "buyer";
-        public const string Split = "split";
-    }
-
-    /// <summary>
-    /// HooshPay status values used by invoice responses and IPN payloads.
-    /// </summary>
-    public static class HooshPayStatuses
-    {
-        public const string Pending = "pending";
-        public const string Paid = "paid";
-        public const string Expired = "expired";
-        public const string Cancelled = "cancelled";
-        public const string Failed = "failed";
-
-        /// <summary>
-        /// Checks whether a HooshPay status represents a successfully paid invoice.
-        /// </summary>
-        /// <param name="status">Gateway status string.</param>
-        /// <returns><c>true</c> only for <c>paid</c>.</returns>
-        public static bool IsPaid(string status)
-        {
-            return string.Equals(status, Paid, StringComparison.OrdinalIgnoreCase);
-        }
-
-        /// <summary>
-        /// Checks whether a HooshPay status is a terminal non-paid state.
-        /// </summary>
-        /// <param name="status">Gateway status string.</param>
-        /// <returns><c>true</c> for expired, cancelled, or failed invoices.</returns>
-        public static bool IsFinalFailure(string status)
-        {
-            return string.Equals(status, Expired, StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(status, Cancelled, StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(status, Failed, StringComparison.OrdinalIgnoreCase);
-        }
-    }
-
-    /// <summary>
-    /// Verifies HooshPay webhook signatures by sorting JSON keys and applying HMAC-SHA256.
-    /// </summary>
-    public static class HooshPaySignature
-    {
-        /// <summary>
-        /// Validates the <c>X-HooshPay-Signature</c> header for an IPN body.
-        /// </summary>
-        /// <param name="requestBody">Raw JSON body received by the controller.</param>
-        /// <param name="receivedSignature">Signature header sent by HooshPay.</param>
-        /// <param name="secret">Configured HooshPay IPN secret key.</param>
-        /// <returns><c>true</c> when the computed signature matches using fixed-time comparison.</returns>
-        public static bool Verify(string requestBody, string receivedSignature, string secret)
-        {
-            if (string.IsNullOrWhiteSpace(requestBody) ||
-                string.IsNullOrWhiteSpace(receivedSignature) ||
-                string.IsNullOrWhiteSpace(secret))
-            {
-                return false;
-            }
-
-            var sortedJson = JsonConvert.SerializeObject(SortToken(JToken.Parse(requestBody)), Formatting.None);
-            using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret.Trim()));
-            var hash = hmac.ComputeHash(Encoding.UTF8.GetBytes(sortedJson));
-            var computed = Convert.ToHexString(hash).ToLowerInvariant();
-            var received = receivedSignature.Trim().ToLowerInvariant();
-
-            var computedBytes = Encoding.UTF8.GetBytes(computed);
-            var receivedBytes = Encoding.UTF8.GetBytes(received);
-
-            return computedBytes.Length == receivedBytes.Length &&
-                   CryptographicOperations.FixedTimeEquals(computedBytes, receivedBytes);
-        }
-
-        /// <summary>
-        /// Recursively sorts JSON object keys so signature calculation is stable.
-        /// </summary>
-        /// <param name="token">JSON token to sort.</param>
-        /// <returns>Sorted clone of the supplied token.</returns>
-        private static JToken SortToken(JToken token)
-        {
-            if (token is JObject obj)
-            {
-                var sorted = new JObject();
-                foreach (var property in obj.Properties().OrderBy(p => p.Name, StringComparer.Ordinal))
-                    sorted.Add(property.Name, SortToken(property.Value));
-
-                return sorted;
-            }
-
-            if (token is JArray array)
-                return new JArray(array.Select(SortToken));
-
-            return token.DeepClone();
-        }
-    }
-
-    /// <summary>
-    /// Request DTO for <c>POST /api/v1/invoices</c>.
-    /// </summary>
-    public class HooshPayCreateInvoiceRequest
-    {
-        public long amount { get; set; }
-        public string fee_mode { get; set; }
-        public string description { get; set; }
-        public string order_id { get; set; }
-        public string callback_url { get; set; }
-        public string return_url { get; set; }
-    }
-
-    /// <summary>
-    /// Response DTO returned after creating a HooshPay invoice.
-    /// </summary>
-    public class HooshPayCreateInvoiceResponse
-    {
-        public bool success { get; set; }
-        public HooshPayInvoiceData data { get; set; }
-    }
-
-    /// <summary>
-    /// Response DTO returned when reading an existing HooshPay invoice.
-    /// </summary>
-    public class HooshPayInvoiceResponse
-    {
-        public bool success { get; set; }
-        public HooshPayInvoiceData data { get; set; }
-    }
-
-    /// <summary>
-    /// Response DTO returned by HooshPay invoice verification.
-    /// </summary>
-    public class HooshPayVerifyResponse
-    {
-        public bool success { get; set; }
-        public bool paid { get; set; }
-        public string status { get; set; }
-        public HooshPayInvoiceData data { get; set; }
-    }
-
-    /// <summary>
-    /// Shared invoice data payload returned by HooshPay create, get, verify, and IPN operations.
-    /// </summary>
-    public class HooshPayInvoiceData
-    {
-        public string uid { get; set; }
-        public long amount { get; set; }
-        public string fee_mode { get; set; }
-        public decimal fee_percent { get; set; }
-        public long fee_amount { get; set; }
-        public long payable_amount { get; set; }
-        public long merchant_credit { get; set; }
-        public string status { get; set; }
-        public string payment_url { get; set; }
-        public DateTime? expires_at { get; set; }
-        public string tracking_code { get; set; }
-        public DateTime? paid_at { get; set; }
-
-        [JsonExtensionData]
-        public IDictionary<string, JToken> Data { get; set; }
-    }
-
-    /// <summary>
-    /// Webhook payload sent by HooshPay to the <c>/hooshpay-ipn</c> endpoint.
-    /// </summary>
-    public class HooshPayIpn
-    {
-        public string @event { get; set; }
-        public string invoice { get; set; }
-        public string order_id { get; set; }
-        public string status { get; set; }
-        public long amount { get; set; }
-        public long payable_amount { get; set; }
-        public long merchant_credit { get; set; }
-        public long fee_amount { get; set; }
-        public string fee_mode { get; set; }
-        public string tracking_code { get; set; }
-        public DateTime? paid_at { get; set; }
-
-        [JsonExtensionData]
-        public IDictionary<string, JToken> Data { get; set; }
-    }
-
-    /// <summary>
-    /// Exception thrown when HooshPay returns an unsuccessful or unusable API response.
-    /// </summary>
-    public class HooshPayApiException : Exception
-    {
-        public string RequestMethod { get; }
-        public string RequestUri { get; }
-        public int StatusCode { get; }
-        public string ResponseBody { get; }
-        public string RequestBody { get; }
-
-        /// <summary>
-        /// Creates an exception that preserves the request and response details needed for diagnostics.
-        /// </summary>
-        /// <param name="requestMethod">HTTP method used for the failed request.</param>
-        /// <param name="requestUri">Absolute request URL.</param>
-        /// <param name="statusCode">HTTP status code returned by HooshPay.</param>
-        /// <param name="responseBody">Raw response body returned by HooshPay.</param>
-        /// <param name="requestBody">Optional raw request body sent to HooshPay.</param>
-        public HooshPayApiException(string requestMethod, string requestUri, int statusCode, string responseBody, string requestBody = null)
-            : base($"HooshPay API request failed with status {statusCode} for {requestMethod} {requestUri}: {responseBody}")
-        {
-            RequestMethod = requestMethod;
-            RequestUri = requestUri;
-            StatusCode = statusCode;
-            ResponseBody = responseBody;
-            RequestBody = requestBody;
-        }
-
-        /// <summary>
-        /// Returns a diagnostic string that includes HTTP metadata and the raw HooshPay payloads.
-        /// </summary>
-        /// <returns>Detailed exception text.</returns>
-        public override string ToString()
-        {
-            return $"{base.ToString()}\nRequestMethod: {RequestMethod}\nRequestUri: {RequestUri}\nStatusCode: {StatusCode}\nRequestBody: {RequestBody}\nResponseBody: {ResponseBody}";
         }
     }
 }

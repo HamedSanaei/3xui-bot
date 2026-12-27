@@ -215,12 +215,21 @@ public partial class TenantBotService
         if (order.IsFulfilled) return NowPaymentsSettlementResult.AlreadyAdded(order.OwnerBalanceAfter ?? 0);
         var response = await _hooshPay.VerifyInvoiceAsync(payment.InvoiceUid, token);
         var data = response?.data;
-        if (data == null || response.success != true || data.uid != payment.InvoiceUid || data.amount != payment.AmountToman ||
-            !string.Equals(data.fee_mode, payment.FeeMode, StringComparison.OrdinalIgnoreCase) ||
-            data.payable_amount != payment.PayableAmountToman || data.merchant_credit != payment.MerchantCreditToman ||
-            data.fee_amount != payment.FeeAmountToman || data.fee_percent != payment.FeePercent)
-            return NowPaymentsSettlementResult.InvalidAmount();
-        if (!response.paid || !HooshPayStatuses.IsPaid(data.status)) return NowPaymentsSettlementResult.ProviderNotPaid();
+        var verification = data == null
+            ? Adminbot.Domain.Payments.PaymentVerificationResult.Rejected("provider_response_invalid")
+            : Adminbot.Domain.Payments.HooshPayVerificationPolicy.VerifyEvidence(
+                payment.OrderId, payment.InvoiceUid, payment.AmountToman, payment.FeeMode,
+                payment.PayableAmountToman, payment.MerchantCreditToman, payment.FeeAmountToman, payment.FeePercent,
+                providerSuccess: response.success == true,
+                actualOrderId: payment.OrderId, actualInvoiceUid: data.uid, actualAmountToman: data.amount,
+                actualFeeMode: data.fee_mode, actualPayableAmountToman: data.payable_amount,
+                actualMerchantCreditToman: data.merchant_credit, actualFeeAmountToman: data.fee_amount,
+                actualFeePercent: data.fee_percent, actualStatus: data.status,
+                explicitPaidFlag: response.paid, requireStrictStoredFeeContract: true);
+        if (!verification.IsVerified)
+            return string.Equals(verification.ErrorCode, "provider_not_paid", StringComparison.Ordinal)
+                ? NowPaymentsSettlementResult.ProviderNotPaid()
+                : NowPaymentsSettlementResult.InvalidAmount();
         payment.Apply(data);
         payment.PaidAtUtc ??= DateTime.UtcNow;
         await _workflow.SaveAsync(token);
@@ -291,12 +300,18 @@ public partial class TenantBotService
             (!string.IsNullOrWhiteSpace(payment.PaymentId) && payment.PaymentId != data.PaymentId)) return NowPaymentsSettlementResult.NotFound();
         if (order.IsFulfilled) return NowPaymentsSettlementResult.AlreadyAdded(order.OwnerBalanceAfter ?? 0);
         var remote = await REFRESHTENANTNOWPAYMENTSSTATUSASYNC(payment, data, token);
-        if (remote == null || remote.order_id != order.OrderId || remote.invoice_id != payment.InvoiceId ||
-            string.IsNullOrWhiteSpace(remote.payment_id) || (!string.IsNullOrWhiteSpace(payment.PaymentId) && remote.payment_id != payment.PaymentId) ||
-            remote.price_amount != data.PriceAmount || !string.Equals(remote.price_currency, data.PriceCurrency, StringComparison.OrdinalIgnoreCase))
+        if (remote == null || string.IsNullOrWhiteSpace(remote.payment_id) ||
+            string.IsNullOrWhiteSpace(remote.order_id) || string.IsNullOrWhiteSpace(remote.invoice_id) ||
+            remote.price_amount <= 0 || string.IsNullOrWhiteSpace(remote.price_currency))
             return NowPaymentsSettlementResult.InvalidAmount();
-        if (!NowPaymentsStatuses.IsPaid(remote.payment_status) || remote.pay_amount <= 0 || remote.actually_paid < remote.pay_amount)
-            return NowPaymentsSettlementResult.ProviderNotPaid();
+        var verification = Adminbot.Domain.Payments.NowPaymentsVerificationPolicy.VerifyEvidence(
+            order.OrderId, payment.InvoiceId, payment.PaymentId, data.PriceAmount, data.PriceCurrency,
+            remote.order_id, remote.invoice_id, remote.payment_id, remote.price_amount, remote.price_currency,
+            remote.payment_status, remote.pay_amount, remote.actually_paid, requireFullCryptoTransfer: true);
+        if (!verification.IsVerified)
+            return string.Equals(verification.ErrorCode, "provider_not_paid", StringComparison.Ordinal)
+                ? NowPaymentsSettlementResult.ProviderNotPaid()
+                : NowPaymentsSettlementResult.InvalidAmount();
         data.Apply(remote);
         payment.SetNowPaymentsData(data);
         payment.PaidAtUtc ??= DateTime.UtcNow;

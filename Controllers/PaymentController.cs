@@ -1,6 +1,8 @@
 using System.Text;
+using Adminbot.Application.Payments;
 using Adminbot.Domain;
 using Adminbot.Domain.Logging;
+using Adminbot.Domain.Payments;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Newtonsoft.Json;
@@ -12,8 +14,9 @@ using Newtonsoft.Json;
 /// NOWPayments is used for crypto wallet charges. HooshPay and UniquePay are used for rial wallet charges and tenant
 /// storefront orders. Tetraminator and UniquePay callbacks are unsigned triggers and are always verified through
 /// provider inquiry.
-/// Tenant HooshPay rows are detected by <see cref="HooshPayPaymentInfo.PaymentPurpose"/> and are fulfilled by
-/// <see cref="TenantBotService.ApplyPaidTenantOrderAsync"/> instead of the wallet settlement path.
+/// Tenant HooshPay, Tetraminator, and NOWPayments rows are detected by <c>PaymentPurpose</c> via
+/// <see cref="PaymentRoutingPolicy"/> and are fulfilled through <see cref="ITenantGatewayOrderFulfiller"/>
+/// instead of the wallet settlement path.
 /// </remarks>
 [ApiController]
 [Route("nowpayments-ipn")]
@@ -34,7 +37,7 @@ public class PaymentController : ControllerBase
     private readonly TetraminatorSettlementService _tetraminatorSettlementService;
     private readonly UniquePayReconciliationHostedService _uniquePayReconciliation;
     private readonly AtlasPayReconciliationHostedService _atlasPayReconciliation;
-    private readonly TenantBotService _tenantBotService;
+    private readonly ITenantGatewayOrderFulfiller _tenantOrderFulfiller;
     private readonly ILogger<PaymentController> _logger;
 
     /// <summary>
@@ -55,7 +58,7 @@ public class PaymentController : ControllerBase
     /// Shared AtlasPay polling coordinator. Signed webhooks only enqueue a fast reconciliation hint here; the callback
     /// body never directly credits a wallet or fulfills a tenant order.
     /// </param>
-    /// <param name="tenantBotService">Tenant storefront fulfillment service for direct HooshPay orders.</param>
+    /// <param name="tenantOrderFulfiller">Narrow tenant fulfillment seam decoupled from Telegram menu handlers.</param>
     /// <param name="logger">Controller logger.</param>
     public PaymentController(
         UserDbContextFactory userDbContextFactory,
@@ -66,7 +69,7 @@ public class PaymentController : ControllerBase
         TetraminatorSettlementService tetraminatorSettlementService,
         UniquePayReconciliationHostedService uniquePayReconciliation,
         AtlasPayReconciliationHostedService atlasPayReconciliation,
-        TenantBotService tenantBotService,
+        ITenantGatewayOrderFulfiller tenantOrderFulfiller,
         ILogger<PaymentController> logger)
     {
         _userDbContextFactory = userDbContextFactory ?? throw new ArgumentNullException(nameof(userDbContextFactory));
@@ -77,18 +80,19 @@ public class PaymentController : ControllerBase
         _tetraminatorSettlementService = tetraminatorSettlementService;
         _uniquePayReconciliation = uniquePayReconciliation;
         _atlasPayReconciliation = atlasPayReconciliation;
-        _tenantBotService = tenantBotService;
+        _tenantOrderFulfiller = tenantOrderFulfiller;
         _logger = logger;
     }
 
     /// <summary>
     /// Receives Tetraminator's unsigned GET callback and settles only after an authoritative provider inquiry.
     /// </summary>
-    /// <param name="orderId">Unique local order id embedded in the invoice-specific callback URL.</param>
+    /// <param name="orderId">Canonical <c>order_id</c> lookup hint embedded in the invoice-specific callback URL.</param>
     /// <param name="cancellationToken">Cancellation token for users.db, provider inquiry, and settlement.</param>
+    /// <param name="legacyOrderId">Optional in-flight <c>orderId</c> lookup hint preserved for historical tenant wallet invoices.</param>
     /// <returns>
-    /// HTTP 200 for verified or already-settled payments, 202 while the provider is not paid, 404 for an unknown local
-    /// order, 409 for identity/amount mismatch, or 503 for a transient provider failure.
+    /// HTTP 200 for verified or already-settled payments, 202 while the provider is not paid, 400 for missing/conflicting
+    /// order hints, 404 for an unknown local order, 409 for identity/amount/purpose mismatch, or 503 for a transient provider failure.
     /// </returns>
     /// <remarks>
     /// The callback itself contains no trusted payment data. Global gateway disablement does not block this endpoint,
@@ -97,61 +101,102 @@ public class PaymentController : ControllerBase
     [HttpGet("/tetraminator-callback")]
     public async Task<IActionResult> ReceiveTetraminator(
         [FromQuery(Name = "order_id")] string orderId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken = default,
+        [FromQuery(Name = "orderId")] string legacyOrderId = null)
     {
         var _workflow = new UserWorkflowStore(_userDbContextFactory);
-        if (string.IsNullOrWhiteSpace(orderId))
-            return BadRequest(new { status = false, message = "order_id is required" });
+        if (!TetraminatorCallbackLookup.TryResolveOrderId(orderId, legacyOrderId, out var resolvedOrderId, out var lookupError))
+            return BadRequest(new { status = false, message = lookupError == "conflicting_order_id" ? "conflicting order_id parameters" : "order_id is required" });
 
-        using var callbackLease = await TetraminatorCallbackLock.EnterAsync(orderId, cancellationToken);
+        using var callbackLease = await TetraminatorCallbackLock.EnterAsync(resolvedOrderId, cancellationToken);
         try
         {
             var payment = await _workflow.ReadAsync(async db => await db.TetraminatorPaymentInfos.FirstOrDefaultAsync(
-                x => x.OrderId == orderId,
+                x => x.OrderId == resolvedOrderId,
                 cancellationToken));
             if (payment == null)
                 return NotFound(new { status = false, message = "payment not found" });
 
-            payment.CallbackReceived = true;
-            payment.CallbackReceivedAtUtc ??= DateTime.UtcNow;
+            var paymentId = payment.Id;
+            var payId = payment.PayId;
             try
             {
-                var inquiry = await _tetraminator.InquiryAsync(payment.PayId, cancellationToken);
-                payment.RawResponseJson = JsonConvert.SerializeObject(inquiry);
-                payment.Apply(inquiry);
-                var verified = TetraminatorPaymentVerifier.IsVerifiedPaid(payment, inquiry, out var errorCode);
-                payment.ErrorCode = errorCode;
-                payment.ErrorMessage = verified ? null : errorCode;
+                // Execute the read-only provider inquiry outside the per-payment write gate so network I/O never blocks settlement commits.
+                var inquiry = await _tetraminator.InquiryAsync(payId, cancellationToken);
+                bool verified;
+                string errorCode;
+                string providerStatus;
+                long expectedAmount;
+                PaymentSettlementTarget target;
+
+                using (await TetraminatorSettlementService.EnterPaymentGateAsync(paymentId, cancellationToken))
+                {
+                    var updateStore = new UserWorkflowStore(_userDbContextFactory);
+                    payment = await updateStore.ReadAsync(async db => await db.TetraminatorPaymentInfos.SingleAsync(x => x.Id == paymentId, cancellationToken));
+                    payment.CallbackReceived = true;
+                    payment.CallbackReceivedAtUtc ??= DateTime.UtcNow;
+                    payment.RawResponseJson = JsonConvert.SerializeObject(inquiry);
+                    payment.Apply(inquiry);
+                    verified = TetraminatorPaymentVerifier.IsVerifiedPaid(payment, inquiry, out errorCode);
+                    payment.ErrorCode = errorCode;
+                    payment.ErrorMessage = verified ? null : errorCode;
+                    providerStatus = payment.PaymentStatus;
+                    expectedAmount = payment.AmountToman;
+                    if (!verified)
+                    {
+                        await updateStore.SaveAsync(cancellationToken);
+                    }
+                    else
+                    {
+                        payment.PaymentStatus = TetraminatorStatuses.Paid;
+                        payment.PaidAtUtc ??= DateTime.UtcNow;
+                        await updateStore.SaveAsync(cancellationToken);
+                    }
+
+                    target = PaymentRoutingPolicy.ResolveSettlementTarget(payment.PaymentPurpose, payment.TenantBotOrderId.HasValue);
+                }
+
                 if (!verified)
                 {
-                    await _workflow.SaveAsync(cancellationToken);
                     if (string.Equals(errorCode, "provider_not_paid", StringComparison.Ordinal))
-                        return Accepted(new { status = true, settled = false, providerStatus = payment.PaymentStatus });
+                        return Accepted(new { status = true, settled = false, providerStatus });
 
                     _logger.LogCritical(
                         "Tetraminator callback verification mismatch. paymentId={PaymentId}, orderId={OrderId}, errorCode={ErrorCode}, expectedAmount={ExpectedAmount}, actualAmount={ActualAmount}",
                         payment.Id,
                         payment.OrderId,
                         errorCode,
-                        payment.AmountToman,
+                        expectedAmount,
                         inquiry?.Amount);
                     return Conflict(new { status = false, settled = false, error = errorCode });
                 }
 
-                payment.PaymentStatus = TetraminatorStatuses.Paid;
-                payment.PaidAtUtc ??= DateTime.UtcNow;
-                await _workflow.SaveAsync(cancellationToken);
-                var settlement = string.Equals(payment.PaymentPurpose, TenantBotPaymentPurposes.TenantOrder, StringComparison.OrdinalIgnoreCase)
-                    ? await _tenantBotService.ApplyPaidTenantOrderAsync(payment, "tetraminator-callback", cancellationToken)
+                if (target == PaymentSettlementTarget.Rejected)
+                {
+                    _logger.LogCritical(
+                        "Tetraminator callback purpose/order linkage rejected. paymentId={PaymentId}, orderId={OrderId}, purpose={Purpose}",
+                        payment.Id, payment.OrderId, payment.PaymentPurpose);
+                    return Conflict(new { status = false, settled = false, error = "payment_purpose_mismatch" });
+                }
+
+                var settlement = target == PaymentSettlementTarget.TenantDirectOrder
+                    ? await _tenantOrderFulfiller.ApplyPaidTenantOrderAsync(payment, "tetraminator-callback", cancellationToken)
                     : await _tetraminatorSettlementService.ApplyOfficialPaymentAsync(payment, "callback", cancellationToken: cancellationToken);
                 return Ok(new { status = true, settled = true, result = settlement.Status.ToString() });
             }
             catch (Exception ex) when (ex is TetraminatorApiException or HttpRequestException or OperationCanceledException)
             {
-                payment.ErrorCode = "provider_inquiry_failed";
-                payment.ErrorMessage = ex.Message;
-                payment.UpdatedAtUtc = DateTime.UtcNow;
-                await _workflow.SaveAsync(CancellationToken.None);
+                using (await TetraminatorSettlementService.EnterPaymentGateAsync(paymentId, CancellationToken.None))
+                {
+                    var errorStore = new UserWorkflowStore(_userDbContextFactory);
+                    payment = await errorStore.ReadAsync(async db => await db.TetraminatorPaymentInfos.SingleAsync(x => x.Id == paymentId, CancellationToken.None));
+                    payment.CallbackReceived = true;
+                    payment.CallbackReceivedAtUtc ??= DateTime.UtcNow;
+                    payment.ErrorCode = "provider_inquiry_failed";
+                    payment.ErrorMessage = ex.Message;
+                    payment.UpdatedAtUtc = DateTime.UtcNow;
+                    await errorStore.SaveAsync(CancellationToken.None);
+                }
                 _logger.LogWarning(ex, "Tetraminator callback inquiry failed. paymentId={PaymentId}, orderId={OrderId}", payment.Id, payment.OrderId);
                 return StatusCode(StatusCodes.Status503ServiceUnavailable, new { status = false, message = "provider inquiry unavailable" });
             }
@@ -330,8 +375,13 @@ public class PaymentController : ControllerBase
         if (payment == null)
             return NotFound(new { status = false, message = "payment not found" });
 
-        if (!string.Equals(payment.MerchantOrderRef, payload.MerchantOrderRef, StringComparison.Ordinal) ||
-            !payment.TotalAmountToman.HasValue || payment.TotalAmountToman.Value != payload.TotalAmountToman)
+        if (!AtlasPayWebhookPolicy.MatchesSavedOrder(
+                payment.ProviderOrderId,
+                payment.MerchantOrderRef,
+                payment.TotalAmountToman,
+                payload.OrderId,
+                payload.MerchantOrderRef,
+                payload.TotalAmountToman))
         {
             _logger.LogCritical(
                 "AtlasPay webhook identity mismatch. paymentId={PaymentId}, providerOrderId={ProviderOrderId}",
@@ -515,10 +565,50 @@ public class PaymentController : ControllerBase
                 return NotFound(new { message = "Payment was not found." });
             }
 
-            payment = await _workflow.ReadAsync(async db => await db.SwapinoPaymentInfos.SingleAsync(x => x.Id == payment.Id, cancellationToken));
-            ApplyIpnToPayment(payment, ipn);
-            payment.RawIpnJson = body;
-            await _workflow.SaveAsync(cancellationToken);
+            PaymentVerificationResult nowVerification;
+            var paymentId = payment.Id;
+            // Serialize IPN row mutations with concurrent partial/finished wallet settlement on the same invoice id.
+            using (await NowPaymentsSettlementService.EnterPaymentGateAsync(paymentId, cancellationToken))
+            {
+                var updateStore = new UserWorkflowStore(_userDbContextFactory);
+                payment = await updateStore.ReadAsync(async db => await db.SwapinoPaymentInfos.SingleAsync(x => x.Id == paymentId, cancellationToken));
+                // Verify signed IPN identity, quote currency, and quote amount before updating or settling the saved row.
+                nowVerification = NowPaymentsVerificationPolicy.VerifyEvidence(
+                    payment.OrderId,
+                    payment.InvoiceId,
+                    payment.PaymentId,
+                    payment.BaseAmount,
+                    payment.BaseCurrency,
+                    ipn.order_id,
+                    ipn.invoice_id,
+                    ipn.payment_id,
+                    ipn.price_amount,
+                    ipn.price_currency,
+                    ipn.payment_status);
+                if (!nowVerification.IsVerified &&
+                    !string.Equals(nowVerification.ErrorCode, "provider_not_paid", StringComparison.Ordinal))
+                {
+                    payment.ErrorCode = nowVerification.ErrorCode;
+                    payment.ErrorMessage = nowVerification.ErrorCode;
+                    payment.UpdatedAtUtc = DateTime.UtcNow;
+                    await updateStore.SaveAsync(cancellationToken);
+                }
+                else
+                {
+                    ApplyIpnToPayment(payment, ipn);
+                    payment.RawIpnJson = body;
+                    await updateStore.SaveAsync(cancellationToken);
+                }
+            }
+
+            if (!nowVerification.IsVerified &&
+                !string.Equals(nowVerification.ErrorCode, "provider_not_paid", StringComparison.Ordinal))
+            {
+                _logger.LogCritical(
+                    "NOWPayments IPN verification mismatch. paymentId={PaymentId}, orderId={OrderId}, errorCode={ErrorCode}",
+                    payment.Id, payment.OrderId, nowVerification.ErrorCode);
+                return Conflict(new { message = "NOWPayments IPN mismatch.", error = nowVerification.ErrorCode });
+            }
             LogIpnResult(
                 requestId,
                 stage: "payment-updated",
@@ -529,7 +619,7 @@ public class PaymentController : ControllerBase
                 body: body,
                 signatureIsValid: true);
 
-            if (!NowPaymentsStatuses.IsPaid(ipn.payment_status))
+            if (!nowVerification.IsVerified)
             {
                 LogIpnResult(
                     requestId,
@@ -548,11 +638,23 @@ public class PaymentController : ControllerBase
                 });
             }
 
-            var settlement = string.Equals(payment.PaymentPurpose, TenantBotPaymentPurposes.TenantOrder, StringComparison.OrdinalIgnoreCase)
-                ? await _tenantBotService.ApplyPaidTenantOrderAsync(
+            var target = PaymentRoutingPolicy.ResolveSettlementTarget(
+                payment.PaymentPurpose,
+                payment.TenantBotOrderId.HasValue,
+                allowBlankLegacyWalletCharge: false);
+            if (target == PaymentSettlementTarget.Rejected)
+            {
+                _logger.LogCritical(
+                    "NOWPayments IPN purpose/order linkage rejected. paymentId={PaymentId}, orderId={OrderId}, purpose={Purpose}",
+                    payment.Id, payment.OrderId, payment.PaymentPurpose);
+                return Conflict(new { message = "NOWPayments payment purpose mismatch.", error = "payment_purpose_mismatch" });
+            }
+
+            var settlement = target == PaymentSettlementTarget.TenantDirectOrder
+                ? await _tenantOrderFulfiller.ApplyPaidTenantOrderAsync(
                     payment,
                     "ipn",
-                    CancellationToken: cancellationToken)
+                    cancellationToken)
                 : await _settlementService.ApplyFinishedPaymentAsync(
                     payment,
                     "ipn",
@@ -713,10 +815,57 @@ public class PaymentController : ControllerBase
                 return NotFound(new { message = "Payment was not found." });
             }
 
-            payment = await _workflow.ReadAsync(async db => await db.HooshPayPaymentInfos.SingleAsync(x => x.Id == payment.Id, cancellationToken));
-            payment.Apply(ipn);
-            payment.RawIpnJson = body;
-            await _workflow.SaveAsync(cancellationToken);
+            PaymentVerificationResult hooshVerification;
+            var paymentId = payment.Id;
+            // Serialize signed IPN row mutations with concurrent provisional/official wallet settlement on the same invoice id.
+            using (await HooshPaySettlementService.EnterPaymentGateAsync(paymentId, cancellationToken))
+            {
+                var updateStore = new UserWorkflowStore(_userDbContextFactory);
+                payment = await updateStore.ReadAsync(async db => await db.HooshPayPaymentInfos.SingleAsync(x => x.Id == paymentId, cancellationToken));
+                // Verify signed IPN identity, amount, and stored fee contract before mutating the local payment row.
+                hooshVerification = HooshPayVerificationPolicy.VerifyEvidence(
+                    payment.OrderId,
+                    payment.InvoiceUid,
+                    payment.AmountToman,
+                    payment.FeeMode,
+                    payment.PayableAmountToman,
+                    payment.MerchantCreditToman,
+                    payment.FeeAmountToman,
+                    payment.FeePercent,
+                    providerSuccess: true,
+                    actualOrderId: ipn.order_id,
+                    actualInvoiceUid: ipn.invoice,
+                    actualAmountToman: ipn.amount,
+                    actualFeeMode: ipn.fee_mode,
+                    actualPayableAmountToman: ipn.payable_amount,
+                    actualMerchantCreditToman: ipn.merchant_credit,
+                    actualFeeAmountToman: ipn.fee_amount,
+                    actualFeePercent: payment.FeePercent,
+                    actualStatus: ipn.status);
+                if (!hooshVerification.IsVerified &&
+                    !string.Equals(hooshVerification.ErrorCode, "provider_not_paid", StringComparison.Ordinal))
+                {
+                    payment.ErrorCode = hooshVerification.ErrorCode;
+                    payment.ErrorMessage = hooshVerification.ErrorCode;
+                    payment.UpdatedAtUtc = DateTime.UtcNow;
+                    await updateStore.SaveAsync(cancellationToken);
+                }
+                else
+                {
+                    payment.Apply(ipn);
+                    payment.RawIpnJson = body;
+                    await updateStore.SaveAsync(cancellationToken);
+                }
+            }
+
+            if (!hooshVerification.IsVerified &&
+                !string.Equals(hooshVerification.ErrorCode, "provider_not_paid", StringComparison.Ordinal))
+            {
+                _logger.LogCritical(
+                    "HooshPay IPN verification mismatch. paymentId={PaymentId}, orderId={OrderId}, errorCode={ErrorCode}, expectedAmount={ExpectedAmount}, actualAmount={ActualAmount}",
+                    payment.Id, payment.OrderId, hooshVerification.ErrorCode, payment.AmountToman, ipn.amount);
+                return Conflict(new { message = "HooshPay IPN mismatch.", error = hooshVerification.ErrorCode });
+            }
 
             LogHooshPayIpnResult(
                 requestId,
@@ -728,7 +877,7 @@ public class PaymentController : ControllerBase
                 body: body,
                 signatureIsValid: true);
 
-            if (!HooshPayStatuses.IsPaid(ipn.status))
+            if (!hooshVerification.IsVerified)
             {
                 LogHooshPayIpnResult(
                     requestId,
@@ -748,14 +897,23 @@ public class PaymentController : ControllerBase
             }
 
             // Tenant orders create accounts and credit owners; wallet charges only add user balance.
-            var isTenantOrder = string.Equals(payment.PaymentPurpose, TenantBotPaymentPurposes.TenantOrder, StringComparison.OrdinalIgnoreCase);
+            var target = PaymentRoutingPolicy.ResolveSettlementTarget(payment.PaymentPurpose, payment.TenantBotOrderId.HasValue);
+            if (target == PaymentSettlementTarget.Rejected)
+            {
+                _logger.LogCritical(
+                    "HooshPay IPN purpose/order linkage rejected. paymentId={PaymentId}, orderId={OrderId}, purpose={Purpose}",
+                    payment.Id, payment.OrderId, payment.PaymentPurpose);
+                return Conflict(new { message = "HooshPay payment purpose mismatch.", error = "payment_purpose_mismatch" });
+            }
+
+            var isTenantOrder = target == PaymentSettlementTarget.TenantDirectOrder;
             var provisionalReconciled = !isTenantOrder && await _hooshPaySettlementService
                 .RecordProviderConfirmationAfterProvisionalAsync(payment, "ipn", cancellationToken);
             var settlement = isTenantOrder
-                ? await _tenantBotService.ApplyPaidTenantOrderAsync(
+                ? await _tenantOrderFulfiller.ApplyPaidTenantOrderAsync(
                     payment,
                     "ipn",
-                    CancellationToken: cancellationToken)
+                    cancellationToken)
                 : await _hooshPaySettlementService.ApplyFinishedPaymentAsync(
                     payment,
                     "ipn",

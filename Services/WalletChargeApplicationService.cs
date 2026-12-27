@@ -1,4 +1,6 @@
+using Adminbot.Application.Payments;
 using Adminbot.Domain;
+using Adminbot.Domain.Payments;
 using Microsoft.EntityFrameworkCore;
 
 /// <summary>Validates central wallet-charge admission and creates persisted tenant-origin invoices through existing provider clients.</summary>
@@ -214,7 +216,7 @@ public sealed class WalletChargeApplicationService(UserWorkflowStore workflow, A
     {
         PaymentGateway.HooshPay => HooshPayAmountPolicy.IsValid(amount),
         PaymentGateway.UniquePay => UniquePayAmountPolicy.IsValid(amount),
-        PaymentGateway.Tetraminator => amount >= config.TetraminatorMinimumAmountToman,
+        PaymentGateway.Tetraminator => TetraminatorAmountRules.IsValid(amount, config.TetraminatorMinimumAmountToman),
         PaymentGateway.AtlasPay => AtlasPay.IsSupportedBaseAmount(amount),
         PaymentGateway.NowPayments => true,
         _ => false
@@ -261,7 +263,7 @@ public sealed class WalletChargeApplicationService(UserWorkflowStore workflow, A
             {
                 var p = TetraminatorPaymentInfo.CreateWalletCharge(customerId, amount, config.TetraminatorCallbackUrl, chatId);
                 p.BotId = botId; p.BotUsername = store.Username; p.WalletOriginBotType = BotInstanceTypes.Tenant; p.WalletOriginTelegramBotId = store.TelegramBotId; p.TenantOwnerTelegramUserId = store.OwnerTelegramUserId;
-                p.CallbackUrl = AppendQuery(config.TetraminatorCallbackUrl, "orderId", p.OrderId);
+                p.CallbackUrl = TetraminatorCallbackLookup.BuildCallbackUrl(config.TetraminatorCallbackUrl, p.OrderId);
                 workflow.Add(p); await workflow.SaveAsync(token);
                 p.Apply(await CreateTetraminatorAsync(p, token));
                 await workflow.SaveAsync(token);

@@ -67,6 +67,25 @@ a durable mutation receipt. The host rechecks the live owner and detail before u
 the existing operation store for link changes. Rotating the panel secret invalidates old cards.
 Neither the renewal resolver nor an order or payment confers permission to manage a customer account.
 
+Phase 10 moves pure payment rules and all five live payment gateway HTTP/wire adapters out of the root host:
+- [Domain payment rules](../../src/Adminbot.Domain/Payments/PaymentGatewayRules.cs) own currency units, exact
+  amount limits, explicit NOWPayments canonical IRT conversion/fallback rules, strict `PaymentPurposePolicy`
+  isolation and fail-closed evidence verification for Tetraminator, HooshPay, UniquePay, AtlasPay and NOWPayments.
+- [Application payment routing](../../src/Adminbot.Application/Payments/PaymentCallbackRouting.cs) owns
+  `PaymentRoutingPolicy`, canonical + legacy in-flight `TetraminatorCallbackLookup`, and AtlasPay webhook,
+  cooldown and failure-classification policies.
+- [Infrastructure payment adapters](../../src/Adminbot.Infrastructure/Payments) own the shared non-redirecting
+  `PaymentGatewayHttp` engine plus the five gateway clients, wire DTOs and HMAC signature helpers. `POST` invoice
+  creation and verification never retry on ambiguous failure; only read-only inquiries retry bounded transient faults.
+- [PaymentController](../../Controllers/PaymentController.cs) is decoupled from `TenantBotService` via the narrow
+  [ITenantGatewayOrderFulfiller](../../Services/ITenantGatewayOrderFulfiller.cs) seam, verifies signed HooshPay and
+  NOWPayments IPNs fail-closed before saving, and coordinates callback row writes with per-invoice settlement gates.
+- Existing root `Domain/` facades, wallet/ledger settlement services and reconciliation workers remain in the host
+  for Phase 11. Legacy Zibal references (`ZibalAPI`/`ZibalPaymentInfos` used by historical referrals and Telegram
+  handlers) and the live `SwapinoPaymentInfos` EF table remain preserved without removing migrations.
+See [PaymentGatewayContractTests](../../Adminbot.Tests/PaymentGatewayContractTests.cs) and
+[ArchitectureTests](../../Adminbot.Tests/ArchitectureTests.cs).
+
 For pricing, [the catalog adapter](../../Services/XuiV3PurchaseService.cs) resolves eligibility and
 two rates from one catalog. [Domain pricing](../../src/Adminbot.Domain/Pricing) handles unit arithmetic;
 [StorefrontQuote](../../src/Adminbot.Application/Pricing/StorefrontQuote.cs) computes a gross selling

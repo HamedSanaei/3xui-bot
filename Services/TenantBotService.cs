@@ -35,7 +35,7 @@ using Telegram.Bot.Types.ReplyMarkups;
 /// </summary>
 /// <remarks>One execution scope owns one explicitly selected management store. Settings and customer state are per store;
 /// all sibling stores retain the same owner's global wallet and website account. Never reuse this scoped service concurrently.</remarks>
-public partial class TenantBotService
+public partial class TenantBotService : ITenantGatewayOrderFulfiller
 {
     /// <summary>Explicit owner-authorized selection for this execution scope, never inferred from the first owned store.</summary>
     private BotInstance _selectedOwnerStore;
@@ -9264,6 +9264,9 @@ public partial class TenantBotService
 
         payment = await _workflow.ReadAsync(async db => await db.HooshPayPaymentInfos.SingleAsync(x => x.Id == payment.Id, CancellationToken));
         await _workflow.ReloadAsync(payment, CancellationToken);
+        if (!Adminbot.Domain.Payments.PaymentPurposePolicy.CanFulfillAsTenantDirectOrder(payment.PaymentPurpose) ||
+            !HooshPayStatuses.IsPaid(payment.PaymentStatus))
+            return NowPaymentsSettlementResult.ProviderNotPaid();
 
         var order = await _workflow.ReadAsync(async db => await db.TenantBotOrders.FirstOrDefaultAsync(
             x => x.Id == payment.TenantBotOrderId || x.OrderId == payment.OrderId,
@@ -9790,6 +9793,8 @@ public partial class TenantBotService
 
         payment = await _workflow.ReadAsync(async db => await db.SwapinoPaymentInfos.SingleAsync(x => x.Id == payment.Id, CancellationToken));
         await _workflow.ReloadAsync(payment, CancellationToken);
+        if (!Adminbot.Domain.Payments.PaymentPurposePolicy.CanFulfillAsTenantDirectOrder(payment.PaymentPurpose))
+            return NowPaymentsSettlementResult.ProviderNotPaid();
 
 
 
@@ -14115,12 +14120,7 @@ public partial class TenantBotService
     /// provider pay id and compare the exact toman amount before fulfillment.
     /// </remarks>
     private string BuildTenantTetraminatorCallbackUrl(string orderId)
-    {
-        var builder = new UriBuilder(_appConfig.TetraminatorCallbackUrl);
-        var prefix = string.IsNullOrWhiteSpace(builder.Query) ? string.Empty : builder.Query.TrimStart('?') + "&";
-        builder.Query = prefix + "order_id=" + Uri.EscapeDataString(orderId);
-        return builder.Uri.AbsoluteUri;
-    }
+        => Adminbot.Application.Payments.TetraminatorCallbackLookup.BuildCallbackUrl(_appConfig.TetraminatorCallbackUrl, orderId);
 
     /// <summary>
     /// Builds payment provider callbacks for an already-created tenant renewal order.

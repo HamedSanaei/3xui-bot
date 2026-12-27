@@ -1,4 +1,5 @@
 using System.Globalization;
+using Adminbot.Domain.Payments;
 using Adminbot.Utils;
 
 namespace Adminbot.Domain;
@@ -13,10 +14,10 @@ namespace Adminbot.Domain;
 public static class HooshPayAmountPolicy
 {
     /// <summary>Smallest HooshPay invoice amount accepted by the provider, in Iranian toman.</summary>
-    public const long MinimumAmountToman = 50_000;
+    public const long MinimumAmountToman = HooshPayAmountRules.MinimumAmountToman;
 
     /// <summary>Largest HooshPay invoice amount accepted by the provider, in Iranian toman.</summary>
-    public const long MaximumAmountToman = 1_000_000;
+    public const long MaximumAmountToman = HooshPayAmountRules.MaximumAmountToman;
 
     /// <summary>
     /// Determines whether a toman amount is inside HooshPay's inclusive invoice range.
@@ -36,7 +37,7 @@ public static class HooshPayAmountPolicy
     /// </code>
     /// </example>
     public static bool IsValid(long amountToman)
-        => amountToman >= MinimumAmountToman && amountToman <= MaximumAmountToman;
+        => HooshPayAmountRules.IsValid(amountToman);
 
     /// <summary>
     /// Rejects an amount that HooshPay cannot accept before invoice creation reaches the network.
@@ -51,15 +52,7 @@ public static class HooshPayAmountPolicy
     /// normal user-input control flow.
     /// </remarks>
     public static void EnsureValid(long amountToman)
-    {
-        if (!IsValid(amountToman))
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(amountToman),
-                amountToman,
-                $"HooshPay invoice amount must be between {MinimumAmountToman.ToString(CultureInfo.InvariantCulture)} and {MaximumAmountToman.ToString(CultureInfo.InvariantCulture)} toman inclusive.");
-        }
-    }
+        => HooshPayAmountRules.EnsureValid(amountToman);
 
     /// <summary>
     /// Builds the customer-facing Persian validation message for an unsupported HooshPay amount.
@@ -86,7 +79,7 @@ public static class HooshPayAmountPolicy
 public static class UniquePayAmountPolicy
 {
     /// <summary>Exclusive UniquePay invoice lower boundary in Iranian toman.</summary>
-    public const long ExclusiveMinimumAmountToman = 50_000;
+    public const long ExclusiveMinimumAmountToman = UniquePayAmountRules.ExclusiveMinimumAmountToman;
 
     /// <summary>
     /// Determines whether a toman amount is above UniquePay's exclusive minimum.
@@ -103,7 +96,7 @@ public static class UniquePayAmountPolicy
     /// </code>
     /// </example>
     public static bool IsValid(long amountToman)
-        => amountToman > ExclusiveMinimumAmountToman;
+        => UniquePayAmountRules.IsValid(amountToman);
 
     /// <summary>
     /// Rejects an amount that UniquePay cannot accept before invoice creation reaches the network.
@@ -117,15 +110,7 @@ public static class UniquePayAmountPolicy
     /// stale Telegram callbacks cannot cause an invalid external request.
     /// </remarks>
     public static void EnsureValid(long amountToman)
-    {
-        if (!IsValid(amountToman))
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(amountToman),
-                amountToman,
-                $"UniquePay invoice amount must be greater than {ExclusiveMinimumAmountToman.ToString(CultureInfo.InvariantCulture)} toman.");
-        }
-    }
+        => UniquePayAmountRules.EnsureValid(amountToman);
 
     /// <summary>
     /// Builds the customer-facing Persian validation message for an unsupported UniquePay amount.

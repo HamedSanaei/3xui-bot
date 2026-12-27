@@ -398,6 +398,7 @@ public class Program
         services.AddScoped<TenantOwnerNotificationTransportResolver>();
         services.AddScoped<TenantOrderNotificationDeliveryService>();
         services.AddScoped<TenantBotService>();
+        services.AddScoped<ITenantGatewayOrderFulfiller>(sp => sp.GetRequiredService<TenantBotService>());
         services.AddSingleton<TenantDiscountService>();
         services.AddSingleton<TenantCustomerWalletPolicy>();
         services.AddScoped<TenantCustomerWalletFunding>();
