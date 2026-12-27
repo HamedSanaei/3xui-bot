@@ -1,4 +1,5 @@
 using Adminbot.Domain;
+using Adminbot.Domain.Identity;
 using Adminbot.Services;
 using Adminbot.Utils;
 using Telegram.Bot;
@@ -9137,16 +9138,33 @@ public partial class XuiV3BotFlowService
         }
     }
 
-    private static bool ClientBelongsToUser(XuiV3Client client, long telegramUserId)
+    /// <summary>Reads original ownership evidence for management and tenant renewal warnings.</summary>
+    /// <param name="client">Nullable XUI client from the current panel; never log its raw comment.</param>
+    /// <returns>Original numeric owner evidence and optional originating store, or a non-authorizing default.</returns>
+    /// <remarks>The latest renewal actor and store merchant are not owners. Older trials can carry only a tenant id.</remarks>
+    /// <example><code>var own = ReadAccountOwnership(client).MatchesStoreCustomer(senderId, tenantId);</code></example>
+    internal static AccountOwnership ReadAccountOwnership(XuiV3Client client)
     {
-        if (client == null)
-            return false;
-
-        if (client.TgId == telegramUserId)
-            return true;
-
+        if (client == null) return default;
         var metadata = TryReadMetadata(client.Comment);
-        return metadata?.TelegramUserId == telegramUserId;
+        var origin = string.IsNullOrWhiteSpace(metadata?.CreatedByBotId) ? metadata?.TenantBotId : metadata.CreatedByBotId;
+        return new(client.TgId, metadata?.TelegramUserId, origin);
+    }
+
+    /// <summary>Checks customer management access in the receiving bot, independently of permission to pay for a renewal.</summary>
+    /// <param name="client">Nullable client loaded from XUI, not a callback-supplied account owner.</param>
+    /// <param name="telegramUserId">Authenticated positive Telegram sender id, never a username or delivery chat.</param>
+    /// <returns>True for owner evidence in the current scope. An exact external renewal lock is not sufficient.</returns>
+    /// <remarks>Owned bots retain platform-wide ownership. Shared tenant actions also check the recorded creator store.</remarks>
+    /// <example><code>if (!ClientBelongsToUser(client, senderId)) return;</code></example>
+    internal static bool ClientBelongsToUser(XuiV3Client client, long telegramUserId)
+    {
+        if (string.Equals(BotContextAccessor.CurrentBotType, BotInstanceTypes.Tenant, StringComparison.OrdinalIgnoreCase))
+            return ReadAccountOwnership(client).MatchesStoreCustomer(telegramUserId, BotContextAccessor.CurrentBotId);
+
+        // Owned account lists commonly have a direct match; avoid parsing every comment on this path.
+        if (telegramUserId > 0 && client?.TgId == telegramUserId) return true;
+        return ReadAccountOwnership(client).MatchesUser(telegramUserId);
     }
 
     private static bool ClientHasAccountCounter(XuiV3Client client, int accountCounter)

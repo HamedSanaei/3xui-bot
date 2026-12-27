@@ -4,7 +4,6 @@ using System.Net;
 using System.Text;
 using Adminbot.Application.ClientDownloads;
 using Adminbot.Domain;
-using Adminbot.Domain.Access;
 using Adminbot.Domain.Logging;
 using Adminbot.Domain.Pricing;
 using Adminbot.Domain.TelegramUi;
@@ -415,7 +414,8 @@ public partial class TenantBotService
     /// <remarks>
     /// Customer balance lookup revalidates selected-store membership without modifying the global wallet.
     /// Owner setup state is scoped to the current owned bot and user. OwnerStoreId persists the exact target across restart;
-    /// ownership is rechecked before input is consumed. Opening the store list or selecting another store cancels pending input.
+    /// the global colleague role is bound to the sender and ownership is rechecked before input is consumed.
+    /// Opening the store list or selecting another store cancels pending input.
     /// The text button <c>بازگشت به پنل</c> is treated as a cancellation for any pending owner setting input,
     /// clears the temporary state, and returns the colleague to the tenant storefront panel without changing
     /// token, support, payment, card, or tutorial settings.
@@ -441,11 +441,12 @@ public partial class TenantBotService
             !(string.Equals(User?.Flow, OWNERFLOW, StringComparison.Ordinal) && User.LastStep == STEPOWNERGATEWAYORDERID))
             return false;
         if (CredUser != null && Message.From.Id != CredUser.TelegramUserId) return true;
+        var actor = StorefrontIdentityAdapter.Actor(Message.From.Id, CredUser);
 
         // The current owned-bot/user conversation selects a store explicitly; wallets remain keyed by owner.
         if (Message.Text == OwnerMenuButton)
         {
-            if (CredUser?.IsColleague != true)
+            if (!actor.CanOpenStoreList)
             {
                 await botClient.SendMessage(
                     chatId: Message.Chat.Id,
@@ -463,7 +464,7 @@ public partial class TenantBotService
         if (!string.Equals(User?.Flow, OWNERFLOW, StringComparison.Ordinal))
             return false;
 
-        if (CredUser?.IsColleague != true)
+        if (!actor.CanOpenStoreList)
         {
             await _state.ClearUserStatus(new User { Id = Message.From.Id });
             await botClient.SendMessage(
@@ -593,7 +594,8 @@ public partial class TenantBotService
     /// <param name="User">current Bot-scoped conversation state.</param>
     /// <param name="CancellationToken">Cancellation Token.</param>
     /// <returns>true when the callback belongs to tenant owner management; otherwise false.</returns>
-    /// <remarks>Every store action requires its stable number, fresh revision and expiry, then an owner-scoped database lookup.
+    /// <remarks>Only an authenticated colleague may enter. Store actions bind the owner-scoped number and revision
+    /// to a reloaded tenant. Only the panel selector can change this owned-bot conversation's selected store.
     /// Legacy unaddressed buttons only display a new list. The response decorator labels the selected store and addresses every owner keyboard.
     /// Selection clears pending input; the add button allocates a disabled independent row in a short transaction.
     /// The addressed gateway-confirm action acknowledges the callback before prompting for an exact public OrderId;
@@ -613,7 +615,8 @@ public partial class TenantBotService
         if (!IsOwnerCallback(CallbackQuery?.Data))
             return false;
 
-        if (CredUser?.IsColleague != true)
+        var actor = StorefrontIdentityAdapter.Actor(CallbackQuery.From.Id, CredUser);
+        if (!actor.CanOpenStoreList)
         {
             await SafeAnswerCallbackQueryAsync(botClient, 
                 CallbackQuery.Id,
@@ -626,7 +629,6 @@ public partial class TenantBotService
         var ChatId = CallbackQuery.Message?.Chat.Id ?? CallbackQuery.From.Id;
         var MessageId = CallbackQuery.Message?.MessageId;
 
-        if (CallbackQuery.From.Id != CredUser.TelegramUserId) return true;
         var stores = _serviceProvider.GetRequiredService<TenantStoreStore>();
         var addParts = CallbackQuery.Data.Split(':');
         if (addParts.Length == 4 && addParts[0] == "TBM" && addParts[1] == "add"
@@ -650,16 +652,8 @@ public partial class TenantBotService
         }
         _selectedOwnerStore = await _workflow.ReadAsync(db => db.BotInstances.FirstOrDefaultAsync(
             x => x.Type == BotInstanceTypes.Tenant && x.OwnerTelegramUserId == CredUser.TelegramUserId && x.TenantStoreNumber == storeNumber, CancellationToken));
-        if (_selectedOwnerStore == null ||
-            !TelegramAccessPolicy.IsStorefrontOwnerCallbackAuthorized(
-                CredUser.TelegramUserId,
-                _selectedOwnerStore.OwnerTelegramUserId,
-                _selectedOwnerStore.TenantStoreNumber,
-                storeNumber,
-                (_selectedOwnerStore.UpdatedAtUtc ?? _selectedOwnerStore.CreatedAtUtc).Ticks,
-                storeRevision,
-                requireExactRevision: true) ||
-            (action != "panel" && User?.OwnerStoreId != _selectedOwnerStore.Id))
+        if (!StorefrontIdentityAdapter.Access(_selectedOwnerStore).CanUsePanel(
+                actor, User?.OwnerStoreId, action == "panel", storeNumber, storeRevision))
         {
             await SafeAnswerCallbackQueryAsync(botClient, CallbackQuery.Id, "این پنل قدیمی است؛ فروشگاه را دوباره انتخاب کنید.", cancellationToken: CancellationToken);
             await _state.ClearUserStatus(new User { Id = CredUser.TelegramUserId });
@@ -13946,7 +13940,7 @@ public partial class TenantBotService
     /// <summary>Reads payment funding for the exact persisted storefront owner without any financial mutation.</summary>
     /// <param name="tenant">Required stored storefront identity; callback-supplied owner ids are never used.</param>
     /// <param name="token">Cancellation of users.db, credentials, and optional website wallet reads.</param>
-    /// <returns>A fresh immutable owner evaluation, or null when the tenant is missing, disabled, ownerless, or its owner changed since this request's snapshot.</returns>
+    /// <returns>A fresh owner evaluation, or null for a missing, disabled, ownerless or changed storefront identity.</returns>
     /// <remarks>Uses the scoped access service's read-only OR funding classification. No website debit, debt transfer,
     /// wallet mutation, tenant preference change, or shared mutable cache is created. Re-evaluate at each new payment boundary.</remarks>
     /// <exception cref="OperationCanceledException">The caller cancels a read.</exception>
@@ -13957,10 +13951,10 @@ public partial class TenantBotService
         var stored = await _workflow.ReadAsync(db => db.BotInstances.AsNoTracking()
             .SingleOrDefaultAsync(x => x.Id == tenant.Id && x.Type == BotInstanceTypes.Tenant, token));
         // Never combine this request's old storefront snapshot with a newly assigned owner's wallet.
-        if (stored?.Enabled != true || !stored.OwnerTelegramUserId.HasValue ||
-            stored.OwnerTelegramUserId != tenant.OwnerTelegramUserId) return null;
+        var live = StorefrontIdentityAdapter.Access(stored);
+        if (!live.CanReadFundingFor(StorefrontIdentityAdapter.Access(tenant).Store)) return null;
         return await _serviceProvider.GetRequiredService<TenantAccessService>()
-            .EvaluateFundingSnapshotAsync(stored.OwnerTelegramUserId.Value, token);
+            .EvaluateFundingSnapshotAsync(live.Store.OwnerTelegramUserId.Value, token);
     }
 
     /// <summary>Rechecks exact-owner funding, live provider switches, and supported amounts immediately before new gateway work.</summary>
@@ -14525,10 +14519,17 @@ public partial class TenantBotService
     /// Loads the tenant Bot row that matches the current async Bot context.
     /// </summary>
     /// <param name="CancellationToken">Cancellation Token for the database Query.</param>
-    /// <returns>tenant Bot row for the current Bot Id, or null when the update is not from A tenant Bot.</returns>
+    /// <returns>Current tenant row or null when the internal id, bot family or known runtime owner no longer matches.</returns>
+    /// <remarks>Never resolve by owner alone. The caller checks activation and funding separately.</remarks>
+    /// <exception cref="OperationCanceledException">The caller cancels the users.db query.</exception>
+    /// <example><code>var store = await GetCurrentTenantBotAsync(token);</code></example>
     private async Task<BotInstance> GetCurrentTenantBotAsync(CancellationToken CancellationToken)
     {
-        return await _workflow.ReadAsync(async db => await db.BotInstances.FirstOrDefaultAsync(x => x.Id == BotContextAccessor.CurrentBotId, CancellationToken));
+        var botId = BotContextAccessor.CurrentBotId;
+        var ownerId = BotContextAccessor.CurrentBotOwnerTelegramUserId;
+        return await _workflow.ReadAsync(db => db.BotInstances.FirstOrDefaultAsync(
+            x => x.Id == botId && x.Type == BotInstanceTypes.Tenant &&
+                (ownerId == null || x.OwnerTelegramUserId == ownerId), CancellationToken));
     }
 
     /// <summary>Displays the authenticated owner's stores and a redelivery-safe add button.</summary>
@@ -16365,14 +16366,10 @@ public partial class TenantBotService
     /// <c>true</c> when the client belongs to the customer and is either created by the same tenant or has no
     /// bot ownership metadata from older records.
     /// </returns>
-    private static bool ClientBelongsToTenantCustomer(XuiV3Client client, long customerTelegramUserId, string tenantBotId)
-    {
-        var metadata = TryReadTenantMetadata(client?.Comment);
-        var ownerMatches = client?.TgId == customerTelegramUserId || metadata?.TelegramUserId == customerTelegramUserId;
-        var tenantMatches = string.IsNullOrWhiteSpace(metadata?.CreatedByBotId) ||
-                            string.Equals(metadata.CreatedByBotId, tenantBotId, StringComparison.OrdinalIgnoreCase);
-        return ownerMatches && tenantMatches;
-    }
+    /// <remarks>Uses explicit order scope for background work. External renewal authorization is separate.</remarks>
+    /// <example><code>var own = ClientBelongsToTenantCustomer(client, customerId, order.TenantBotId);</code></example>
+    private static bool ClientBelongsToTenantCustomer(XuiV3Client client, long customerTelegramUserId, string tenantBotId) =>
+        XuiV3BotFlowService.ReadAccountOwnership(client).MatchesStoreCustomer(customerTelegramUserId, tenantBotId);
 
     /// <summary>
     /// Reads the authoritative tenant renewal comment and resolves the account's current service category.
@@ -16626,26 +16623,6 @@ public partial class TenantBotService
                 "این اکانت قدیمی metadata قابل‌اعتماد ندارد؛ برای ادامه باید نوع سرویس را از گزینه‌های سازگار انتخاب کنید.",
             _ => "این اکانت مربوط به پلن‌های فعال فروشگاه نیست و از این مسیر قابل تمدید نیست."
         };
-    }
-
-    /// <summary>
-    /// Parses XUI client metadata from the panel comment field.
-    /// </summary>
-    /// <param name="comment">Raw JSON comment stored on the XUI client.</param>
-    /// <returns>Parsed metadata, or <c>null</c> when the comment is empty or not JSON metadata.</returns>
-    private static XuiV3ClientMetadata TryReadTenantMetadata(string comment)
-    {
-        if (string.IsNullOrWhiteSpace(comment))
-            return null;
-
-        try
-        {
-            return JsonConvert.DeserializeObject<XuiV3ClientMetadata>(comment);
-        }
-        catch
-        {
-            return null;
-        }
     }
 
     /// <summary>

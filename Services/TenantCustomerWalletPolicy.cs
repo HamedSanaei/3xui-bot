@@ -1,4 +1,5 @@
 using Adminbot.Domain;
+using Adminbot.Domain.Access;
 using Microsoft.EntityFrameworkCore;
 
 /// <summary>Fail-closed, persisted trust boundary for exposing the global customer wallet through a third-party storefront.</summary>
@@ -20,18 +21,16 @@ public sealed class TenantCustomerWalletPolicy
     /// <param name="store">Detached persisted storefront snapshot, nullable.</param>
     /// <returns>True only when platform approval exists and still matches the current BotFather and owner identities.</returns>
     /// <remarks>This does not imply the owner opted in or that the storefront itself is currently enabled.</remarks>
-    public static bool HasValidGrant(BotInstance store) => store is { Type: BotInstanceTypes.Tenant,
-        TenantCustomerWalletEnabled: true, TelegramBotId: > 0, OwnerTelegramUserId: > 0,
-        TenantCustomerWalletApprovedAtUtc: not null, TenantCustomerWalletApprovedByTelegramUserId: > 0 }
-        && store.TelegramBotId == store.TenantCustomerWalletApprovedBotId
-        && store.OwnerTelegramUserId == store.TenantCustomerWalletApprovedOwnerId;
+    /// <example><code>var granted = TenantCustomerWalletPolicy.HasValidGrant(store);</code></example>
+    public static bool HasValidGrant(BotInstance store) => StorefrontIdentityAdapter.Access(store).HasValidGrant;
 
     /// <summary>Checks the final customer-wallet admission state for this exact storefront.</summary>
     /// <param name="store">Detached persisted storefront snapshot, nullable.</param>
     /// <returns>True only when the store is enabled, the grant is valid, and the owner explicitly opted in.</returns>
-    /// <remarks>All new wallet UI, top-up, purchase and renewal admission must use this final gate.</remarks>
+    /// <remarks>UI and top-up admission use this gate. Order admission additionally binds the original merchant and payer.</remarks>
+    /// <example><code>if (TenantCustomerWalletPolicy.IsApproved(store)) ShowWallet();</code></example>
     public static bool IsApproved(BotInstance store)
-        => store is { Enabled: true, TenantCustomerWalletOwnerEnabled: true } && HasValidGrant(store);
+        => StorefrontIdentityAdapter.Access(store).WalletAvailable;
 
     /// <summary>Reads the current permission, rejecting disabled, replaced, unapproved or absent stores.</summary>
     /// <param name="botId">Internal tenant BotInstance.Id, never a username or customer-supplied owner id.</param>
@@ -59,18 +58,19 @@ public sealed class TenantCustomerWalletPolicy
     /// <returns>The detached updated storefront, safe for administrator display after HTML escaping.</returns>
     /// <exception cref="UnauthorizedAccessException">The actor is not a configured super administrator.</exception>
     /// <exception cref="InvalidOperationException">The store or identity no longer matches the confirmation.</exception>
-    /// <remarks>A fresh grant never activates customer wallet by itself. The exact storefront owner must opt in separately.</remarks>
+    /// <remarks>The transaction rechecks the internal store, bot and owner together. A new grant resets owner opt-in;
+    /// neither granting nor revoking modifies previous order or wallet evidence.</remarks>
+    /// <example><code>await policy.SetAsync(actor, storeId, botNumber, ownerId, true, token, revision);</code></example>
     public async Task<BotInstance> SetAsync(long actor, string botId, long expectedBotId, long expectedOwnerId,
         bool enabled, CancellationToken token = default, long? expectedRevision = null)
     {
-        if (actor <= 0 || _config.AdminsUserIds?.Contains(actor) != true) throw new UnauthorizedAccessException();
+        if (!TelegramAccessPolicy.IsGlobalSuperAdmin(actor, _config.AdminsUserIds)) throw new UnauthorizedAccessException();
         var result = await SqliteOperation.RunAsync(async ct =>
         {
             await using var db = _users.CreateDbContext();
             await using var tx = await db.Database.BeginTransactionAsync(ct);
             var row = await db.BotInstances.SingleOrDefaultAsync(x => x.Id == botId, ct);
-            if (row?.Type != BotInstanceTypes.Tenant || row.TelegramBotId != expectedBotId || expectedBotId <= 0
-                || row.OwnerTelegramUserId != expectedOwnerId || expectedOwnerId <= 0)
+            if (!StorefrontIdentityAdapter.Access(row).Store.MatchesBinding(new(botId, expectedOwnerId, expectedBotId)))
                 throw new InvalidOperationException("Storefront identity changed; reopen the panel.");
             if (expectedRevision.HasValue && (row.UpdatedAtUtc ?? row.CreatedAtUtc).Ticks != expectedRevision.Value)
                 throw new InvalidOperationException("Storefront panel changed; reopen the confirmation.");

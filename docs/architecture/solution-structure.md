@@ -36,6 +36,15 @@ owns `BotOwnershipKind`, `IranianPhoneNumber`, `TelegramAccessPolicy`, `Conversa
 `TelegramUpdateScheduler`, `TelegramInboxAdminService`, `UserStateStore`, `XuiV3PurchaseSessionStore`, and bot
 services remain the sole runtime receiver, persistence writer, and business-effect owners.
 
+For phase 7, [Identity](../../src/Adminbot.Domain/Identity) distinguishes the authenticated colleague
+role from account ownership. [Storefronts](../../src/Adminbot.Domain/Storefronts) separates internal
+and Telegram bot IDs, original merchant, payer conversation and delivery chat. Funding belongs to
+the merchant; settings and grants belong to the exact store. The [host adapter](../../Services/StorefrontIdentityAdapter.cs)
+projects single-action snapshots for [StorefrontAccess](../../src/Adminbot.Application/Storefronts/StorefrontAccess.cs).
+Owner UI, funding reads and new wallet admission use those decisions. The host still authenticates updates,
+reloads rows, checks revisions inside existing writes and reconciles immutable receipts before new spend.
+No schema change, new context, grant cache or second wallet writer is involved.
+
 For pricing, [the catalog adapter](../../Services/XuiV3PurchaseService.cs) resolves eligibility and
 two rates from one catalog. [Domain pricing](../../src/Adminbot.Domain/Pricing) handles unit arithmetic;
 [StorefrontQuote](../../src/Adminbot.Application/Pricing/StorefrontQuote.cs) computes a gross selling

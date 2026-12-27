@@ -38,6 +38,13 @@
   `TelegramInboxAdminService`, `UserStateStore`, `XuiV3PurchaseSessionStore`, `PublicChannelPostManager`,
   `TelegramBotService`, `TenantBotService`) delegate to these policies while remaining the sole receiver, durable
   inbox/state writer, and business-effect owner. See `RoutingAndConversationTests.cs`.
+- Phase 7: `src/Adminbot.Domain/{Identity,Storefronts}` separates sender/colleague, account owner,
+  paying customer, delivery chat, internal store, merchant and numeric Telegram bot. `StorefrontIdentityAdapter`
+  projects current host rows for `Adminbot.Application.Storefronts.StorefrontAccess` (panel, funding scope,
+  wallet consent). `StorefrontFundingPolicy` combines shared owner funding with store-local payment choices.
+  Tenant management checks recorded account origin; external renewal is not ownership. In `TenantCustomerWalletFunding`
+  recover committed debit evidence **before** new-spend checks; re-granting a store to a different owner cannot
+  fund the old owner's unpaid order. See `StorefrontIdentityTests.cs` and `StorefrontAdmissionTests.cs`.
 
 - Issues #9/#11 connection guide: `ConnectionGuideFlow` renders the shared Android/v2rayNG, iOS/V2Box and Windows/v2rayN
   chooser for owned and tenant home menus, legacy installation entries and new-purchase delivery. The guide opens a

@@ -1,4 +1,5 @@
 using Adminbot.Domain;
+using Adminbot.Domain.Storefronts;
 using Adminbot.Utils;
 using Microsoft.EntityFrameworkCore;
 
@@ -168,20 +169,20 @@ public sealed class TenantAccessService
     /// <param name="siteWalletToman">Observed website balance in toman, or null when unavailable; ignored when unusable.</param>
     /// <returns>Allowed for bot balance &gt; 0 OR usable site balance at least the configured minimum; otherwise accessible InsufficientFunding.</returns>
     /// <remarks>
-    /// Pure classification with no website requests or wallet mutation. The caller must first exclude missing and
+    /// Only usable site balances reach the domain rule. No website requests or wallet mutation. First exclude missing and
     /// blocked owners and must not mix balances from different owners. Manual tenant enablement is checked elsewhere.
     /// </remarks>
     /// <example><code>var evaluation = access.ClassifyFundingSnapshot(owner.AccountBalance, site.CanUse, site.WalletToman);</code></example>
     internal TenantAccessEvaluation ClassifyFundingSnapshot(long botBalanceToman, bool siteWalletUsable, long? siteWalletToman)
     {
-        var allowed = botBalanceToman > 0 ||
-                      (siteWalletUsable && siteWalletToman.HasValue && siteWalletToman.Value >= _appConfig.TenantMinimumSiteWalletToman);
+        var usableSiteToman = siteWalletUsable ? siteWalletToman : null;
+        var minimum = _appConfig.TenantMinimumSiteWalletToman;
         return new TenantAccessEvaluation(
-            allowed ? TenantAccessDecision.Allowed : TenantAccessDecision.InsufficientFunding,
+            StorefrontFundingPolicy.Classify(botBalanceToman, usableSiteToman, minimum),
             botBalanceToman,
-            siteWalletUsable ? siteWalletToman : null,
+            usableSiteToman,
             siteWalletUsable,
-            _appConfig.TenantMinimumSiteWalletToman);
+            minimum);
     }
     /// <summary>Reads usable website funds without interpreting connectivity failures as credit.</summary>
     /// <param name="ownerId">Global owner Telegram id.</param>
