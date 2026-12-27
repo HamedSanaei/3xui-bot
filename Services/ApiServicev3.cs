@@ -1079,7 +1079,16 @@ public class ApiServicev3
         CancellationToken cancellationToken = default)
         => SetClientEnabledAsync(serverInfo, configuration, email, enable, null, cancellationToken);
 
-    /// <summary>Fetches a client, changes only its enable flag, and preserves ownership and other client fields.</summary>
+    /// <summary>Fetches a client and its list evidence for existing system-managed activation workflows.</summary>
+    /// <param name="serverInfo">Panel selected by the calling workflow, including private credentials.</param>
+    /// <param name="configuration">Required host configuration for XUI requests.</param>
+    /// <param name="email">Required existing panel account name.</param>
+    /// <param name="enable">Desired enabled state, never a toggle.</param>
+    /// <param name="expectedOwnerTelegramUserId">Optional fallback Telegram owner id, not authorization.</param>
+    /// <param name="cancellationToken">Cancellation of panel reads and update.</param>
+    /// <returns>Panel result or failed response if detail could not be loaded.</returns>
+    /// <remarks>Customer actions instead pass a verified snapshot to avoid selecting a second target by name.</remarks>
+    /// <example><code>var result = await SetClientEnabledAsync(panel, config, email, true, ownerId, token);</code></example>
     public static async Task<XuiV3ApiResponse<JToken>> SetClientEnabledAsync(
         ServerInfo serverInfo,
         IConfiguration configuration,
@@ -1118,6 +1127,28 @@ public class ApiServicev3
                 (client.Id > 0 && item.Id == client.Id));
         }
 
+        return await SetVerifiedClientEnabledAsync(serverInfo, configuration, client, enable, expectedOwnerTelegramUserId,
+            cancellationToken, listClient, email);
+    }
+
+    /// <summary>Changes the enabled flag using a single resolved identity, without another email or numeric-id lookup.</summary>
+    /// <param name="serverInfo">Same trusted panel used to read the selected client; never log its token.</param>
+    /// <param name="configuration">Host XUI transport configuration.</param>
+    /// <param name="client">Required current client, already authorized by the calling workflow.</param>
+    /// <param name="enable">Desired enabled flag for this account.</param>
+    /// <param name="expectedOwnerTelegramUserId">Optional numeric Telegram owner fallback, not a payment actor.</param>
+    /// <param name="cancellationToken">Cancels the one panel write, never requests a replay.</param>
+    /// <param name="listClient">Optional supplemental list fields for existing system callers only.</param>
+    /// <param name="email">Optional original system lookup name; management uses the verified client's name.</param>
+    /// <returns>Panel update outcome. Does not touch wallets, orders or local account state.</returns>
+    /// <remarks>Do not pass untrusted callback data or substitute another identity after verification.</remarks>
+    /// <example><code>var result = await SetVerifiedClientEnabledAsync(panel, config, verified, false, ownerId, token);</code></example>
+    internal static Task<XuiV3ApiResponse<JToken>> SetVerifiedClientEnabledAsync(
+        ServerInfo serverInfo, IConfiguration configuration, XuiV3Client client, bool enable,
+        long? expectedOwnerTelegramUserId, CancellationToken cancellationToken,
+        XuiV3Client listClient = null, string email = null)
+    {
+        email ??= client.Email;
         var source = listClient ?? client;
         var resolvedEmail = FirstNonWhiteSpace(client.Email, source.Email, email).Trim();
         var resolvedSubId = FirstNonWhiteSpace(client.SubId, source.SubId, resolvedEmail).Trim();
@@ -1141,7 +1172,7 @@ public class ApiServicev3
             Extra = client.Extra ?? source.Extra
         };
 
-        return await UpdateClientAsync(serverInfo, configuration, email, updatePayload, cancellationToken);
+        return UpdateClientAsync(serverInfo, configuration, email, updatePayload, cancellationToken);
     }
 
     private static long ResolveClientTelegramUserId(

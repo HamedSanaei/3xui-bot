@@ -50,6 +50,11 @@
   `Services/ApiServicev3.cs` supplies host settings, routes and timing. `Services/ApiService.cs` retains v2 login
   and lookups. Keep authorization, reservations and reconciliation in the existing workflows.
   See `XuiPanelContractTests.cs`. Linux publish requires `Adminbot.Infrastructure.dll`.
+- Phase 9: `Domain/Accounts/AccountAccess` and `Application/Accounts/AccountActionProof` under `src/Adminbot.*`
+  separate owner policy from the signed selection. `Services/XuiV3BotFlowService.Accounts.cs` checks private
+  sender, bot, panel, action and live client identity before management. Conflicting positive owners deny access.
+  List/search share handlers; old unsigned actions require reselection. Comments, expired previews and link
+  confirmations recheck the original target. Never treat a renewed or paid account as owned. See `AccountManagementTests.cs`.
 
 - Issues #9/#11 connection guide: `ConnectionGuideFlow` renders the shared Android/v2rayNG, iOS/V2Box and Windows/v2rayN
   chooser for owned and tenant home menus, legacy installation entries and new-purchase delivery. The guide opens a
@@ -490,7 +495,7 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
   current process attempt.
 - `Services/XuiV3BotFlowService.cs`: shared customer account flows for owned and tenant bots: purchase, renewal,
   search, account list, link/comment changes, delete, state callbacks, and owner-checked configuration delivery. All
-  owned account cards use one source-aware action keyboard; `x3:acfg:{clientId}` reloads ownership, reads
+  owned account cards use one source-aware action keyboard; `x3:acfg:{clientId}:{proof}` reloads ownership, reads
   `subLinks/{subId}` with `links/{email}` fallback, deduplicates URLs ordinally, and sends short results as escaped HTML
   or long results as an in-memory UTF-8 file. The API adapter accepts raw arrays and standard envelopes and disables
   automatic URI-logging retries for these identifier-bearing paths. SubId, URLs, response bodies, tokens, and private

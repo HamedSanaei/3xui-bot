@@ -2306,7 +2306,8 @@ public class XuiV3BulkCreationFailure
 /// <remarks>
 /// Callback values are transport identifiers, never authorization. Handlers must revalidate bot context, Telegram
 /// ownership, current plan configuration, and persisted state before reading private panel data or applying a side
-/// effect. Account configuration callbacks contain only a numeric client id and never SubId or protocol URLs.
+/// effect. Management builders return unsigned routes for the shared menu to bind to a client and sender;
+/// neither the routes nor their appended proof contain a raw SubId, UUID or protocol URL.
 /// </remarks>
 public static class XuiV3PurchaseCallbacks
 {
@@ -2408,9 +2409,8 @@ public static class XuiV3PurchaseCallbacks
     /// </param>
     /// <returns>Compact callback data containing only the operation, numeric client id, and UI page.</returns>
     /// <remarks>
-    /// Older Telegram messages may omit the page segment. <see cref="TryParse"/> continues to accept that shape,
-    /// and the dispatcher restores page zero. The callback does not prove ownership; handlers must reload the client
-    /// and verify its Telegram owner before changing panel state.
+    /// Bind this route before sending. Older messages without a page still parse for safe rejection, but
+    /// management requires a valid signed selection and a fresh owner check before changing panel state.
     /// </remarks>
     /// <example>
     /// <code>
@@ -2430,7 +2430,7 @@ public static class XuiV3PurchaseCallbacks
     /// </param>
     /// <returns>A short callback that contains the numeric client id and never contains SubId or proxy URLs.</returns>
     /// <remarks>
-    /// The receiving handler must reload the client and enforce Telegram ownership before requesting any links from
+    /// Sign this route before delivery. The handler must reload the client and enforce ownership before requesting links from
     /// the panel. This callback intentionally carries no panel credential, subscription id, email, or configuration.
     /// </remarks>
     /// <example>
@@ -2553,7 +2553,9 @@ public static class XuiV3PurchaseCallbacks
     /// Builds callback data for the explicit final confirmation of one persisted link-change operation.
     /// </summary>
     /// <param name="operationKey">Random users.db operation key; it must not contain panel credentials.</param>
-    /// <returns>Compact callback data that resumes exactly the saved operation.</returns>
+    /// <returns>Unsigned route for this saved operation. The menu must bind it to the current client before sending.</returns>
+    /// <remarks>The persisted operation and the live identity must agree before the confirmation claim.</remarks>
+    /// <example><code>var route = XuiV3PurchaseCallbacks.AccountChangeLinkConfirm(operation.OperationKey);</code></example>
     public static string AccountChangeLinkConfirm(string operationKey)
     {
         return $"{Prefix}:chok:{operationKey}";
@@ -2596,12 +2598,12 @@ public static class XuiV3PurchaseCallbacks
     /// <param name="callback">Parsed routing values, or <c>null</c> when the prefix/shape is invalid.</param>
     /// <returns><c>true</c> when the callback belongs to this router; otherwise <c>false</c>.</returns>
     /// <remarks>
-    /// Link-change confirmation/status actions expose only a random users.db operation key. They never carry panel
+    /// Link actions expose a random users.db key and, for confirmation, an opaque tag. They never carry panel
     /// URLs, UUIDs, credentials, or a newly generated identity and therefore cannot independently replay a mutation.
     /// Purchase callbacks may carry a <c>days-N</c> duration key, but parsing does not establish eligibility; callers
     /// must resolve it against the current custom-duration configuration before any financial or XUI operation.
-    /// Account-configuration callbacks carry only the numeric client id. Parsing does not establish Telegram ownership,
-    /// and legacy <c>acct</c> state callbacks without a page segment remain valid with a null page restored as zero.
+    /// Management parsing extracts routing fields only. Verify the complete original data including its proof;
+    /// legacy unsigned buttons may parse but must refresh the selection instead of authorizing an operation.
     /// The fixed <c>rgo</c> action contains no target identity and is valid only with matching bot-scoped renewal state.
     /// </remarks>
     public static bool TryParse(string callbackData, out XuiV3PurchaseCallback callback)
@@ -2748,11 +2750,10 @@ public class XuiV3PurchaseCallback
     public string ServiceKey { get; set; }
     /// <summary>Enable/disable account sub-action when applicable.</summary>
     public string AccountOperation { get; set; }
-    /// <summary>Stable numeric XUI client id selected by list/search actions.</summary>
+    /// <summary>Reusable panel-local client id for routing only. It cannot establish ownership or identity.</summary>
     public int? ClientId { get; set; }
     /// <summary>
-    /// Zero-based UI page restored after an account action, or <c>null</c> for legacy state callbacks that default to
-    /// page zero in the dispatcher.
+    /// Zero-based source page. An absent page on an unsigned legacy action never authorizes a mutation.
     /// </summary>
     public int? Page { get; set; }
     /// <summary>Selected traffic in GB for metered purchase/renewal actions.</summary>

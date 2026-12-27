@@ -58,6 +58,15 @@ hint always wins. No write follows redirects, even with a legacy idempotent hint
 acknowledgement never proves rejection. Reconcile against the original identity before resolving a claim.
 See the [contract tests](../../Adminbot.Tests/XuiPanelContractTests.cs) for request counts and redaction.
 
+Phase 9 keeps [account ownership](../../src/Adminbot.Domain/Accounts/AccountAccess.cs) independent
+of [selection binding](../../src/Adminbot.Application/Accounts/AccountActionProof.cs). The
+[host adapter](../../Services/XuiV3BotFlowService.Accounts.cs) supplies the authenticated conversation
+and projects panel evidence into those policies. An action tag binds the exact route to the bot,
+sender, panel fingerprint and client incarnation. It contains no raw account credential and is not
+a durable mutation receipt. The host rechecks the live owner and detail before using it, and retains
+the existing operation store for link changes. Rotating the panel secret invalidates old cards.
+Neither the renewal resolver nor an order or payment confers permission to manage a customer account.
+
 For pricing, [the catalog adapter](../../Services/XuiV3PurchaseService.cs) resolves eligibility and
 two rates from one catalog. [Domain pricing](../../src/Adminbot.Domain/Pricing) handles unit arithmetic;
 [StorefrontQuote](../../src/Adminbot.Application/Pricing/StorefrontQuote.cs) computes a gross selling

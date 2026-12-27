@@ -129,7 +129,7 @@ public sealed partial class ConcurrencyTests
     }
 
     /// <summary>A post-update observation is reused for pure comparisons; every repair still requires a new read-back.</summary>
-    /// <param name="mode">Healthy state, ignored inbound/traffic repair, or conflicting panel identity.</param>
+    /// <param name="mode">Healthy state, ignored repair, or replaced numeric id, UUID or Telegram owner.</param>
     /// <returns>Completion after real loopback HTTP verifies request counts and fail-closed outcomes.</returns>
     /// <remarks>Ignored repairs deliberately answer success without applying changes; this must never produce a verified result.</remarks>
     [Theory]
@@ -138,6 +138,8 @@ public sealed partial class ConcurrencyTests
     [InlineData("traffic_partial")]
     [InlineData("identity_mismatch")]
     [InlineData("recreated")]
+    [InlineData("reused_id")]
+    [InlineData("changed_owner")]
     [InlineData("field_partial")]
     public async Task Link_change_reconciliation_reuses_reads_and_rejects_partial_repairs(string mode)
     {
@@ -149,6 +151,9 @@ public sealed partial class ConcurrencyTests
         };
         var client = JObject.FromObject(payload);
         client["id"] = mode == "recreated" ? 99 : 17;
+        // Both endpoints can agree on a different customer or UUID under the same id and name.
+        if (mode == "reused_id") client["uuid"] = "00000000-0000-0000-0000-000000000018";
+        if (mode == "changed_owner") client["tgId"] = 456;
         if (mode == "field_partial") client["limitIp"] = 7;
         client["inboundIds"] = mode == "inbound_partial" ? new JArray() : new JArray(1);
         var reads = new ConcurrentDictionary<string, int>();
@@ -208,7 +213,7 @@ public sealed partial class ConcurrencyTests
                 Assert.Equal("Observed", identityTask.GetType().GetProperty("Result")!.GetValue(identityTask)!.ToString());
                 Assert.Equal(1, reads.Values.Sum());
             }
-            else if (mode is "identity_mismatch" or "recreated") Assert.Equal(0, posts);
+            else if (mode is "identity_mismatch" or "recreated" or "reused_id" or "changed_owner") Assert.Equal(0, posts);
             else
             {
                 Assert.Equal(1, posts);
