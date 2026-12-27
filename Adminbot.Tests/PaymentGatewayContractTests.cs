@@ -606,6 +606,292 @@ public sealed class PaymentGatewayContractTests
         Assert.Empty(await userDb.WalletLedgerEntries.ToListAsync());
     }
 
+    /// <summary>Exercises merchant discovery followed by a detail read without issuing another payment.</summary>
+    /// <param name="configured">True supplies a preconfigured synthetic bearer value; false authenticates once.</param>
+    /// <returns>Completes when two lookups use the same credential and only the compatible invoice.</returns>
+    /// <remarks>A shared invoice hint must not override an explicit, case-sensitive merchant order conflict.</remarks>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Merchant_lookup_skips_conflicting_ids_and_only_reads_the_compatible_payment(bool configured)
+    {
+        int auth = 0, lists = 0, details = 0;
+        using var http = new HttpClient(new DelegateHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/v1/auth")
+            {
+                Assert.Equal(HttpMethod.Post, request.Method);
+                auth++;
+                return Task.FromResult(JsonOk(new { data = new[] { new { access_token = "Bearer synthetic" } } }));
+            }
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.Equal("test-key", request.Headers.GetValues("x-api-key").Single());
+            if (path == "/v1/payment/")
+            {
+                Assert.Equal("Bearer synthetic", request.Headers.Authorization?.ToString());
+                lists++;
+                return Task.FromResult(JsonOk(new
+                {
+                    results = new[]
+                    {
+                        new { payment_id = "unrelated", invoice_id = "i2", order_id = "o2" },
+                        new { payment_id = "wrong-order", invoice_id = "i1", order_id = "O1" },
+                        new { payment_id = "wrong-invoice", invoice_id = "i2", order_id = "o1" },
+                        new { payment_id = "p1", invoice_id = "i1", order_id = "o1" }
+                    }
+                }));
+            }
+            Assert.Null(request.Headers.Authorization);
+            Assert.Equal("/v1/payment/p1", path);
+            details++;
+            return Task.FromResult(JsonOk(new { payment_id = "p1", invoice_id = "i1", order_id = "o1", payment_status = "finished", actually_paid = 1.25m }));
+        }));
+        var client = MerchantClient(http, configured ? " Bearer synthetic " : null);
+        Assert.Null(await client.FindPaymentStatusByInvoiceOrOrderAsync(null, " "));
+        for (var i = 0; i < 2; i++)
+        {
+            var found = await client.FindPaymentStatusByInvoiceOrOrderAsync("i1", "o1");
+            Assert.Equal("p1", found!.payment_id);
+            Assert.Equal(1.25m, found.actually_paid);
+        }
+        Assert.Equal((configured ? 0 : 1, 2, 2), (auth, lists, details));
+    }
+
+    /// <summary>Verifies that a stale search result cannot bind a different payment returned by the detail endpoint.</summary>
+    /// <param name="field">Provider field intentionally changed between the list and the detail read.</param>
+    /// <returns>Completes when no mismatched payment is returned for settlement.</returns>
+    [Theory]
+    [InlineData("payment_id")]
+    [InlineData("order_id")]
+    [InlineData("invoice_id")]
+    public async Task Merchant_lookup_rechecks_the_detail_identity(string field)
+    {
+        int calls = 0;
+        using var http = new HttpClient(new DelegateHandler((_, _) =>
+        {
+            var item = JObject.FromObject(new { payment_id = "p", invoice_id = "i", order_id = "o" });
+            if (++calls == 1)
+                return Task.FromResult(JsonOk(new[] { item }));
+            item[field] = "other";
+            return Task.FromResult(JsonOk(item));
+        }));
+        Assert.Null(await MerchantClient(http, "synthetic").FindPaymentStatusByInvoiceOrOrderAsync("i", "o"));
+        Assert.Equal(2, calls);
+    }
+
+    /// <summary>Proves a missing invoice, invalid authentication or unrelated list does not trigger a write or a status guess.</summary>
+    /// <param name="authResponse">Synthetic authorization response, including the legacy bare token format.</param>
+    /// <param name="canRead">True only for a recognized credential representation.</param>
+    /// <returns>Completes after the client fails closed or stops on an empty result.</returns>
+    [Theory]
+    [InlineData("opaque-value", true)]
+    [InlineData("{\"data\":[{}, {\"token\":\"synthetic\"}]}", true)]
+    [InlineData("{}", false)]
+    [InlineData("", false)]
+    public async Task Merchant_lookup_requires_authentication_and_an_exact_match(string authResponse, bool canRead)
+    {
+        int calls = 0;
+        using var http = new HttpClient(new DelegateHandler((_, _) => Task.FromResult(++calls == 1
+            ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(authResponse) }
+            : JsonOk(new { data = new[] { new { payment_id = "p2", order_id = "other" } } }))));
+        var client = MerchantClient(http);
+        if (canRead)
+            Assert.Null(await client.FindPaymentStatusByInvoiceOrOrderAsync(null, "missing"));
+        else
+            await Assert.ThrowsAsync<InvalidOperationException>(() => client.FindPaymentStatusByInvoiceOrOrderAsync(null, "missing"));
+        Assert.Equal(canRead ? 2 : 1, calls);
+    }
+
+    /// <summary>Checks gateway error diagnostics without exposing callback URLs, provider bodies or payment identifiers.</summary>
+    /// <param name="auth">True exercises the credential exchange instead of the status read.</param>
+    /// <returns>Completes when the exception preserves status but rendering it cannot reveal request data.</returns>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Merchant_failure_diagnostics_exclude_provider_content_and_identifiers(bool auth)
+    {
+        using var http = new HttpClient(new DelegateHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("private-response") })));
+        var client = MerchantClient(http);
+        var failure = auth
+            ? await Assert.ThrowsAsync<NowPaymentsApiException>(() => client.FindPaymentStatusByInvoiceOrOrderAsync("i", null))
+            : await Assert.ThrowsAsync<NowPaymentsApiException>(() => client.GetPaymentStatusAsync("private-id"));
+        Assert.Equal(503, failure.StatusCode);
+        Assert.DoesNotContain("private-", failure.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("password", failure.ToString(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Checks read-only currency, minimum, and estimate endpoints independently of invoice creation.</summary>
+    /// <returns>Completes after each quote has been read once with invariant decimal formatting and escaped currency codes.</returns>
+    [Fact]
+    public async Task Merchant_quote_preflight_uses_only_get_and_preserves_decimal_units()
+    {
+        int calls = 0;
+        using var http = new HttpClient(new DelegateHandler((request, _) =>
+        {
+            calls++;
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.Null(request.Content);
+            return Task.FromResult(request.RequestUri!.PathAndQuery switch
+            {
+                "/v1/status" => JsonOk(new { message = "OK" }),
+                "/v1/currencies" => JsonOk(new { currencies = new[] { "usd", "usdtbsc" } }),
+                "/v1/min-amount?currency_from=usd&currency_to=usdtbsc&fiat_equivalent=usd&is_fixed_rate=false"
+                    => JsonOk(new { min_amount = 0.23m, fiat_equivalent = 0.24m }),
+                "/v1/estimate?amount=1.25&currency_from=usd&currency_to=coin%2Ftest"
+                    => JsonOk(new { estimated_amount = 1.24m, currency_from = "usd", currency_to = "coin/test" }),
+                _ => throw new InvalidOperationException("Unexpected quote operation.")
+            });
+        }));
+        var client = MerchantClient(http);
+        Assert.Equal("OK", (await client.GetApiStatusAsync()).message);
+        Assert.Equal(new[] { "usd", "usdtbsc" }, (await client.GetAvailableCurrenciesAsync()).Currencies);
+        Assert.Equal(0.23m, await client.GetMinimumPriceAmountAsync("usd", "usdtbsc"));
+        var estimate = await client.GetEstimateAsync(1.25m, "usd", "coin/test");
+        Assert.Equal(("usd", "coin/test", 1.24m), (estimate.currency_from, estimate.currency_to, estimate.estimated_amount));
+        Assert.Equal(4, calls);
+    }
+
+    /// <summary>Validates that direct cryptocurrency payment creation uses the same IRT conversion as a hosted invoice.</summary>
+    /// <returns>Completes after exactly one fixed-rate request for 125,000 toman at 100,000 toman per unit.</returns>
+    /// <remarks>No database, payment, or user is involved. A nonpositive amount must never reach HTTP.</remarks>
+    [Fact]
+    public async Task Merchant_direct_creation_propagates_the_canonical_quote_and_does_not_repeat()
+    {
+        int calls = 0;
+        using var http = new HttpClient(new DelegateHandler(async (request, ct) =>
+        {
+            calls++;
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Assert.Equal("/v1/payment", request.RequestUri!.AbsolutePath);
+            var requestData = JObject.Parse(await request.Content!.ReadAsStringAsync(ct));
+            Assert.Equal(1.25m, requestData.Value<decimal>("price_amount"));
+            Assert.Equal("usd", requestData.Value<string>("price_currency"));
+            Assert.Equal("usdtbsc", requestData.Value<string>("pay_currency"));
+            Assert.Equal("direct-order", requestData.Value<string>("order_id"));
+            Assert.True(requestData.Value<bool>("is_fixed_rate"));
+            Assert.False(requestData.Value<bool>("is_fee_paid_by_user"));
+            return JsonOk(new { payment_id = "p1", payment_status = "waiting", price_amount = 1.25m, pay_currency = "usdtbsc" });
+        }));
+        var client = MerchantClient(http);
+        await Assert.ThrowsAsync<ArgumentException>(() => client.CreatePaymentAsync(0, "invalid", "test"));
+        var result = await client.CreatePaymentAsync(125_000, "direct-order", "test");
+        Assert.Equal("p1", result.payment_id);
+        Assert.Equal("waiting", result.payment_status);
+        Assert.Equal(125_000, result.LocalTomanAmount);
+        Assert.Equal(100_000, result.LocalUsdtIrtPrice);
+        Assert.Equal("fixture", result.LocalPriceSource);
+        Assert.False(result.LocalPriceIsRial);
+        Assert.False(result.LocalUsedFallbackPrice);
+        Assert.Equal(1, calls);
+    }
+
+    /// <summary>Checks that a nonstandard success or redirect cannot be classified as proof of absent creation.</summary>
+    /// <param name="code">Synthetic HTTP status of the single create response.</param>
+    /// <param name="definitive">True only for a definitive client rejection in this fixture.</param>
+    /// <returns>Completes when the response is rejected without allowing blind replay or discarding an ambiguous attempt.</returns>
+    [Theory]
+    [InlineData(201, false)]
+    [InlineData(307, false)]
+    [InlineData(400, true)]
+    [InlineData(408, false)]
+    [InlineData(429, false)]
+    [InlineData(500, false)]
+    public async Task Unique_create_classification_keeps_uncertain_attempts_recoverable(int code, bool definitive)
+    {
+        int calls = 0;
+        using var http = new HttpClient(new DelegateHandler((_, _) =>
+        {
+            calls++;
+            return Task.FromResult(new HttpResponseMessage((HttpStatusCode)code) { Content = new StringContent("null") });
+        }));
+        var client = new UniquePayGatewayClient(new("fixture", "https://example.invalid", 10, 2), http);
+        var error = await Assert.ThrowsAsync<UniquePayApiException>(() =>
+            client.CreateInvoiceAsync("hash", 100_000, null, null));
+        Assert.Equal(definitive, UniquePayGatewayClient.IsDefinitiveCreateFailure(error));
+        Assert.Equal(1, calls);
+    }
+
+    /// <summary>Separates preflight configuration errors from an invalid operation after possible provider dispatch.</summary>
+    /// <returns>Completes without sending any create request; only the adapter's own rejection is definitive.</returns>
+    [Fact]
+    public async Task Unique_create_only_recognizes_known_configuration_rejections()
+    {
+        using var http = new HttpClient(new DelegateHandler((_, _) => throw new InvalidOperationException("unexpected dispatch")));
+        var client = new UniquePayGatewayClient(new(null, "https://example.invalid", 10, 2), http);
+        var error = await Assert.ThrowsAnyAsync<InvalidOperationException>(() =>
+            client.CreateInvoiceAsync("hash", 100_000, null, null));
+        Assert.True(UniquePayGatewayClient.IsDefinitiveCreateFailure(error));
+        Assert.False(UniquePayGatewayClient.IsDefinitiveCreateFailure(new InvalidOperationException()));
+        Assert.False(UniquePayGatewayClient.IsDefinitiveCreateFailure(new HttpRequestException()));
+    }
+
+    /// <summary>Exercises form encoding, response correlation, and numeric provider references without an external invoice.</summary>
+    /// <param name="returnedHash">Synthetic response key, which must exactly match the persisted local key.</param>
+    /// <returns>Completes when only the matching response exposes a payment link.</returns>
+    [Theory]
+    [InlineData("invoice-1")]
+    [InlineData("unrelated")]
+    public async Task Unique_create_binds_hash_before_returning_a_payment_link(string returnedHash)
+    {
+        using var http = new HttpClient(new DelegateHandler(async (request, ct) =>
+        {
+            var fields = await request.Content!.ReadAsStringAsync(ct);
+            Assert.Contains("hashId=invoice-1", fields);
+            Assert.Contains("orderId=invoice-1", fields);
+            Assert.Contains("amount=50001", fields);
+            return JsonOk(new { status = true, code = 200, hashId = returnedHash, refId = 42, paymentLink = "https://example.invalid/42" });
+        }));
+        var client = new UniquePayGatewayClient(new("fixture", "https://example.invalid", 10, 2), http);
+        var creation = client.CreateInvoiceAsync("invoice-1", 50_001, null, null);
+        if (returnedHash == "invoice-1")
+        {
+            var result = await creation;
+            Assert.Equal("42", result.RefId);
+            Assert.Equal("https://example.invalid/42", result.PaymentLink);
+        }
+        else
+        {
+            var error = await Assert.ThrowsAsync<UniquePayApiException>(() => creation);
+            Assert.False(UniquePayGatewayClient.IsDefinitiveCreateFailure(error));
+        }
+    }
+
+    /// <summary>Protects HooshPay invoice lookups from sending verification requests or logging private provider payloads.</summary>
+    /// <returns>Completes when reads are GET-only and a provider failure renders status without invoice data.</returns>
+    [Fact]
+    public async Task Hoosh_lookup_is_read_only_and_failure_diagnostics_are_bounded()
+    {
+        int calls = 0;
+        using var http = new HttpClient(new DelegateHandler((request, _) =>
+        {
+            Assert.Equal(HttpMethod.Get, request.Method);
+            return Task.FromResult(++calls == 1
+                ? JsonOk(new { success = true, data = new { uid = "private-id", amount = 50_000 } })
+                : new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent("private-body") });
+        }));
+        var client = new HooshPayGatewayClient(new("fixture", "https://example.invalid", null, null), http);
+        var response = await client.GetInvoiceAsync("private-id");
+        Assert.True(response.success);
+        Assert.Equal(50_000, response.data!.amount);
+        var failure = await Assert.ThrowsAsync<HooshPayApiException>(() => client.GetInvoiceAsync("private-id"));
+        Assert.Equal(403, failure.StatusCode);
+        Assert.DoesNotContain("private-", failure.ToString());
+        Assert.Equal(2, calls);
+    }
+
+    /// <summary>Builds an isolated merchant adapter without reading a runtime secret or a live rate.</summary>
+    /// <param name="http">Required caller-owned synthetic HTTP transport.</param>
+    /// <param name="bearer">Optional test credential; null exercises the authentication route.</param>
+    /// <returns>A new gateway client bound to the test transport and a fixed IRT quote.</returns>
+    /// <remarks>Tests never invoke a real provider. The caller disposes the supplied client.</remarks>
+    /// <example><code>var client = MerchantClient(http, "synthetic");</code></example>
+    private static NowPaymentsGatewayClient MerchantClient(HttpClient http, string? bearer = null) =>
+        new(new NowPaymentsGatewayOptions("test-key", bearer, "test@example.invalid", "synthetic",
+                "https://example.invalid/callback", null, null, "usd", "usdtbsc", 0, null),
+            _ => Task.FromResult<NowPaymentsRateQuote?>(new(100_000, "fixture", "IRT", "IRT")), http);
+
     /// <summary>Creates an HTTP 200 JSON response message for in-process gateway test handlers.</summary>
     /// <param name="payload">Anonymous or DTO object serialized as UTF-8 JSON.</param>
     /// <returns>An <see cref="HttpResponseMessage"/> with status 200 and JSON content.</returns>

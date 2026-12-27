@@ -441,13 +441,13 @@ namespace Adminbot.Domain
         /// <summary>HTTP verb of the failed request.</summary>
         public string RequestMethod { get; }
 
-        /// <summary>Target request URI without secrets.</summary>
+        /// <summary>Protected target URI; may contain a provider invoice identity.</summary>
         public string RequestUri { get; }
 
         /// <summary>HTTP status code returned by HooshPay.</summary>
         public int StatusCode { get; }
 
-        /// <summary>Raw provider response body for protected logs.</summary>
+        /// <summary>Protected provider response for error classification, never for general logs.</summary>
         public string ResponseBody { get; }
 
         /// <summary>Optional raw JSON request body without API keys.</summary>
@@ -459,21 +459,15 @@ namespace Adminbot.Domain
         /// <param name="statusCode">HTTP status code returned by HooshPay.</param>
         /// <param name="responseBody">Raw response body returned by HooshPay.</param>
         /// <param name="requestBody">Optional raw request body sent to HooshPay.</param>
+        /// <remarks>Rendering the exception includes only the HTTP status. Do not log the structured payload fields.</remarks>
         public HooshPayApiException(string requestMethod, string requestUri, int statusCode, string responseBody, string? requestBody = null)
-            : base($"HooshPay API request failed with status {statusCode} for {requestMethod} {requestUri}: {responseBody}")
+            : base($"HooshPay API request failed with status {statusCode}.")
         {
             RequestMethod = requestMethod;
             RequestUri = requestUri;
             StatusCode = statusCode;
             ResponseBody = responseBody;
             RequestBody = requestBody;
-        }
-
-        /// <summary>Returns a diagnostic string that includes HTTP metadata and the raw HooshPay payloads.</summary>
-        /// <returns>Detailed exception text without API keys.</returns>
-        public override string ToString()
-        {
-            return $"{base.ToString()}\nRequestMethod: {RequestMethod}\nRequestUri: {RequestUri}\nStatusCode: {StatusCode}\nRequestBody: {RequestBody}\nResponseBody: {ResponseBody}";
         }
     }
 }

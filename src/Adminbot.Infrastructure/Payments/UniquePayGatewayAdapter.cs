@@ -119,18 +119,18 @@ namespace Adminbot.Infrastructure.Payments
 
         /// <summary>Determines whether a failed create attempt definitively produced no provider invoice.</summary>
         /// <param name="exception">Exception raised by the single permitted create attempt.</param>
-        /// <returns><c>true</c> for local config failures and definitive 4xx codes; <c>false</c> for ambiguous outcomes (103/200/408/429/5xx/transport).</returns>
+        /// <returns>True only for a known local configuration rejection or a non-transient client error.</returns>
+        /// <remarks>Malformed successes, redirects, unknown errors and transient failures retain the existing inquiry-only reservation.</remarks>
+        /// <example><code>var rejected = UniquePayGatewayClient.IsDefinitiveCreateFailure(error);</code></example>
         public static bool IsDefinitiveCreateFailure(Exception? exception)
         {
-            if (exception is InvalidOperationException)
-                return true;
-            if (exception is not UniquePayApiException providerError)
-                return false;
-
-            var code = providerError.StatusCode;
-            return code is > 0 and < 500 &&
-                   code is not 103 and not 200 and not 408 and not 429;
+            return exception is MissingConfigurationException
+                or UniquePayApiException { StatusCode: >= 400 and < 500 and not 408 and not 429 };
         }
+
+        /// <summary>Signals rejection before dispatch, distinct from an invalid operation after sending a POST.</summary>
+        /// <param name="message">Fixed description of the missing setting without its value.</param>
+        private sealed class MissingConfigurationException(string message) : InvalidOperationException(message);
 
         /// <summary>Sends one authenticated form request through the shared non-replaying HTTP engine.</summary>
         /// <typeparam name="T">Expected response DTO type.</typeparam>
@@ -139,6 +139,10 @@ namespace Adminbot.Infrastructure.Payments
         /// <param name="retryInquiry">True only for read-only <c>check-invoice</c> inquiries; false for invoice creation.</param>
         /// <param name="cancellationToken">Caller cancellation token.</param>
         /// <returns>Deserialized provider response with raw JSON retained for protected diagnostics.</returns>
+        /// <remarks>Only an explicit configuration failure is known to precede HTTP dispatch. Other local failures can follow a successful POST.</remarks>
+        /// <exception cref="MissingConfigurationException">Missing merchant token or API URL before any request.</exception>
+        /// <exception cref="UniquePayApiException">The request failed or the response could not be parsed.</exception>
+        /// <example><code>await SendFormAsync&lt;UniquePayCheckInvoiceResponse&gt;("api/check-invoice", fields, true, token);</code></example>
         private async Task<T> SendFormAsync<T>(
             string relativePath,
             IReadOnlyDictionary<string, string> fields,
@@ -147,9 +151,9 @@ namespace Adminbot.Infrastructure.Payments
             where T : UniquePayResponseBase
         {
             if (string.IsNullOrWhiteSpace(_options.BusinessToken))
-                throw new InvalidOperationException("UniquePay business token is not configured.");
+                throw new MissingConfigurationException("UniquePay business token is not configured.");
             if (_httpClient.BaseAddress == null)
-                throw new InvalidOperationException("UniquePay API base URL is not configured.");
+                throw new MissingConfigurationException("UniquePay API base URL is not configured.");
 
             var timeout = TimeSpan.FromSeconds(Math.Clamp(_options.RequestTimeoutSeconds, 5, 120));
             PaymentHttpResponse response;

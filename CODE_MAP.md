@@ -71,6 +71,10 @@
   and historical Telegram handlers) and the live `SwapinoPaymentInfos` table remain untouched; unused `Domain/Swapino.cs`
   and unregistered `ZibalHttpServer`/`ZibalPaymentCheckerService` are retained without removing migrations.
   See `PaymentGatewayContractTests.cs` and `ArchitectureTests.cs`.
+  Recovery: NOWPayments merchant-list lookups require a compatible local reference and a matching
+  detail payment ID; never accept a conflicting order/invoice. HooshPay and NOWPayments exception
+  text excludes provider bodies and URLs. UniquePay malformed successes, redirects and unknown
+  local errors stay inquiry-only; only explicit preflight rejection or definitive 4xx can close creation.
 
 - Issues #9/#11 connection guide: `ConnectionGuideFlow` renders the shared Android/v2rayNG, iOS/V2Box and Windows/v2rayN
   chooser for owned and tenant home menus, legacy installation entries and new-purchase delivery. The guide opens a

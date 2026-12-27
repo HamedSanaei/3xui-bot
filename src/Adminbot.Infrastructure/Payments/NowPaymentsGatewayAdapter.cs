@@ -256,8 +256,13 @@ namespace Adminbot.Infrastructure.Payments
         /// <summary>Searches recent merchant payments by saved invoice or order id using JWT bearer authentication.</summary>
         /// <param name="invoiceId">Optional persisted NOWPayments invoice id.</param>
         /// <param name="orderId">Optional persisted local order id.</param>
-        /// <param name="cancellationToken">Cancellation token.</param>
-        /// <returns>Authoritative payment status when found; otherwise null.</returns>
+        /// <param name="cancellationToken">Caller cancellation for authentication, discovery and the final status read.</param>
+        /// <returns>Unsettled status evidence matching the persisted references and provider payment ID, or null if absent or inconsistent.</returns>
+        /// <remarks>Authenticates only if necessary. The list is a hint, never evidence to credit a wallet.
+        /// Callers must still verify amount, currency, purpose and paid status before settlement.</remarks>
+        /// <exception cref="InvalidOperationException">Required merchant authentication is missing.</exception>
+        /// <exception cref="NowPaymentsApiException">The provider rejects the request or returns an unusable payload.</exception>
+        /// <example><code>var status = await client.FindPaymentStatusByInvoiceOrOrderAsync(invoiceId, orderId, token);</code></example>
         public async Task<NowPaymentsPaymentStatusResult?> FindPaymentStatusByInvoiceOrOrderAsync(
             string? invoiceId,
             string? orderId,
@@ -273,15 +278,14 @@ namespace Adminbot.Infrastructure.Payments
                 cancellationToken,
                 useBearerToken: true);
 
-            var match = FindPaymentToken(response, invoiceId, orderId);
-            if (match == null)
+            var paymentId = FindPaymentToken(response, invoiceId, orderId)?["payment_id"]?.Value<string>();
+            if (string.IsNullOrWhiteSpace(paymentId))
                 return null;
 
-            var paymentId = match["payment_id"]?.Value<string>();
-            if (!string.IsNullOrWhiteSpace(paymentId))
-                return await GetPaymentStatusAsync(paymentId, cancellationToken);
-
-            return match.ToObject<NowPaymentsPaymentStatusResult>();
+            // The merchant list and detail read are not atomic. Never bind an unrelated row during recovery.
+            var detail = await GetPaymentStatusAsync(paymentId, cancellationToken);
+            return string.Equals(paymentId, detail.payment_id, StringComparison.Ordinal)
+                && MatchesReferences(invoiceId, orderId, detail.invoice_id, detail.order_id) ? detail : null;
         }
 
         /// <summary>Converts Iranian toman to quote currency using only canonical IRT live quotes or explicit-unit fallback.</summary>
@@ -523,6 +527,13 @@ namespace Adminbot.Infrastructure.Payments
             return null;
         }
 
+        /// <summary>Finds a candidate payment in the provider's paged array or nested JSON wrapper.</summary>
+        /// <param name="token">Optional untrusted provider response or subtree, never logged.</param>
+        /// <param name="invoiceId">Optional stored invoice ID from the current merchant payment.</param>
+        /// <param name="orderId">Optional case-sensitive local order reference for that payment.</param>
+        /// <returns>The first compatible object containing a payment ID, or null when no candidate matches.</returns>
+        /// <remarks>The caller must request authoritative detail. A list entry cannot authorize settlement.</remarks>
+        /// <example><code>var candidate = FindPaymentToken(response, invoiceId, orderId);</code></example>
         private static JToken? FindPaymentToken(JToken? token, string? invoiceId, string? orderId)
         {
             if (token == null) return null;
@@ -534,11 +545,7 @@ namespace Adminbot.Infrastructure.Payments
                 {
                     var tokenInvoiceId = obj["invoice_id"]?.Value<string>();
                     var tokenOrderId = obj["order_id"]?.Value<string>();
-                    var invoiceMatches = !string.IsNullOrWhiteSpace(invoiceId) &&
-                                         string.Equals(tokenInvoiceId, invoiceId, StringComparison.OrdinalIgnoreCase);
-                    var orderMatches = !string.IsNullOrWhiteSpace(orderId) &&
-                                       string.Equals(tokenOrderId, orderId, StringComparison.OrdinalIgnoreCase);
-                    if (invoiceMatches || orderMatches) return obj;
+                    if (MatchesReferences(invoiceId, orderId, tokenInvoiceId, tokenOrderId)) return obj;
                 }
                 foreach (var property in obj.Properties())
                 {
@@ -555,6 +562,23 @@ namespace Adminbot.Infrastructure.Payments
                 }
             }
             return null;
+        }
+
+        /// <summary>Matches a legacy single reference or a compatible pair without accepting a contradictory identifier.</summary>
+        /// <param name="invoiceId">Optional persisted provider invoice ID, never logged.</param>
+        /// <param name="orderId">Optional persisted local merchant order ID, case-sensitive.</param>
+        /// <param name="observedInvoice">Optional provider invoice ID on one candidate.</param>
+        /// <param name="observedOrder">Optional local order ID echoed by the same provider candidate.</param>
+        /// <returns>True for at least one comparable identifier and no conflicting identifier; not proof of payment.</returns>
+        /// <remarks>Uses the same invoice and merchant key casing as settlement. Missing identifiers do not match each other.</remarks>
+        /// <example><code>MatchesReferences("i", "o", "i", "other"); // false</code></example>
+        private static bool MatchesReferences(string? invoiceId, string? orderId, string? observedInvoice, string? observedOrder)
+        {
+            var checkInvoice = !string.IsNullOrWhiteSpace(invoiceId) && !string.IsNullOrWhiteSpace(observedInvoice);
+            var checkOrder = !string.IsNullOrWhiteSpace(orderId) && !string.IsNullOrWhiteSpace(observedOrder);
+            return (checkInvoice || checkOrder)
+                && (!checkInvoice || string.Equals(invoiceId, observedInvoice, StringComparison.OrdinalIgnoreCase))
+                && (!checkOrder || string.Equals(orderId, observedOrder, StringComparison.Ordinal));
         }
     }
 }
@@ -1234,30 +1258,24 @@ namespace Adminbot.Domain
         /// <summary>Raw provider response body for protected diagnostics.</summary>
         public string ResponseBody { get; }
 
-        /// <summary>Optional sanitized request body.</summary>
+        /// <summary>Optional protected request data. Do not log; it may contain a private callback URL.</summary>
         public string? RequestBody { get; }
 
-        /// <summary>Creates a NOWPayments API exception without credentials.</summary>
+        /// <summary>Preserves structured diagnostics without rendering URLs, order identity or payloads in logs.</summary>
         /// <param name="requestMethod">HTTP verb.</param>
         /// <param name="requestUri">Target URI.</param>
         /// <param name="statusCode">HTTP status code.</param>
         /// <param name="responseBody">Response body text.</param>
-        /// <param name="requestBody">Optional sanitized request body.</param>
+        /// <param name="requestBody">Optional protected request body, never raw authentication credentials.</param>
+        /// <remarks>Only the HTTP status is safe to include in generic exception messages. Raw fields are for restricted diagnostics.</remarks>
         public NowPaymentsApiException(string requestMethod, string requestUri, int statusCode, string responseBody, string? requestBody = null)
-            : base($"NOWPayments API request failed with status {statusCode} for {requestMethod} {requestUri}: {responseBody}")
+            : base($"NOWPayments API request failed with status {statusCode}.")
         {
             RequestMethod = requestMethod;
             RequestUri = requestUri;
             StatusCode = statusCode;
             ResponseBody = responseBody;
             RequestBody = requestBody;
-        }
-
-        /// <summary>Returns detailed diagnostic output without credentials.</summary>
-        /// <returns>Formatted diagnostic text.</returns>
-        public override string ToString()
-        {
-            return $"{base.ToString()}\nRequestMethod: {RequestMethod}\nRequestUri: {RequestUri}\nStatusCode: {StatusCode}\nRequestBody: {RequestBody}\nResponseBody: {ResponseBody}";
         }
     }
 }
