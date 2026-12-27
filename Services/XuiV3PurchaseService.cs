@@ -50,13 +50,15 @@ public class XuiV3PurchaseService
 
     private readonly IConfiguration _configuration;
     private readonly AppConfig _appConfig;
+    /// <summary>Production's validated catalog owner; isolated tools with plain configuration retain their file reader.</summary>
+    private readonly RuntimeConfigurationProvider _runtime;
     private readonly XuiV3CreationOperationStore _creationOperations;
 
     /// <summary>Shared live global sale/renewal permission, checked explicitly at unpaid admission rather than inside pricing or paid settlement.</summary>
     public IServiceSalesAvailability SalesAvailability { get; }
 
     /// <summary>Creates the shared catalog and durable provisioning service.</summary>
-    /// <param name="configuration">Required runtime pricing and private transport configuration.</param>
+    /// <param name="configuration">Required private host root with validated settings and catalog, or a standalone tool's configuration.</param>
     /// <param name="contextFactory">Optional factory override for isolated tooling; production injects its configured users.db factory.</param>
     /// <param name="salesAvailability">Optional explicit global policy. Production DI supplies the shared singleton; isolated callers without one receive a real policy initialized from their own configuration flags.</param>
     /// <remarks>Retains catalog configuration and a context factory; no live database context is shared across customer provisioning calls. Pricing/audience resolvers remain independent of sale versus renewal permission so accepted payments can settle.</remarks>
@@ -66,9 +68,10 @@ public class XuiV3PurchaseService
         IServiceSalesAvailability salesAvailability = null)
     {
         _configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
+        _runtime = (configuration as IConfigurationRoot)?.Providers.OfType<RuntimeConfigurationProvider>().SingleOrDefault();
         _appConfig = configuration.Get<AppConfig>() ?? new AppConfig();
         SalesAvailability = salesAvailability ?? new ServiceSalesAvailabilityService(_appConfig,
-            Path.GetFullPath("./Data/configuration.json"),
+            _runtime?.Source.EditorPath(nameof(AppConfig.NormalSaleEnabled)) ?? Path.GetFullPath("./Data/configuration.json"),
             Microsoft.Extensions.Logging.Abstractions.NullLogger<ServiceSalesAvailabilityService>.Instance);
         _creationOperations = new(contextFactory ?? new UserDbContextFactory(
             new Microsoft.EntityFrameworkCore.DbContextOptionsBuilder<UserDbContext>()
@@ -83,9 +86,8 @@ public class XuiV3PurchaseService
     /// only after metered rules and opt-in unlimited fixed-tenant-price rules validate successfully.
     /// </returns>
     /// <remarks>
-    /// The file is re-read on every call, so operational changes to duration availability and prices take effect
-    /// without mutating database state. Invalid financial values fail before a wallet debit, tenant order, or XUI
-    /// account creation can use them.
+    /// The host detaches one complete validated generation. A rejected reload retains the last good generation.
+    /// Isolated callers without a host provider still read and validate their own file on demand.
     /// </remarks>
     /// <exception cref="FileNotFoundException">Thrown when the configured catalog file does not exist.</exception>
     /// <exception cref="InvalidOperationException">
@@ -100,6 +102,7 @@ public class XuiV3PurchaseService
     /// </example>
     public XuiV3ServicePlanCatalog LoadCatalog()
     {
+        if (_runtime?.Capture() is { } snapshot) return snapshot.Detached();
         var catalog = XuiV3ServicePlanCatalog.Load(_appConfig.XuiV3ServicePlansPath);
         ValidateCatalogPricingConfiguration(catalog);
         return catalog;
@@ -290,7 +293,20 @@ public class XuiV3PurchaseService
 
         // One authoritative enabled-service lookup for the whole class, so the commercial path and the placement-only
         // path can never disagree about which catalog entries exist or are switched on.
-        var service = FindService(selection.ServiceKey);
+        return ResolveOnService(FindService(selection.ServiceKey), selection, isColleague, adminActorTelegramUserId.HasValue);
+    }
+
+    /// <summary>Resolves a single role against a service already selected from a validated generation.</summary>
+    /// <param name="service">Detached, enabled global service matched by the caller to the selection.</param>
+    /// <param name="selection">Required metered GB and duration or unlimited key, not proof of audience eligibility.</param>
+    /// <param name="isColleague">True for the colleague cost in toman; false for the public price.</param>
+    /// <param name="adminIssuance">True only after the caller has authenticated a configured administrator; never true during checkout.</param>
+    /// <returns>One unit in whole toman with placement and quota, not a settlement or authorization receipt.</returns>
+    /// <remarks>No catalog reads or wallet effects. Both tenant roles can reuse the same detached definition.</remarks>
+    /// <exception cref="InvalidOperationException">The requested volume, duration or plan is unavailable.</exception>
+    private static XuiV3ResolvedPurchase ResolveOnService(XuiV3ServiceDefinition service, XuiV3PurchaseSelection selection,
+        bool isColleague, bool adminIssuance)
+    {
 
         if (service.IsUnlimited)
         {
@@ -318,7 +334,7 @@ public class XuiV3PurchaseService
             throw new InvalidOperationException("TrafficGb is required for metered plans.");
 
         var minimumTrafficGb = GetMinimumTrafficGb(service);
-        if (!adminActorTelegramUserId.HasValue && selection.TrafficGb.Value < minimumTrafficGb)
+        if (!adminIssuance && selection.TrafficGb.Value < minimumTrafficGb)
             throw new InvalidOperationException($"Minimum traffic for service '{service.Key}' is {minimumTrafficGb} GB.");
 
         if (!TryResolveDurationKey(service, selection.DurationKey, out var duration))
@@ -820,7 +836,6 @@ public class XuiV3PurchaseService
     /// <example>
     /// <code>
     /// var publicRate = purchaseService.ResolveTenantPurchase(selection, isColleague: false);
-    /// var baseRate = purchaseService.ResolveTenantPurchase(selection, isColleague: true);
     /// </code>
     /// </example>
     public XuiV3ResolvedPurchase ResolveTenantPurchase(XuiV3PurchaseSelection selection, bool isColleague)
@@ -830,6 +845,18 @@ public class XuiV3PurchaseService
             throw new InvalidOperationException($"Unlimited plan '{selection?.UnlimitedPlanKey}' is not available for tenant storefronts.");
 
         return resolved;
+    }
+
+    /// <summary>Resolves both global tenant price inputs against exactly one eligible service generation.</summary>
+    /// <param name="selection">Required tenant purchase or renewal selection; no administrative bypass is allowed.</param>
+    /// <returns>Detached public and colleague unit prices in toman, sharing one selected service.</returns>
+    /// <remarks>The store applies its own manual or percentage policy afterwards. Does not reprice paid orders or touch a wallet.</remarks>
+    /// <exception cref="InvalidOperationException">The selection is unavailable or hidden from tenant customers.</exception>
+    /// <example><code>var (customer, cost) = purchases.ResolveTenantQuote(selection);</code></example>
+    internal (XuiV3ResolvedPurchase Public, XuiV3ResolvedPurchase Cost) ResolveTenantQuote(XuiV3PurchaseSelection selection)
+    {
+        var customer = ResolveTenantPurchase(selection, false);
+        return (customer, ResolveOnService(customer.Service, selection, isColleague: true, adminIssuance: false));
     }
 
     /// <summary>

@@ -102,6 +102,12 @@ class Activation:
 
     def config(self, tree):
         result = run(tree / "Adminbot", "--release-preflight", cwd=tree, timeout=45)
+        # Both binaries must understand the active layout. A pre-split rollback binary could otherwise
+        # report a valid drain budget while silently using stale credentials or pricing from legacy Data.
+        marker = self.data / "configuration.mode"
+        if marker.exists() or marker.is_symlink():
+            require(not marker.is_symlink() and marker.is_file() and marker.read_bytes().strip() == b"split-v1"
+                    and "ConfigurationLayout=split-v1" in result.splitlines(), "unsupported configuration layout")
         match = re.fullmatch(r"DrainSeconds=(\d+)", result.splitlines()[-1])
         require(match and 31 <= int(match[1]) <= 630, "cannot prove shutdown drain budget")
         return int(match[1])

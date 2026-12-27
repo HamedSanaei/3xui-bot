@@ -28,6 +28,34 @@ using Microsoft.Extensions.Logging.Abstractions;
 /// </remarks>
 public class Program
 {
+    /// <summary>Applies the same typed module and feature checks before startup, promotion, conversion and live reload.</summary>
+    /// <param name="configuration">Complete private binder input for one host; never log values or raw exceptions.</param>
+    /// <remarks>Exercises options only. No allocation of receivers, databases, payment clients or outbound requests.</remarks>
+    /// <exception cref="InvalidOperationException">One or more required features are unsafe or incomplete.</exception>
+    /// <example><code>Program.ValidateConfiguration(candidate);</code></example>
+    internal static void ValidateConfiguration(IConfiguration configuration)
+    {
+        var appConfig = configuration.Get<AppConfig>() ?? new AppConfig();
+        appConfig.DatabaseCleanup ??= new DatabaseCleanupOptions();
+        appConfig.DatabaseCleanup.Validate();
+        ReferralConfigurationValidator.ValidateConfigurationAndThrow(configuration);
+        ValidateXuiV3LinkChangeConfiguration(appConfig);
+        ValidateXuiV3VolumeReminderConfiguration(appConfig);
+        ValidateOwnedColleagueTrialConfiguration(appConfig);
+        ValidateTetraminatorConfiguration(appConfig);
+        ValidateAtlasPayConfiguration(appConfig);
+        ValidateTenantStorefrontConfiguration(appConfig);
+        ValidateTenantOrderNotificationConfiguration(appConfig);
+        // Cross-cutting fatal checks that no single feature validator owns: an explicitly enabled feature whose
+        // required panel URL is missing or unusable, a structurally invalid panel URL, and two application databases
+        // pointed at the same file. Telegram log destinations are deliberately NOT checked here: they are reported as
+        // sanitized warnings after bot hydration so a logging misconfiguration can never stop the process from starting.
+        ConfigurationPreflight.ValidateEnabledFeatures(appConfig);
+        TelegramUpdateScheduler.ValidateConfiguration(appConfig);
+        TenantStoreStore.ValidateConfiguration(appConfig);
+        _ = (appConfig.TelegramEndpointRouting ?? new TelegramEndpointRoutingOptions()).ValidateAndSnapshot();
+    }
+
     /// <summary>
     /// Builds the ASP.NET host, applies migrations, synchronizes bot instances, and starts HTTP plus Telegram processing.
     /// </summary>
@@ -36,11 +64,13 @@ public class Program
     /// <remarks>
     /// <c>--release-info</c> prints only immutable build and compatibility evidence. <c>--release-preflight</c>
     /// validates the active configuration and catalog without opening a listener, migrating or starting any jobs.
+    /// Offline configuration commands emit editor schemas, export a new candidate, verify it or explicitly create a cutover marker.
+    /// They never start the host. Run activation only with the operator's exclusive access to Data.
     /// <c>--migration-check</c> exits before host construction and validates both real EF migration models against
     /// isolated temporary databases. <c>--recover-missed-tenant-card-receipts</c> also exits before host construction
     /// and queues (or, in its default dry run, only reports) receipt re-upload reminders for tenant card orders whose
     /// receipt image was dropped before the image-document fix; it starts no listener, receiver, or worker. Normal
-    /// startup prints the embedded commit and exact content-root Data/configuration.json source before loading private
+    /// startup prints the embedded commit and selected content-root entry point before loading private
     /// configuration, then preserves migrate-before-receiver ordering. No assembly-directory fallback can shadow the source.
     /// Durable identity-bound endpoint routes are hydrated before any hosted
     /// sender/receiver starts; pending migration states never fall back to Cloud merely because the process restarted.
@@ -54,6 +84,33 @@ public class Program
     /// </remarks>
     static async Task Main(string[] args)
     {
+        if (args.Any(arg => arg.StartsWith("--configuration-", StringComparison.Ordinal)))
+        {
+            try
+            {
+                var root = Directory.GetCurrentDirectory();
+                switch (args)
+                {
+                    case ["--configuration-schema", var module]:
+                        Console.WriteLine(ConfigurationSchema.Create(module).ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+                        return;
+                    case ["--configuration-export"]: ConfigurationTransfer.Export(root); break;
+                    case ["--configuration-compare"]: ConfigurationTransfer.Verify(root, activate: false); break;
+                    case ["--configuration-activate"]: ConfigurationTransfer.Verify(root, activate: true); break;
+                    case ["--configuration-check"]:
+                        using (new ApplicationConfigurationSource(root).LoadValidated(watch: false)) { }
+                        break;
+                    default: throw new ArgumentException("Unknown configuration operation.");
+                }
+                Console.WriteLine("Configuration operation succeeded.");
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Configuration operation rejected. ErrorType={ex.GetType().Name}");
+                Environment.ExitCode = 1;
+            }
+            return;
+        }
         if (args is ["--release-info"])
         {
             Console.WriteLine(ReleaseReadiness.Identity());
@@ -98,35 +155,16 @@ public class Program
         // Configuration readers and existing editors must share the host content root, not a stale assembly-directory Data copy.
         var configurationSource = new Adminbot.Domain.ApplicationConfigurationSource(builder.Environment.ContentRootPath);
         Console.WriteLine($"[Configuration] path: {configurationSource.FilePath}");
-        var configuration = configurationSource.Load();
-        using var configurationLifetime = configuration as IDisposable;
+        using var configuration = configurationSource.LoadValidated(watch: args is not ["--release-preflight"]);
         var appConfig = configuration.Get<AppConfig>() ?? new AppConfig();
         appConfig.DatabaseCleanup ??= new DatabaseCleanupOptions();
-        appConfig.DatabaseCleanup.Validate();
-        ReferralConfigurationValidator.ValidateConfigurationAndThrow(configuration);
-        ValidateXuiV3LinkChangeConfiguration(appConfig);
-        ValidateXuiV3VolumeReminderConfiguration(appConfig);
-        ValidateOwnedColleagueTrialConfiguration(appConfig);
-        ValidateTetraminatorConfiguration(appConfig);
-        ValidateAtlasPayConfiguration(appConfig);
-        ValidateTenantStorefrontConfiguration(appConfig);
-        ValidateTenantOrderNotificationConfiguration(appConfig);
-        // Cross-cutting fatal checks that no single feature validator owns: an explicitly enabled feature whose
-        // required panel URL is missing or unusable, a structurally invalid panel URL, and two application databases
-        // pointed at the same file. Telegram log destinations are deliberately NOT checked here: they are reported as
-        // sanitized warnings after bot hydration so a logging misconfiguration can never stop the process from starting.
-        ConfigurationPreflight.ValidateEnabledFeatures(appConfig);
 
         if (args is ["--release-preflight"])
         {
-            TelegramUpdateScheduler.ValidateConfiguration(appConfig);
-            TenantStoreStore.ValidateConfiguration(appConfig);
-            var catalog = XuiV3ServicePlanCatalog.Load(appConfig.XuiV3ServicePlansPath);
-            XuiV3PurchaseService.ValidateCatalogPricingConfiguration(catalog);
             // Copy checks and the systemd unit must address the same shared files, never a fallback empty database.
-            if (!catalog.Services.Any(x => x.IsEnabled) ||
-                !ReleaseReadiness.SharedPathsMatch(appConfig))
+            if (!ReleaseReadiness.SharedPathsMatch(appConfig, configurationSource))
                 throw new InvalidOperationException("Release configuration is incompatible with the shared layout.");
+            Console.WriteLine(configurationSource.IsSplit ? "ConfigurationLayout=split-v1" : "ConfigurationLayout=legacy");
             Console.WriteLine($"DrainSeconds={appConfig.TelegramUpdateShutdownDrainSeconds + 30}");
             return;
         }
@@ -139,7 +177,6 @@ public class Program
         Console.WriteLine($"[TelegramOutbox] path: {telegramOutboxDatabasePath}");
         ConfigureWebServer(builder, appConfig);
 
-        builder.Services.AddSingleton(configurationSource);
         RegisterApplicationServices(builder.Services, configuration, appConfig, builder.Environment.ContentRootPath);
 
         builder.Host.UseDefaultServiceProvider(options => { options.ValidateScopes = true; options.ValidateOnBuild = true; });
@@ -186,11 +223,12 @@ public class Program
     /// <param name="services">Required application service collection.</param>
     /// <param name="configuration">Runtime configuration; private values must never be written to logs or test output.</param>
     /// <param name="appConfig">Validated application options with resolved absolute database paths.</param>
-    /// <param name="contentRootPath">Application content root for local configuration and logging outbox paths.</param>
+    /// <param name="contentRootPath">Absolute host root for isolated settings readers and logging outbox paths.</param>
     /// <remarks>Singletons never capture scoped database contexts. Legacy coordinated handler graphs are scoped to one execution; state and wallet stores own shorter contexts.
     /// Owner handlers share the bounded token-probe cache but retain isolated tenant selections.
     /// The immutable product catalog and notice handler are shared, but receipt claims use bot plus sender.
     /// Release readiness observes the existing scheduler and receiver generations; it never starts another poller.
+    /// Global administrator toggles persist only in the module owning the key, using the layout pinned to the startup root.
     /// Backup channels resolve nonblank global configuration before the default-owned channel; the dispatcher supplies durable fallback.
     /// The colleague trial store shares a global per-user Tehran-day allowance across owned bots, without retaining a context.
     /// The single IServiceSalesAvailability snapshot governs customer sale/renewal admission in every owned and tenant bot.
@@ -211,6 +249,9 @@ public class Program
     public static void RegisterApplicationServices(IServiceCollection services, IConfiguration configuration, AppConfig appConfig, string contentRootPath)
     {
         var telegramOutboxDatabasePath = Path.Combine(contentRootPath, "Data", "telegram-log-outbox.db");
+        var source = (configuration as IConfigurationRoot)?.Providers.OfType<RuntimeConfigurationProvider>().SingleOrDefault()?.Source
+            ?? new ApplicationConfigurationSource(contentRootPath);
+        services.AddSingleton(source);
         services.AddSingleton<IConfiguration>(configuration);
         services.AddSingleton(appConfig);
         services.AddSingleton((appConfig.TelegramEndpointRouting ?? new TelegramEndpointRoutingOptions()).ValidateAndSnapshot());
@@ -226,25 +267,25 @@ public class Program
         services.AddSingleton<IPaymentGatewayAvailability>(sp =>
             new PaymentGatewayAvailabilityService(
                 appConfig,
-                Path.Combine(contentRootPath, "Data", "configuration.json"),
+                source.EditorPath(nameof(AppConfig.HooshPayEnabled)),
                 sp.GetRequiredService<ILogger<PaymentGatewayAvailabilityService>>()));
         // The latest-client-download switch is a global singleton reading the same byte-preserving configuration file, so
         // an administrator toggle changes the live snapshot without an application restart.
         services.AddSingleton<IClientDownloadAvailability>(sp =>
             new ClientDownloadAvailabilityService(
                 appConfig,
-                Path.Combine(contentRootPath, "Data", "configuration.json"),
+                source.EditorPath(ClientDownloadAvailabilityService.ConfigurationPropertyName),
                 sp.GetRequiredService<ILogger<ClientDownloadAvailabilityService>>()));
         // No logger dependency: the Telegram logger provider itself consumes this global preference.
         services.AddSingleton(new TrialAccountLoggingSettings(
-            appConfig, Path.Combine(contentRootPath, "Data", "configuration.json")));
+            appConfig, source.EditorPath(TrialAccountLoggingSettings.ConfigurationPropertyName)));
         services.AddSingleton(new PhoneVerificationSettings(
-            appConfig, Path.Combine(contentRootPath, "Data", "configuration.json")));
+            appConfig, source.EditorPath(PhoneVerificationSettings.ConfigurationPropertyName)));
         // One persisted permission snapshot governs unpaid sale/renewal admission across every owned and tenant bot.
         services.AddSingleton<IServiceSalesAvailability>(sp =>
             new ServiceSalesAvailabilityService(
                 appConfig,
-                Path.Combine(contentRootPath, "Data", "configuration.json"),
+                source.EditorPath(nameof(AppConfig.NormalSaleEnabled)),
                 sp.GetRequiredService<ILogger<ServiceSalesAvailabilityService>>()));
         // One shared release resolver for owned and tenant bots, so the asset-selection rules cannot diverge between them.
         services.AddSingleton<IClientReleaseService>(sp =>

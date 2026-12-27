@@ -1,7 +1,6 @@
 using System.Globalization;
 using Adminbot.Domain;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Configuration;
 
 namespace Adminbot.Services;
 
@@ -56,7 +55,7 @@ public sealed class TenantCardReceiptRecoveryOptions
     /// Gets or sets an explicit <c>users.db</c> path, used to scan a copy or a non-standard installation.
     /// </summary>
     /// <remarks>
-    /// When null the path is read from <c>./Data/configuration.json</c> relative to the current directory and resolved
+    /// When null the path is read from the selected Data layout relative to the current directory and resolved
     /// exactly like application startup.
     /// </remarks>
     public string UsersDatabasePath { get; set; }
@@ -847,7 +846,7 @@ public static class TenantCardReceiptRecoveryCli
     /// <returns>An absolute path to an existing users.db file.</returns>
     /// <exception cref="FileNotFoundException">No users.db exists at the resolved location.</exception>
     /// <remarks>
-    /// The configured path is read from <c>./Data/configuration.json</c> relative to the current directory, matching
+    /// The configured path is read from the selected Data layout relative to the current directory, matching
     /// the content root the serving application uses, so a command run from the install directory targets the same
     /// file. An explicit option makes it possible to dry-run against an offline copy.
     /// </remarks>
@@ -875,25 +874,16 @@ public static class TenantCardReceiptRecoveryCli
     /// Reads the configured users.db path from the private configuration file without exposing any other value.
     /// </summary>
     /// <param name="contentRoot">Directory the command was run from.</param>
-    /// <returns>The configured relative or absolute path, or null when configuration is absent or unreadable.</returns>
-    /// <remarks>Only <see cref="AppConfig.UserDatabasePath" /> is read; tokens, secrets, and bot configuration are ignored.</remarks>
+    /// <returns>Configured path or null for the conventional default when the key or legacy file is absent.</returns>
+    /// <remarks>Never fall back to another users.db on a malformed split layout. No secrets are printed.</remarks>
+    /// <exception cref="InvalidDataException">The active configuration could not be safely resolved.</exception>
     private static string ReadConfiguredUsersDatabasePath(string contentRoot)
     {
-        var configurationPath = Path.Combine(contentRoot, "Data", "configuration.json");
-        if (!File.Exists(configurationPath))
+        var source = new ApplicationConfigurationSource(contentRoot);
+        if (!source.IsSplit && !File.Exists(source.FilePath))
             return null;
-        try
-        {
-            var configuration = new ConfigurationBuilder()
-                .AddJsonFile(configurationPath, optional: true)
-                .Build();
-            var configured = configuration["UserDatabasePath"];
-            return string.IsNullOrWhiteSpace(configured) ? null : configured;
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            return null;
-        }
+        var configured = source.ReadSettings(out _)[nameof(AppConfig.UserDatabasePath)]?.GetValue<string>();
+        return string.IsNullOrWhiteSpace(configured) ? null : configured;
     }
 
     /// <summary>

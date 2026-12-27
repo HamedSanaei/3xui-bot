@@ -87,6 +87,20 @@ class ActivationTests(unittest.TestCase):
         self.assertEqual(h.seal(h.candidate).read_text(), fingerprint(h.candidate))
         self.assertEqual(h.checks, 2)
 
+    def test_split_requires_positive_layout_proof_from_both_binaries(self):
+        """An old executable can validate legacy files but must not become the rollback target after cutover."""
+        host = self.host
+        marker = host.data / "configuration.mode"
+        marker.write_bytes(b"split-v1")
+        for tree in (host.previous, host.candidate):
+            with patch("activate_release.run", return_value="DrainSeconds=120"):
+                with self.assertRaisesRegex(RuntimeError, "unsupported configuration layout"):
+                    Activation.config(host, tree)
+            with patch("activate_release.run", return_value="ConfigurationLayout=split-v1\nDrainSeconds=120"):
+                self.assertEqual(Activation.config(host, tree), 120)
+        self.assertEqual(marker.read_bytes(), b"split-v1")
+        self.assertEqual(host.events, [])
+
     def test_live_schema_evidence_detects_pending_or_unknown_migrations(self):
         data = self.host.root / "isolated"
         data.mkdir()

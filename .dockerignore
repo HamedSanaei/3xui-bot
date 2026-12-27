@@ -1,0 +1,7 @@
+# The build stage needs the host's persistence sources, never runtime state or private layouts.
+Data/*
+!Data/*.cs
+**/bin/
+**/obj/
+artifacts/
+published/

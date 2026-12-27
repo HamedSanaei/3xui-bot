@@ -412,17 +412,20 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
   receipt table (balance mutation + receipt commit atomically in one credentials.db transaction; see the Wallet
   Operations section). Referral must not add tables, columns, or models to this database.
 - `Data/configuration.json`: app-level settings and owned bot configs. Secrets live here locally and must not be copied into docs.
-- `Domain/ApplicationConfigurationSource.cs` loads only the explicit host content-root `Data/configuration.json`, shared with
-  existing editors/database paths; startup prints the absolute source and endpoint technical views show it. Unbased JSON
-  loading previously selected an assembly-directory shadow in an isolated reproduction. No fallback/example/private rewrite.
+- `Domain/ApplicationConfigurationSource.cs` pins one layout under the explicit host content root. Default: the two
+  existing files. Only `Data/configuration.mode` = `split-v1` selects `Data/Configuration/`. Never mix the layouts,
+  recover from an example, infer activation from a directory or copy private data into an artifact.
 - `Data/configuration.example.json`: sanitized configuration template including referral, four-gateway enable/readiness, panel, and bot logger/backup channel settings; all gateway switches and secrets default to off/empty placeholders. Its first key is a `_readme` array that states it is an illustrative template and NOT a schema or key whitelist, and that it must never be used to prune a real configuration. Eight test files load it as configuration, so every value added to it is deliberately equal to the documented `AppConfig` default (zero behavior change) and deployment-specific sections (pricing tables, Gozargah site sync, TLS paths, `DatabaseCleanup`/`Performance`, legacy single-bot fallback keys) stay intentionally omitted. See `docs/deployment.md` → “Configuration change safety”.
 - Startup configuration validation (`Domain/ConfigurationPreflight.cs`) is the single cross-cutting configuration gate. `ValidateEnabledFeatures` is **fatal** and runs in `Program.Main` beside the per-feature `Validate*` methods, before DI and before any migration: it rejects an explicitly enabled feature whose required panel URL is missing/unusable (`volumeExpirationReminderEnabled` + no `xuiV3ApiBaseUrl`), a non-blank `xuiV3ApiBaseUrl` that is not an absolute HTTP/HTTPS URL, and `userDatabasePath`/`credentialsDatabasePath` resolving to the same file. `AccountExpiryReminderEnabled` is deliberately **not** a fatal gate because it defaults to `true`, which would make an intentionally panel-less deployment unbootable. `DescribeStartupReport` is **warn-only**, runs after bot hydration, and reports a missing Telegram logger channel, a missing backup channel, and a missing panel URL. The validator never reads/rewrites/prunes/backfills a configuration file, never rejects an unknown key (the binder ignores them, so older and newer configurations stay mutually usable), and never echoes a configured value, chat id, token, or secret. Tests: `Adminbot.Tests/ConfigurationPreflightTests.cs`.
 - `Data/xui-v3-service-plans.json`: XUI v3 service catalog, inbounds, metered per-GB/per-day/lifetime pricing,
   duration availability, unlimited fair-usage plans, per-storefront unlimited audience/price policies, and
   `minimumTrafficGb`.
-- [Refactoring roadmap](docs/refactoring/ROADMAP.md), phase 3: the seven-file `Data/Configuration/` layout is
-  planned only. Keep the current configuration and catalog paths until explicit cutover and parity checks.
-  Configuration history, a database-backed settings store and tariff versioning are outside this phase.
+- [Phase 3 configuration runbook](docs/configuration/README.md): offline `--configuration-export` creates a
+  fresh candidate; `--configuration-compare` verifies lossless parity before a separate operator cutover. Keep both
+  originals. `Domain/Configuration/` owns section routing, private references, shared inbound groups and plan policies.
+  `Program.ValidateConfiguration` and `RuntimeConfigurationProvider` gate startup, preflight and validated reload.
+  Invalid changes retain the last complete snapshot. Startup options still need restart. Five panel editors target
+  their module atomically. `ResolveTenantQuote` freezes both roles together; never reprice a paid order.
 - Historical migration filenames and `[Migration("timestamp_name")]` ids are immutable database history. Their CLR
   types use PascalCase to keep current compilers warning-free; never rename the files or attribute ids as cleanup.
 

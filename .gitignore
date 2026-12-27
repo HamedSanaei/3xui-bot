@@ -139,6 +139,9 @@ bin
 
 Data/servers.json
 Data/configuration.json
+Data/Configuration/
+Data/.configuration-*/
+Data/configuration.mode*
 
 Data/credentials_backup.db
 Data/credentials.db

@@ -206,9 +206,12 @@ certificate verification, guess a TLS downgrade, or replay a business POST to di
 
 ## Configuration change safety
 
-`Data/configuration.json` is persistent runtime state, not a build artifact. It is excluded from publish and from
-release synchronization, it is the only file that carries real panel credentials and deployment-specific values, and
-no script in this repository writes, prunes, or regenerates it.
+`Data/configuration.json` is persistent runtime state, not a build artifact. It stays authoritative with its
+configured catalog until a separate operator cutover. For the opt-in layout follow the
+[configuration runbook](configuration/README.md). Protect the entire Data directory including the original pair,
+the mode marker and the split private store. Both binaries must prove split support before automatic switching.
+Deployments must never rewrite these files. Legacy path references below refer to the equivalent owning module
+after cutover; edit only one layout.
 
 An outage was caused by a human pruning this file against a `configuration.example.json` taken from a different branch.
 That procedure is now explicitly forbidden:

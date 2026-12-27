@@ -66,6 +66,12 @@ namespace Adminbot.Domain
         public string Currency { get; set; } = "toman";
         public List<XuiV3ServiceDefinition> Services { get; set; } = new List<XuiV3ServiceDefinition>();
 
+        /// <summary>Detaches the cached host catalog for an existing mutable legacy consumer.</summary>
+        /// <returns>A complete copy in the original display order, safe to retain across a reload.</returns>
+        /// <remarks>No I/O or financial effects. Changes to this result never affect other bots or later quotes.</remarks>
+        internal XuiV3ServicePlanCatalog Detached() =>
+            new() { Version = Version, Currency = Currency, Services = Services.ConvertAll(service => service.Detached()) };
+
         public static XuiV3ServicePlanCatalog Load(string path)
         {
             if (string.IsNullOrWhiteSpace(path))
@@ -137,6 +143,24 @@ namespace Adminbot.Domain
 
         public bool IsUnlimited => string.Equals(Kind, XuiV3ServiceKinds.Unlimited, StringComparison.OrdinalIgnoreCase);
 
+        /// <summary>Detaches every mutable nested option before a service leaves the catalog cache.</summary>
+        /// <returns>A service definition with independent prices, policies and ordered lists.</returns>
+        /// <remarks>Sharing an inbound group never makes a normal and unlimited service share mutable state.</remarks>
+        internal XuiV3ServiceDefinition Detached()
+        {
+            var copy = (XuiV3ServiceDefinition)MemberwiseClone();
+            copy.InboundIds = InboundIds?.ToList();
+            copy.InboundProfileKeys = InboundProfileKeys?.ToList();
+            copy.FallbackInboundTypes = FallbackInboundTypes?.ToList();
+            copy.TrafficOptionsGb = TrafficOptionsGb?.ToList();
+            copy.PricePerGb = PricePerGb?.Detached();
+            copy.PricePerDay = PricePerDay?.Detached();
+            copy.CustomDurationDays = CustomDurationDays?.Detached();
+            copy.DurationOptions = DurationOptions?.ConvertAll(option => option.Detached());
+            copy.UnlimitedPlans = UnlimitedPlans?.ConvertAll(plan => plan.Detached());
+            return copy;
+        }
+
         /// <summary>
         /// Gets the configured per-GB price for a normal customer or colleague.
         /// </summary>
@@ -194,6 +218,10 @@ namespace Adminbot.Domain
     /// </summary>
     public class XuiV3RolePrice
     {
+        /// <summary>Copies both global rate roles together for a detached quote.</summary>
+        /// <returns>Independent user and colleague rates in whole toman.</returns>
+        internal XuiV3RolePrice Detached() => (XuiV3RolePrice)MemberwiseClone();
+
         public long User { get; set; }
         public long Colleague { get; set; }
 
@@ -212,6 +240,10 @@ namespace Adminbot.Domain
     /// </remarks>
     public class XuiV3DurationOption
     {
+        /// <summary>Copies a duration before exposing its mutable legacy properties.</summary>
+        /// <returns>An independent preset preserving its key, eligibility and day count.</returns>
+        internal XuiV3DurationOption Detached() => (XuiV3DurationOption)MemberwiseClone();
+
         /// <summary>
         /// Gets or sets the stable callback and persisted-selection key, such as <c>life</c> or <c>m2</c>.
         /// </summary>
@@ -241,6 +273,10 @@ namespace Adminbot.Domain
     /// </remarks>
     public class XuiV3CustomDurationDaysOptions
     {
+        /// <summary>Copies the custom duration policy for one detached service.</summary>
+        /// <returns>Independent eligibility and whole-day boundaries.</returns>
+        internal XuiV3CustomDurationDaysOptions Detached() => (XuiV3CustomDurationDaysOptions)MemberwiseClone();
+
         /// <summary>Gets or sets whether typed custom-day selections are accepted for the owning service.</summary>
         public bool IsEnabled { get; set; }
 
@@ -264,6 +300,15 @@ namespace Adminbot.Domain
     /// </remarks>
     public class XuiV3UnlimitedPlan
     {
+        /// <summary>Detaches all audience flags, quota and nested role rates from the cache.</summary>
+        /// <returns>An independent plan preserving tenant visibility and any fixed public-rate policy.</returns>
+        internal XuiV3UnlimitedPlan Detached()
+        {
+            var copy = (XuiV3UnlimitedPlan)MemberwiseClone();
+            copy.Price = Price?.Detached();
+            return copy;
+        }
+
         public string Key { get; set; }
         public string DisplayName { get; set; }
         public int Days { get; set; }

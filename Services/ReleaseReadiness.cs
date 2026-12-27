@@ -33,12 +33,14 @@ public sealed class ReleaseReadiness(BotRegistry registry,
 
     /// <summary>Confirms that the candidate will open the exact databases and catalog checked under its Data link.</summary>
     /// <param name="config">Required startup configuration, evaluated from the candidate's working directory.</param>
+    /// <param name="source">Required layout pinned by this process, not an independently selected path.</param>
     /// <returns>False for any unsupported custom location; no files are created or modified.</returns>
     /// <remarks>Applies only to automatic promotion, not ordinary host startup.</remarks>
-    internal static bool SharedPathsMatch(AppConfig config) =>
+    internal static bool SharedPathsMatch(AppConfig config, ApplicationConfigurationSource source) =>
         Path.GetFullPath(config.UserDatabasePath) == Path.GetFullPath("Data/users.db") &&
         Path.GetFullPath(config.CredentialsDatabasePath) == Path.GetFullPath("Data/credentials.db") &&
-        Path.GetFullPath(config.XuiV3ServicePlansPath) == Path.GetFullPath("Data/xui-v3-service-plans.json");
+        Path.GetFullPath(config.XuiV3ServicePlansPath) == Path.GetFullPath(source.IsSplit
+            ? "Data/Configuration/service-plans.json" : "Data/xui-v3-service-plans.json");
 
     /// <summary>Answers fresh PID-bound challenges only with live scheduler, owned receivers and readable storage.</summary>
     /// <param name="stoppingToken">Canceled when this exact host starts shutdown.</param>

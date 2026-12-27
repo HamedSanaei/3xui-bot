@@ -68,6 +68,8 @@
           CopyToOutputDirectory="PreserveNewest"
           CopyToPublishDirectory="PreserveNewest" />
     <!-- Production Data is shared state and must never be copied into an immutable release artifact. -->
+    <Content Remove="Data\Configuration\**;Data\.configuration-*\**;Data\configuration.mode*;docs\configuration\**" />
+    <None Remove="Data\Configuration\**;Data\.configuration-*\**;Data\configuration.mode*" />
     <Content Update="Data\**" CopyToPublishDirectory="Never" />
     <None Update="Data\**" CopyToPublishDirectory="Never" />
     <!-- Sensitive operational telemetry must not enter either build output or published application content. -->

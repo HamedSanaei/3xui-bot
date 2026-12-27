@@ -5607,7 +5607,7 @@ public partial class TenantBotService
     /// <param name="cancellationToken">Token that cancels Telegram and read-only XUI operations for this update.</param>
     /// <returns>A task that completes after the HTML summary and confirmation keyboard are sent to the customer.</returns>
     /// <remarks>
-    /// The preview is tenant-isolated and uses tenant sale pricing, but traffic and expiry arithmetic come from the
+    /// The preview uses the same catalog snapshot as both tenant rates, but traffic and expiry arithmetic come from the
     /// shared renewal policy. Active unlimited accounts show direct quota addition; expired unlimited accounts show
     /// replacement quota and a first-connection duration after reset. Metered renewals show the effective storefront
     /// per-GB and per-day calculation without exposing the tenant owner's colleague base rates. Fresh account data is
@@ -5700,7 +5700,6 @@ public partial class TenantBotService
         }
 
         var selection = BuildTenantRenewSelectionFromState(user);
-        var resolved = _purchaseService.ResolveTenantPurchase(selection, false);
         TenantPriceResult price;
         try { price = CalculateTenantPrice(tenant, selection); }
         catch (TenantPriceUnavailableException)
@@ -5708,6 +5707,7 @@ public partial class TenantBotService
             await RecoverUnavailableTenantRenewPriceAsync(botClient, chatId, tenant, service, user, cancellationToken);
             return;
         }
+        var resolved = price.Selection;
         var priceBreakdownText = BuildTenantMeteredPriceBreakdownText(tenant, resolved, price.SalePriceToman);
         var discount = ReadTenantRenewDiscountSelection(user, tenant, selection, price.SalePriceToman, price.BaseCostToman);
         if (!discount.Success)
@@ -7510,6 +7510,7 @@ public partial class TenantBotService
     /// verified online fulfillment from card-to-card fulfillment that waits for the tenant owner's receipt approval and
     /// may take longer.
     /// Global sale permission is checked before rendering any purchase confirmation or creating its discount quote.
+    /// The ordinary preview uses the public plan detached with this quote, never a later catalog generation.
     /// One read-only exact-owner funding evaluation drives every provider option. Underfunding uses live central gateways
     /// regardless of saved opt-outs and omits the owner's personal card; first creation freshly checks funding again.
     /// </remarks>
@@ -7527,7 +7528,7 @@ public partial class TenantBotService
             return;
         }
         var Price = CalculateTenantPrice(tenant, selection);
-        var resolved = _purchaseService.ResolveTenantPurchase(selection, false);
+        var resolved = Price.Selection;
         var priceBreakdownText = BuildTenantMeteredPriceBreakdownText(tenant, resolved, Price.SalePriceToman);
         var Text = "📌 <b>پیش‌فاکتور خرید</b>\n\n" +
                    $"سرویس: <b>{Html(XuiCustomerServiceText.Label(resolved.Service))}</b>\n" +
@@ -14363,7 +14364,7 @@ public partial class TenantBotService
     /// profit. The result is detached and callers persist it on the tenant order before settlement.
     /// </returns>
     /// <remarks>
-    /// Both roles resolve against the current catalog. Percent mode retains the historical public-at-zero,
+    /// Both roles share a single validated catalog snapshot. Percent mode retains the historical public-at-zero,
     /// colleague-plus-markup-at-positive and TenantUsesUserPrice behavior. Manual mode requires current per-unit
     /// or plan colleague floors and a final whole-order floor; no missing price falls back to public pricing.
     /// Admitted orders retain this result even when the storefront changes later. This method has no wallet,
@@ -14384,8 +14385,7 @@ public partial class TenantBotService
     private TenantPriceResult CalculateTenantPrice(BotInstance tenant, XuiV3PurchaseSelection selection,
         IReadOnlyDictionary<string, Dictionary<string, long>> unlimitedPrices = null)
     {
-        var PUBLICRESOLVED = _purchaseService.ResolveTenantPurchase(selection, false);
-        var COLLEAGUERESOLVED = _purchaseService.ResolveTenantPurchase(selection, true);
+        var (PUBLICRESOLVED, COLLEAGUERESOLVED) = _purchaseService.ResolveTenantQuote(selection);
         var BASECOST = COLLEAGUERESOLVED.PriceToman;
         var sale = PUBLICRESOLVED.PriceToman;
 
@@ -14403,6 +14403,7 @@ public partial class TenantBotService
             {
                 return new TenantPriceResult
                 {
+                    Selection = PUBLICRESOLVED,
                     SalePriceToman = sale,
                     BaseCostToman = BASECOST,
                     ProfitToman = Math.Max(0, sale - BASECOST)
@@ -14422,6 +14423,7 @@ public partial class TenantBotService
 
         return new TenantPriceResult
         {
+            Selection = PUBLICRESOLVED,
             SalePriceToman = sale,
             BaseCostToman = BASECOST,
             ProfitToman = Math.Max(0, sale - BASECOST)
@@ -17237,6 +17239,9 @@ public partial class TenantBotService
     /// </remarks>
     private sealed class TenantPriceResult
     {
+        /// <summary>Detached public-role selection for presentation only, not an authorization or a paid-order rate source.</summary>
+        public XuiV3ResolvedPurchase Selection { get; init; }
+
         /// <summary>Gets or sets the exact amount charged to the tenant customer in Iranian toman.</summary>
         public long SalePriceToman { get; set; }
 

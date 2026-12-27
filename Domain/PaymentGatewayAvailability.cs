@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 
 namespace Adminbot.Domain;
 
@@ -324,7 +325,7 @@ public static class RootBooleanJsonFileEditor
     private static readonly AsyncKeyedGate ConfigurationWrites = new();
 
     /// <summary>
-    /// Sets one case-sensitive root boolean property without reserializing unrelated JSON content.
+    /// Sets one binder-matched root boolean without changing its spelling or unrelated bytes.
     /// </summary>
     /// <param name="path">Existing UTF-8 JSON file path. The containing directory must be writable.</param>
     /// <param name="propertyName">Exact ASCII root property name, without quotes.</param>
@@ -333,10 +334,11 @@ public static class RootBooleanJsonFileEditor
     /// <returns>A task that completes after the replacement file is durably moved over the original.</returns>
     /// <remarks>
     /// The method replaces only the four or five bytes of an existing <c>true</c>/<c>false</c> token. When the key is
-    /// absent it inserts one ASCII root property immediately before the root closing brace. A temporary file in the
+    /// absent it inserts one ASCII root property after the opening brace. A temporary file in the
     /// same directory is flushed with write-through semantics before <see cref="File.Replace(string,string,string)"/>.
     /// All in-process boolean editors share a per-file gate across read and replacement. Windows path keys are
     /// case-insensitive; unrelated configuration files remain independent. External/manual writers are not locked.
+    /// Unix replacement files are created with the source's access restrictions before writing private content.
     /// </remarks>
     /// <exception cref="OperationCanceledException">The caller cancels while waiting, reading or writing before replacement.</exception>
     /// <exception cref="IOException">The configuration file cannot be read or atomically replaced.</exception>
@@ -372,13 +374,13 @@ public static class RootBooleanJsonFileEditor
 
         try
         {
-            await using (var stream = new FileStream(
-                             tempPath,
-                             FileMode.CreateNew,
-                             FileAccess.Write,
-                             FileShare.None,
-                             bufferSize: 4096,
-                             options: FileOptions.Asynchronous | FileOptions.WriteThrough))
+            var options = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None,
+                Options = FileOptions.Asynchronous | FileOptions.WriteThrough
+            };
+            if (!OperatingSystem.IsWindows()) options.UnixCreateMode = File.GetUnixFileMode(fullPath);
+            await using (var stream = new FileStream(tempPath, options))
             {
                 await stream.WriteAsync(updated, cancellationToken);
                 await stream.FlushAsync(cancellationToken);
@@ -394,155 +396,44 @@ public static class RootBooleanJsonFileEditor
     }
 
     /// <summary>
-    /// Produces new JSON bytes by editing one boolean token at object depth one.
+    /// Validates the entire document before editing one root boolean, preserving comments and key casing.
     /// </summary>
     /// <param name="source">Original UTF-8 JSON bytes, including any BOM, formatting, Persian text, and emoji.</param>
     /// <param name="propertyName">Exact ASCII root property name.</param>
     /// <param name="value">Boolean value to encode as lowercase JSON.</param>
     /// <returns>Updated bytes with every unrelated byte copied verbatim.</returns>
+    /// <remarks>Use the reader's byte offsets, not a textual search: comments and nested keys may contain the same text.</remarks>
     /// <exception cref="InvalidDataException">Thrown when the document has no root object or the target is not boolean.</exception>
     internal static byte[] ReplaceOrInsertRootBoolean(byte[] source, string propertyName, bool value)
     {
         ArgumentNullException.ThrowIfNull(source);
-        var property = Encoding.ASCII.GetBytes(propertyName);
-        var replacement = value ? "true"u8.ToArray() : "false"u8.ToArray();
-        var depth = 0;
-        var inString = false;
-        var escaped = false;
-        var rootClosingBrace = -1;
-
-        for (var index = 0; index < source.Length; index++)
+        var bom = source.AsSpan().StartsWith(Encoding.UTF8.Preamble) ? Encoding.UTF8.Preamble.Length : 0;
+        var reader = new Utf8JsonReader(source.AsSpan(bom), new JsonReaderOptions
+            { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true, AllowMultipleValues = false });
+        try
         {
-            var current = source[index];
-            if (inString)
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+                throw new InvalidDataException("Expected a root configuration object.");
+            var insert = bom + (int)reader.BytesConsumed;
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var offset = -1;
+            var length = 0;
+            while (reader.Read())
             {
-                if (escaped)
-                {
-                    escaped = false;
-                    continue;
-                }
-
-                if (current == (byte)'\\')
-                {
-                    escaped = true;
-                    continue;
-                }
-
-                if (current == (byte)'"')
-                    inString = false;
-                continue;
+                if (reader.TokenType != JsonTokenType.PropertyName || reader.CurrentDepth != 1) continue;
+                var name = reader.GetString();
+                if (!names.Add(name)) throw new InvalidDataException("Repeated root property.");
+                if (!string.Equals(name, propertyName, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!reader.Read() || reader.TokenType is not (JsonTokenType.True or JsonTokenType.False))
+                    throw new InvalidDataException("Root property is not a boolean.");
+                offset = bom + (int)reader.TokenStartIndex;
+                length = reader.ValueSpan.Length;
             }
-
-            if (current == (byte)'"')
-            {
-                if (depth == 1 && MatchesProperty(source, index + 1, property))
-                {
-                    var propertyEnd = index + 1 + property.Length;
-                    if (propertyEnd < source.Length && source[propertyEnd] == (byte)'"')
-                    {
-                        var tokenStart = FindBooleanValueStart(source, propertyEnd + 1);
-                        var tokenLength = MatchBooleanLength(source, tokenStart);
-                        if (tokenLength == 0)
-                            throw new InvalidDataException($"Root JSON property '{propertyName}' is not a boolean.");
-                        return Splice(source, tokenStart, tokenLength, replacement);
-                    }
-                }
-
-                inString = true;
-                continue;
-            }
-
-            if (current == (byte)'{')
-                depth++;
-            else if (current == (byte)'}')
-            {
-                if (depth == 1)
-                    rootClosingBrace = index;
-                depth--;
-            }
+            if (offset >= 0) return Splice(source, offset, length, value ? "true"u8.ToArray() : "false"u8.ToArray());
+            var line = $"{DetectNewline(source)}  \"{propertyName}\": {(value ? "true" : "false")}{(names.Count > 0 ? "," : "")}";
+            return Splice(source, insert, 0, Encoding.ASCII.GetBytes(line));
         }
-
-        if (rootClosingBrace < 0)
-            throw new InvalidDataException("Configuration JSON does not contain a complete root object.");
-
-        var newline = DetectNewline(source);
-        var beforeBrace = rootClosingBrace - 1;
-        while (beforeBrace >= 0 && IsWhitespace(source[beforeBrace]))
-            beforeBrace--;
-        var needsComma = beforeBrace >= 0 && source[beforeBrace] != (byte)'{';
-        var insertionText =
-            $"{(needsComma ? "," : string.Empty)}{newline}  \"{propertyName}\": {(value ? "true" : "false")}{newline}";
-        return Splice(source, rootClosingBrace, 0, Encoding.UTF8.GetBytes(insertionText));
-    }
-
-    /// <summary>
-    /// Checks an exact ASCII property name at the supplied byte offset.
-    /// </summary>
-    /// <param name="source">Original JSON bytes.</param>
-    /// <param name="offset">First byte after the opening quote.</param>
-    /// <param name="property">ASCII property-name bytes.</param>
-    /// <returns><c>true</c> when all property bytes match case-sensitively.</returns>
-    private static bool MatchesProperty(byte[] source, int offset, byte[] property)
-    {
-        if (offset + property.Length >= source.Length)
-            return false;
-        for (var i = 0; i < property.Length; i++)
-        {
-            if (source[offset + i] != property[i])
-                return false;
-        }
-
-        return true;
-    }
-
-    /// <summary>
-    /// Locates the first non-whitespace value byte following a root property name and colon.
-    /// </summary>
-    /// <param name="source">Original JSON bytes.</param>
-    /// <param name="offset">Byte immediately after the property closing quote.</param>
-    /// <returns>Offset of the first boolean token byte.</returns>
-    /// <exception cref="InvalidDataException">Thrown when the colon or value is missing.</exception>
-    private static int FindBooleanValueStart(byte[] source, int offset)
-    {
-        while (offset < source.Length && IsWhitespace(source[offset]))
-            offset++;
-        if (offset >= source.Length || source[offset] != (byte)':')
-            throw new InvalidDataException("Root JSON property is missing its colon.");
-        offset++;
-        while (offset < source.Length && IsWhitespace(source[offset]))
-            offset++;
-        if (offset >= source.Length)
-            throw new InvalidDataException("Root JSON property is missing its value.");
-        return offset;
-    }
-
-    /// <summary>
-    /// Returns the length of a lowercase JSON boolean token at the supplied offset.
-    /// </summary>
-    /// <param name="source">Original JSON bytes.</param>
-    /// <param name="offset">Candidate token start.</param>
-    /// <returns>Four for <c>true</c>, five for <c>false</c>, or zero for another token.</returns>
-    private static int MatchBooleanLength(byte[] source, int offset)
-    {
-        if (MatchesAsciiToken(source, offset, "true"u8))
-            return 4;
-        if (MatchesAsciiToken(source, offset, "false"u8))
-            return 5;
-        return 0;
-    }
-
-    /// <summary>
-    /// Checks one fixed ASCII token within a byte array.
-    /// </summary>
-    /// <param name="source">Original bytes.</param>
-    /// <param name="offset">Candidate token start.</param>
-    /// <param name="token">ASCII token bytes.</param>
-    /// <returns><c>true</c> when the complete token matches.</returns>
-    private static bool MatchesAsciiToken(byte[] source, int offset, ReadOnlySpan<byte> token)
-    {
-        if (offset < 0 || offset + token.Length > source.Length)
-            return false;
-        return source.AsSpan(offset, token.Length).SequenceEqual(token);
+        catch (JsonException) { throw new InvalidDataException("Invalid configuration document."); }
     }
 
     /// <summary>
@@ -584,11 +475,4 @@ public static class RootBooleanJsonFileEditor
         return Environment.NewLine;
     }
 
-    /// <summary>
-    /// Identifies JSON whitespace bytes permitted around a property name, colon, or value.
-    /// </summary>
-    /// <param name="value">Candidate UTF-8 byte.</param>
-    /// <returns><c>true</c> for space, tab, carriage return, or line feed.</returns>
-    private static bool IsWhitespace(byte value)
-        => value is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n';
 }
