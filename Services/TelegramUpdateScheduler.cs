@@ -1,5 +1,7 @@
 using Adminbot.Domain;
 using Adminbot.Domain.Logging;
+using Adminbot.Domain.Routing;
+using Adminbot.Telegram.Routing;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using Telegram.Bot.Types;
@@ -190,9 +192,10 @@ public sealed class TelegramUpdateScheduler : ITelegramUpdateScheduler, IHostedS
     public static void ValidateConfiguration(AppConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
-        if (config.TelegramUpdateMaxConcurrency is < 1 or > 256) throw new ArgumentOutOfRangeException(nameof(config.TelegramUpdateMaxConcurrency));
-        if (config.TelegramUpdateQueueCapacity is < 1 or > 100000) throw new ArgumentOutOfRangeException(nameof(config.TelegramUpdateQueueCapacity));
-        if (config.TelegramUpdateShutdownDrainSeconds is < 1 or > 600) throw new ArgumentOutOfRangeException(nameof(config.TelegramUpdateShutdownDrainSeconds));
+        new TelegramQueueLimits(
+            config.TelegramUpdateMaxConcurrency,
+            config.TelegramUpdateQueueCapacity,
+            config.TelegramUpdateShutdownDrainSeconds).Validate();
     }
 
     /// <summary>Recovers interrupted claims before starting the tracked coordinator.</summary>
@@ -268,8 +271,8 @@ public sealed class TelegramUpdateScheduler : ITelegramUpdateScheduler, IHostedS
                     ReadyQueries.Add(1);
                     var ready = await _store.ReadReadyAsync(_capacity, token);
                     var readyObservedTimestamp = Stopwatch.GetTimestamp();
-                    foreach (var idleBot in userCursors.Keys.Where(bot => !ready.Any(x => x.BotId == bot)).ToArray())
-                        userCursors.Remove(idleBot);
+                    var readyHeads = ready.Select(x => new TelegramLaneHead(x.Sequence, x.BotId, x.TelegramUserId)).ToList();
+                    TelegramLaneFairScheduler.PruneIdleCursors(readyHeads, userCursors);
                     if (DateTime.UtcNow >= nextMaintenance)
                     {
                         await _store.PruneAsync(token);
@@ -285,18 +288,12 @@ public sealed class TelegramUpdateScheduler : ITelegramUpdateScheduler, IHostedS
                             _logger.LogWarning("Telegram queue pressure. QueueDepth={QueueDepth} Capacity={Capacity} ActiveHandlers={ActiveHandlers} MaxConcurrency={MaxConcurrency}", depth, _capacity, ActiveHandlerCount, _concurrency);
                         nextPressureSample = DateTime.UtcNow.AddSeconds(10);
                     }
-                    var eligible = ready.Where(x => !active.ContainsKey(x.Sequence) && _executor.IsAvailable(x.BotId)).ToList();
+                    var eligible = readyHeads.Where(x => !active.ContainsKey(x.Sequence) && _executor.IsAvailable(x.BotId)).ToList();
                     while (active.Count < _concurrency && eligible.Count > 0)
                     {
-                        var bots = eligible.Select(x => x.BotId).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
-                        var next = bots.FindIndex(x => string.CompareOrdinal(x, _lastBot) > 0);
-                        var bot = bots[next < 0 ? 0 : next];
-                        var heads = eligible.Where(x => x.BotId == bot).OrderBy(x => x.TelegramUserId).ToList();
-                        var lastUser = userCursors.GetValueOrDefault(bot, -1);
-                        var head = heads.FirstOrDefault(x => x.TelegramUserId > lastUser) ?? heads[0];
-                        userCursors[bot] = head.TelegramUserId;
+                        var head = TelegramLaneFairScheduler.SelectNext(eligible, _lastBot, userCursors);
                         eligible.Remove(head);
-                        _lastBot = bot;
+                        _lastBot = head.BotId;
                         TelegramEndpointRuntimeGate.TelegramEndpointExecutionLease endpointLease = null;
                         // The claim and migration fence cannot race: rejected heads stay queued with their FIFO receipt intact.
                         if (_endpointGate != null && !_endpointGate.TryAcquireExecution(head.BotId, out endpointLease)) continue;
@@ -526,12 +523,8 @@ public sealed class TelegramUpdateScheduler : ITelegramUpdateScheduler, IHostedS
     /// <returns>A shared Telegram failure reason safe for local and operator logs, with server failures grouped and numeric fallback bounded.</returns>
     /// <remarks>Classification is diagnostic only: even an uncaught no-op remains execution_failed here. Semantic no-op handling belongs to the edit caller.</remarks>
     /// <example><code>var reason = GetTelegramFailureReason(new ApiRequestException("Forbidden", 403)); // telegram_forbidden</code></example>
-    private static string GetTelegramFailureReason(ApiRequestException exception)
-    {
-        if (TenantBotService.ISTELEGRAMMESSAGENOTMODIFIED(exception.ErrorCode, exception.Message))
-            return "telegram_message_not_modified";
-        return TelegramDeliveryFailureClassifier.Classify(exception);
-    }
+    private static string GetTelegramFailureReason(ApiRequestException exception) =>
+        TelegramDeliveryErrorClassifier.ClassifySchedulerApiFailure(exception);
 
     /// <summary>Retains full local wait detail and observes one connected operator incident without delivering it.</summary>
     /// <param name="item">Claimed private work item; only identity and timing metadata are used.</param>

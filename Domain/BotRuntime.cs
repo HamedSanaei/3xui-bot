@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Threading;
+using Adminbot.Domain.Conversations;
 using Telegram.Bot;
 
 namespace Adminbot.Domain
@@ -798,85 +799,136 @@ namespace Adminbot.Domain
         }
 
         /// <summary>
+        /// Projects this persisted row into the pure domain <see cref="ConversationStateSnapshot"/> used by
+        /// <see cref="ConversationStateTransition"/>.
+        /// </summary>
+        /// <returns>An immutable snapshot of all transient and long-lived fields on this bot/user row.</returns>
+        /// <remarks>
+        /// Used internally so persisted EF transitions and pure domain rules share one single source of truth.
+        /// </remarks>
+        public ConversationStateSnapshot ToConversationSnapshot() => new()
+        {
+            OwnerStoreId = OwnerStoreId,
+            OwnerDiscountDraftJson = OwnerDiscountDraftJson,
+            OwnerPricingDraftJson = OwnerPricingDraftJson,
+            RenewalDiscountSelectionJson = RenewalDiscountSelectionJson,
+            PurchaseDiscountQuoteId = PurchaseDiscountQuoteId,
+            SelectedCountry = SelectedCountry,
+            SelectedPeriod = SelectedPeriod,
+            Type = Type,
+            Flow = Flow,
+            LastStep = LastStep,
+            TotalGb = TotoalGB,
+            ConfigLink = ConfigLink,
+            SubLink = SubLink,
+            Email = Email,
+            ConfigPrice = _ConfigPrice,
+            LastFreeAcc = LastFreeAcc,
+            PaymentMethod = PaymentMethod,
+            RenewTargetUuid = RenewTargetUuid,
+            RenewalSessionId = RenewalSessionId,
+            PurchaseSessionId = PurchaseSessionId,
+            RenewalServiceResolutionMode = RenewalServiceResolutionMode,
+            AccountCounter = AccountCounter,
+            PendingAccountCount = PendingAccountCount,
+            PendingUserComment = PendingUserComment,
+            LastFreeNationalAcc = LastFreeNationalAcc,
+            LastFreeNormalAcc = LastFreeNormalAcc,
+            PendingReceiptOrderDbId = PendingReceiptOrderDbId
+        };
+
+        /// <summary>
         /// Applies every non-null field from a legacy User object while preserving omitted partial values.
         /// </summary>
         /// <param name="user">Partial legacy state update.</param>
         /// <remarks>
-        /// Null preserves stored nullable legacy fields; an explicit empty string clears string fields. Store switching
-        /// cancels both owner drafts even if the partial input also supplies a draft. A nullable quote id cannot
-        /// be cleared by a partial update; use <see cref="Clear"/> or an explicit tracked state update. Callers
-        /// persist this merge and independently revalidate renewal locks, discount selections and owner authorization.
+        /// Delegates transition rules to <see cref="ConversationStateTransition.ApplyPartial"/>. Null preserves stored
+        /// nullable legacy fields; an explicit empty string clears string fields. Store switching cancels both owner
+        /// drafts even if the partial input also supplies a draft. A nullable quote id cannot be cleared by a partial
+        /// update; use <see cref="Clear"/> or an explicit tracked state update. Callers persist this merge and
+        /// independently revalidate renewal locks, discount selections and owner authorization.
         /// </remarks>
         public void ApplyPartial(User user)
         {
-            bool switchingStore = user.OwnerStoreId != null &&
-                !string.Equals(OwnerStoreId, user.OwnerStoreId, StringComparison.Ordinal);
-            if (switchingStore)
+            var partial = new ConversationStateSnapshot
             {
-                OwnerDiscountDraftJson = null;
-                OwnerPricingDraftJson = null;
-            }
-            if (user.OwnerStoreId != null) OwnerStoreId = user.OwnerStoreId;
-            if (!switchingStore && user.OwnerDiscountDraftJson != null) OwnerDiscountDraftJson = user.OwnerDiscountDraftJson;
-            if (!switchingStore && user.OwnerPricingDraftJson != null) OwnerPricingDraftJson = user.OwnerPricingDraftJson;
-            if (user.RenewalDiscountSelectionJson != null) RenewalDiscountSelectionJson = user.RenewalDiscountSelectionJson;
-            if (user.PurchaseDiscountQuoteId.HasValue) PurchaseDiscountQuoteId = user.PurchaseDiscountQuoteId;
-            if (user.SelectedCountry != null) SelectedCountry = user.SelectedCountry;
-            if (user.SelectedPeriod != null) SelectedPeriod = user.SelectedPeriod;
-            if (user.Type != null) Type = user.Type;
-            if (user.LastStep != null) LastStep = user.LastStep;
-            if (user.TotoalGB != null) TotoalGB = user.TotoalGB;
-            if (user.ConfigLink != null) ConfigLink = user.ConfigLink;
-            if (user.SubLink != null) SubLink = user.SubLink;
-            if (user.Email != null) Email = user.Email;
-            if (user.Flow != null) Flow = user.Flow;
-            if (user._ConfigPrice != null) _ConfigPrice = user._ConfigPrice;
-            if (user.AccountCounter > AccountCounter) AccountCounter = user.AccountCounter;
-            if (user.PaymentMethod != PaymentMethod) PaymentMethod = user.PaymentMethod;
-            if (user.RenewTargetUuid != null) RenewTargetUuid = user.RenewTargetUuid;
-            if (user.RenewalSessionId != null) RenewalSessionId = user.RenewalSessionId;
-            if (user.PurchaseSessionId != null) PurchaseSessionId = user.PurchaseSessionId;
-            if (user.RenewalServiceResolutionMode != null) RenewalServiceResolutionMode = user.RenewalServiceResolutionMode;
-            if (user.PendingAccountCount > 0) PendingAccountCount = user.PendingAccountCount;
-            if (user.PendingUserComment != null) PendingUserComment = user.PendingUserComment;
-            if (user.LastFreeAcc > DateTime.MinValue) LastFreeAcc = user.LastFreeAcc;
-            if (user.LastFreeNationalAcc > DateTime.MinValue) LastFreeNationalAcc = user.LastFreeNationalAcc;
-            if (user.LastFreeNormalAcc > DateTime.MinValue) LastFreeNormalAcc = user.LastFreeNormalAcc;
-            UpdatedAtUtc = DateTime.UtcNow;
+                OwnerStoreId = user.OwnerStoreId,
+                OwnerDiscountDraftJson = user.OwnerDiscountDraftJson,
+                OwnerPricingDraftJson = user.OwnerPricingDraftJson,
+                RenewalDiscountSelectionJson = user.RenewalDiscountSelectionJson,
+                PurchaseDiscountQuoteId = user.PurchaseDiscountQuoteId,
+                SelectedCountry = user.SelectedCountry,
+                SelectedPeriod = user.SelectedPeriod,
+                Type = user.Type,
+                Flow = user.Flow,
+                LastStep = user.LastStep,
+                TotalGb = user.TotoalGB,
+                ConfigLink = user.ConfigLink,
+                SubLink = user.SubLink,
+                Email = user.Email,
+                ConfigPrice = user._ConfigPrice,
+                LastFreeAcc = user.LastFreeAcc,
+                PaymentMethod = user.PaymentMethod,
+                RenewTargetUuid = user.RenewTargetUuid,
+                RenewalSessionId = user.RenewalSessionId,
+                PurchaseSessionId = user.PurchaseSessionId,
+                RenewalServiceResolutionMode = user.RenewalServiceResolutionMode,
+                AccountCounter = user.AccountCounter,
+                PendingAccountCount = user.PendingAccountCount,
+                PendingUserComment = user.PendingUserComment,
+                LastFreeNationalAcc = user.LastFreeNationalAcc,
+                LastFreeNormalAcc = user.LastFreeNormalAcc
+            };
+            ApplySnapshot(ConversationStateTransition.ApplyPartial(ToConversationSnapshot(), partial));
         }
 
         /// <summary>
         /// Clears transient flow fields while keeping the bot/user row and long-lived counters.
         /// </summary>
         /// <remarks>
-        /// Renewal account locks, discount selections, both owner drafts and payment choice are cleared with the
-        /// conversation. Wallets, tenant orders, account metadata and state rows belonging to other bots are untouched;
-        /// the selected owner store is also cleared, canceling pending settings input.
+        /// Delegates reset semantics to <see cref="ConversationStateTransition.ClearTransient"/>. Renewal account locks,
+        /// discount selections, both owner drafts and payment choice are cleared with the conversation. Wallets, tenant
+        /// orders, account metadata, <see cref="PendingReceiptOrderDbId"/>, and state rows belonging to other bots are
+        /// untouched; the selected owner store is also cleared, canceling pending settings input.
         /// </remarks>
         public void Clear()
         {
-            OwnerStoreId = "";
-            OwnerDiscountDraftJson = null;
-            OwnerPricingDraftJson = null;
-            RenewalDiscountSelectionJson = null;
-            PurchaseDiscountQuoteId = null;
-            SelectedCountry = "";
-            SelectedPeriod = "";
-            Type = "";
-            LastStep = "";
-            Flow = "";
-            TotoalGB = "";
-            ConfigLink = "";
-            Email = "";
-            SubLink = "";
-            _ConfigPrice = "0";
-            PaymentMethod = "credit";
-            RenewTargetUuid = "";
-            RenewalSessionId = "";
-            PurchaseSessionId = "";
-            RenewalServiceResolutionMode = "";
-            PendingAccountCount = 0;
-            PendingUserComment = "";
+            ApplySnapshot(ConversationStateTransition.ClearTransient(ToConversationSnapshot()));
+        }
+
+        /// <summary>
+        /// Writes a pure domain <see cref="ConversationStateSnapshot"/> back onto this tracked EF row and updates
+        /// <see cref="UpdatedAtUtc"/>.
+        /// </summary>
+        /// <param name="snapshot">Validated next state snapshot produced by <see cref="ConversationStateTransition"/>.</param>
+        private void ApplySnapshot(ConversationStateSnapshot snapshot)
+        {
+            OwnerStoreId = snapshot.OwnerStoreId;
+            OwnerDiscountDraftJson = snapshot.OwnerDiscountDraftJson;
+            OwnerPricingDraftJson = snapshot.OwnerPricingDraftJson;
+            RenewalDiscountSelectionJson = snapshot.RenewalDiscountSelectionJson;
+            PurchaseDiscountQuoteId = snapshot.PurchaseDiscountQuoteId;
+            SelectedCountry = snapshot.SelectedCountry;
+            SelectedPeriod = snapshot.SelectedPeriod;
+            Type = snapshot.Type;
+            Flow = snapshot.Flow;
+            LastStep = snapshot.LastStep;
+            TotoalGB = snapshot.TotalGb;
+            ConfigLink = snapshot.ConfigLink;
+            SubLink = snapshot.SubLink;
+            Email = snapshot.Email;
+            _ConfigPrice = snapshot.ConfigPrice;
+            LastFreeAcc = snapshot.LastFreeAcc;
+            PaymentMethod = snapshot.PaymentMethod;
+            RenewTargetUuid = snapshot.RenewTargetUuid;
+            RenewalSessionId = snapshot.RenewalSessionId;
+            PurchaseSessionId = snapshot.PurchaseSessionId;
+            RenewalServiceResolutionMode = snapshot.RenewalServiceResolutionMode;
+            AccountCounter = snapshot.AccountCounter;
+            PendingAccountCount = snapshot.PendingAccountCount;
+            PendingUserComment = snapshot.PendingUserComment;
+            LastFreeNationalAcc = snapshot.LastFreeNationalAcc;
+            LastFreeNormalAcc = snapshot.LastFreeNormalAcc;
             UpdatedAtUtc = DateTime.UtcNow;
         }
     }

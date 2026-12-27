@@ -1,4 +1,5 @@
 using Adminbot.Services.Telemetry;
+using Adminbot.Telegram.Routing;
 using System.Diagnostics;
 using Microsoft.Extensions.Logging;
 using Telegram.Bot;
@@ -171,14 +172,13 @@ public static class TelegramCallbackAnswerPolicy
         }
     }
 
-    public static bool IsHarmlessStaleCallback(ApiRequestException ex)
-    {
-        if (ex?.ErrorCode != 400) return false;
-        var message = ex.Message ?? string.Empty;
-        return message.Contains("query is too old", StringComparison.OrdinalIgnoreCase) ||
-               message.Contains("query ID is invalid", StringComparison.OrdinalIgnoreCase) ||
-               message.Contains("response timeout expired", StringComparison.OrdinalIgnoreCase);
-    }
+    /// <summary>
+    /// Checks whether a Telegram 400 error indicates a harmless stale or expired callback query.
+    /// </summary>
+    /// <param name="ex">Telegram API exception returned by <c>answerCallbackQuery</c>.</param>
+    /// <returns><c>true</c> for stale or expired callback errors; otherwise <c>false</c>.</returns>
+    public static bool IsHarmlessStaleCallback(ApiRequestException ex) =>
+        TelegramDeliveryErrorClassifier.IsHarmlessStaleCallback(ex);
     private static void LogIfSlow(ILogger logger, long started, string botId, long? userId, string outcome, string errorType)
     {
         if (Stopwatch.GetElapsedTime(started).TotalMilliseconds < SlowThresholdMs) return;

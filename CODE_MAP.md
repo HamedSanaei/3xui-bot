@@ -23,6 +23,21 @@
   `BotVersionFlow`, `XuiCustomerServiceText`, `TelegramBotService`, `TenantBotService`, `XuiV3PurchaseService`)
   retain access checks, state, DB/file/HTTP I/O, and Telegram sending. See `TelegramPresentationTests.cs` and
   `ArchitectureTests.cs`.
+- Phase 6 (routing, access, and conversation state): `src/Adminbot.Domain` owns `BotOwnershipKind`,
+  `IranianPhoneNumber`, `TelegramAccessPolicy` (super-admin, global block, emergency inbox control, owned phone
+  gate, and stale storefront owner callback authorization), `ConversationKey`, `ConversationStateSnapshot`/
+  `ConversationStateTransition` (partial-update null preservation, store-switch draft cancellation, transient
+  clear preserving long-lived counters/trials/`PendingReceiptOrderDbId`), and `TelegramQueueLimits`/
+  `TelegramInboxTerminalPolicy`/`TelegramLaneFairScheduler`. `src/Adminbot.Application` owns
+  `TelegramNavigationCommandParser` (`/start`, owned-only `/refresh`, payment-return token boundaries),
+  `TelegramEmergencyCommandParser`, `TenantOwnerCallbackEnvelope` (64-byte/10m `TBM:`),
+  `MandatoryJoinMembershipCache`, and `ConversationResetCoordinator` + reset ports. `src/Adminbot.Telegram` owns
+  `TelegramUpdateAdmission`, `TelegramUpdateActorResolver`, `TelegramDeliveryErrorClassifier`,
+  `RenewalSelectorCoalescer`, `TelegramCallbackRouter`, and `TelegramPhoneContactValidator`. Root host services
+  (`BotRuntimeServices`, `TelegramUpdateInboxStore`, `TelegramUpdateScheduler`, `TelegramUpdateExecutor`,
+  `TelegramInboxAdminService`, `UserStateStore`, `XuiV3PurchaseSessionStore`, `PublicChannelPostManager`,
+  `TelegramBotService`, `TenantBotService`) delegate to these policies while remaining the sole receiver, durable
+  inbox/state writer, and business-effect owner. See `RoutingAndConversationTests.cs`.
 
 - Issues #9/#11 connection guide: `ConnectionGuideFlow` renders the shared Android/v2rayNG, iOS/V2Box and Windows/v2rayN
   chooser for owned and tenant home menus, legacy installation entries and new-purchase delivery. The guide opens a

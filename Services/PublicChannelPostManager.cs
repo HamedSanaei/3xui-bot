@@ -2,7 +2,9 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Threading.Channels;
+using Adminbot.Application.Conversations;
 using Adminbot.Domain;
+using Adminbot.Domain.Conversations;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -13,8 +15,11 @@ using Telegram.Bot.Types.Enums;
 /// <summary>Owns bounded, process-local public-channel compositions and one-shot background publication.</summary>
 /// <remarks>All update-lane APIs perform only memory operations. The single worker owns network work and files;
 /// per-draft locks protect admission, never database, filesystem or Telegram I/O. Restart never replays jobs.</remarks>
-public sealed partial class PublicChannelPostManager : BackgroundService
+public sealed partial class PublicChannelPostManager : BackgroundService, IPublicChannelDraftResetPort
 {
+    /// <inheritdoc />
+    void IPublicChannelDraftResetPort.CancelDraft(ConversationKey key) =>
+        CancelDraft(key.BotId, key.TelegramUserId);
     /// <summary>Maximum permitted bytes for each Telegram photo, including streaming downloads.</summary>
     private const long MaximumPhotoBytes = 10 * 1024 * 1024;
     /// <summary>Inactivity/armed-preview/completed-result retention interval.</summary>

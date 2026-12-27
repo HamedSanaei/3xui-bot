@@ -4,6 +4,7 @@ using System.Net;
 using System.Text;
 using Adminbot.Application.ClientDownloads;
 using Adminbot.Domain;
+using Adminbot.Domain.Access;
 using Adminbot.Domain.Logging;
 using Adminbot.Domain.Pricing;
 using Adminbot.Domain.TelegramUi;
@@ -13,6 +14,7 @@ using Adminbot.Services.TelegramEndpoints;
 using Adminbot.Telegram.Downloads;
 using Adminbot.Telegram.Formatting;
 using Adminbot.Telegram.Menus;
+using Adminbot.Telegram.Routing;
 using Adminbot.Telegram.Tariffs;
 using Adminbot.Telegram.Ui;
 using Adminbot.Utils;
@@ -648,8 +650,16 @@ public partial class TenantBotService
         }
         _selectedOwnerStore = await _workflow.ReadAsync(db => db.BotInstances.FirstOrDefaultAsync(
             x => x.Type == BotInstanceTypes.Tenant && x.OwnerTelegramUserId == CredUser.TelegramUserId && x.TenantStoreNumber == storeNumber, CancellationToken));
-        if (_selectedOwnerStore == null || (_selectedOwnerStore.UpdatedAtUtc ?? _selectedOwnerStore.CreatedAtUtc).Ticks != storeRevision
-            || (action != "panel" && User?.OwnerStoreId != _selectedOwnerStore.Id))
+        if (_selectedOwnerStore == null ||
+            !TelegramAccessPolicy.IsStorefrontOwnerCallbackAuthorized(
+                CredUser.TelegramUserId,
+                _selectedOwnerStore.OwnerTelegramUserId,
+                _selectedOwnerStore.TenantStoreNumber,
+                storeNumber,
+                (_selectedOwnerStore.UpdatedAtUtc ?? _selectedOwnerStore.CreatedAtUtc).Ticks,
+                storeRevision,
+                requireExactRevision: true) ||
+            (action != "panel" && User?.OwnerStoreId != _selectedOwnerStore.Id))
         {
             await SafeAnswerCallbackQueryAsync(botClient, CallbackQuery.Id, "این پنل قدیمی است؛ فروشگاه را دوباره انتخاب کنید.", cancellationToken: CancellationToken);
             await _state.ClearUserStatus(new User { Id = CredUser.TelegramUserId });
@@ -1107,13 +1117,8 @@ public partial class TenantBotService
     /// Tenant callbacks are intercepted before <see cref="XuiV3BotFlowService.TryHandleCallbackAsync"/> so they can
     /// never fall into the owned-bot wallet flow. The callback action is routing data only and grants no account access.
     /// </remarks>
-    private static bool IsTenantRenewCallbackAction(string action)
-    {
-        return string.Equals(action, "aren", StringComparison.Ordinal) ||
-               string.Equals(action, "asren", StringComparison.Ordinal) ||
-               string.Equals(action, "auren", StringComparison.Ordinal) ||
-               string.Equals(action, "rgo", StringComparison.Ordinal);
-    }
+    private static bool IsTenantRenewCallbackAction(string action) =>
+        TelegramCallbackRouter.IsTenantRenewCallbackAction(action);
 
     /// <summary>
     /// Starts a tenant renewal from an account card after reloading and authorizing the selected panel client.
@@ -14618,10 +14623,10 @@ public partial class TenantBotService
     /// <remarks>Other API failures are not semantic success, even if their description mentions the same words.</remarks>
     /// <example><code>var unchanged = ISTELEGRAMMESSAGENOTMODIFIED(exception.ErrorCode, exception.Message);</code></example>
     internal static bool ISTELEGRAMMESSAGENOTMODIFIED(int errorCode, string message) =>
-        errorCode == 400 && message?.Contains("message is not modified", StringComparison.OrdinalIgnoreCase) == true;
+        TelegramDeliveryErrorClassifier.IsMessageNotModified(errorCode, message);
 
     internal static bool ISTELEGRAMEDITTARGETMISSING(int errorCode, string message) =>
-        errorCode == 400 && message?.Contains("message to edit not found", StringComparison.OrdinalIgnoreCase) == true;
+        TelegramDeliveryErrorClassifier.IsEditTargetMissing(errorCode, message);
     /// <summary>Edits a message while treating only Telegram's message-not-modified response as success.</summary>
     /// <param name="botClient">Required Telegram transport belonging to the bot that owns the message.</param>
     /// <param name="chatId">Required Telegram chat identifier containing the message, not an internal tenant id.</param>

@@ -1,3 +1,4 @@
+using Adminbot.Telegram.Routing;
 using Telegram.Bot.Types;
 
 /// <summary>Separates one bot's user conversation from every other bot and user.</summary>
@@ -19,16 +20,7 @@ public static class TelegramUpdateIdentity
     /// <summary>Resolves the sender rather than the callback message's bot author or a group chat id.</summary>
     /// <param name="update">Required incoming Telegram update.</param>
     /// <returns>Actor Telegram user id, or zero when no reliable user is present.</returns>
-    /// <remarks>Anonymous channel posts and poll totals intentionally use the fallback lane.</remarks>
+    /// <remarks>Delegates to <see cref="TelegramUpdateActorResolver.ResolveInboxLaneUserId"/>. Anonymous channel posts and poll totals intentionally use the fallback lane.</remarks>
     public static long ResolveUserId(Update update) =>
-        update.CallbackQuery?.From?.Id ?? update.InlineQuery?.From?.Id ?? update.ChosenInlineResult?.From?.Id
-        ?? update.ShippingQuery?.From?.Id ?? update.PreCheckoutQuery?.From?.Id ?? update.PollAnswer?.User?.Id
-        ?? update.MyChatMember?.From?.Id ?? update.ChatMember?.From?.Id ?? update.ChatJoinRequest?.From?.Id
-        ?? ResolveMessageActor(update.Message) ?? ResolveMessageActor(update.EditedMessage) ?? 0;
-
-    /// <summary>Rejects the placeholder sender used for anonymous or channel-authored messages.</summary>
-    /// <param name="message">Nullable received or edited message.</param>
-    /// <returns>A reliable Telegram sender id, or null so the bot-level fallback lane is selected.</returns>
-    /// <remarks>SenderChat identifies a chat, not the person responsible for the update.</remarks>
-    private static long? ResolveMessageActor(Message message) => message?.SenderChat == null ? message?.From?.Id : null;
+        TelegramUpdateActorResolver.ResolveInboxLaneUserId(update);
 }

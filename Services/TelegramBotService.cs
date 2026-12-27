@@ -1,7 +1,11 @@
 using System.Text.RegularExpressions;
 using System.Diagnostics;
 using Adminbot.Application.ClientDownloads;
+using Adminbot.Application.Conversations;
+using AppRouting = Adminbot.Application.Routing;
 using Adminbot.Domain;
+using Adminbot.Domain.Access;
+using Adminbot.Domain.Conversations;
 using Adminbot.Domain.TelegramUi;
 using Adminbot.Services.AppleMobileConfig;
 using Adminbot.Services;
@@ -9,6 +13,7 @@ using Adminbot.Services.TelegramEndpoints;
 using Adminbot.Telegram.Downloads;
 using Adminbot.Telegram.Formatting;
 using Adminbot.Telegram.Menus;
+using Adminbot.Telegram.Routing;
 using Adminbot.Telegram.Ui;
 using Adminbot.Utils;
 
@@ -734,10 +739,13 @@ public partial class TelegramBotService
         if (telegramUserId <= 0)
             throw new ArgumentOutOfRangeException(nameof(telegramUserId), "A positive Telegram user id is required.");
 
-        cancellationToken.ThrowIfCancellationRequested();
-        _publicChannelPosts.CancelDraft(CurrentBot?.Id ?? BotContextAccessor.CurrentBotId, telegramUserId);
-        await _state.ClearUserStatus(new User { Id = telegramUserId });
-        _xuiV3PurchaseSessionStore.Clear(telegramUserId);
+        var key = ConversationKey.Create(CurrentBot?.Id, telegramUserId, BotContextAccessor.CurrentBotId);
+        await ConversationResetCoordinator.ResetConversationAsync(
+            key,
+            _state,
+            _xuiV3PurchaseSessionStore,
+            _publicChannelPosts,
+            cancellationToken);
     }
 
     /// <summary>
@@ -810,14 +818,12 @@ public partial class TelegramBotService
             return false;
 
         // Authorization is configuration-controlled. CredUser.IsColleague and tenant ownership confer no admin power.
-        if (!IsSuperAdminUser(message.From.Id))
-            return false;
-
-        // The global platform panel exists only inside owned bots; tenant and assistant contexts must not reach it.
-        var botType = CurrentBot?.Type ?? BotContextAccessor.CurrentBotType;
-        if (string.IsNullOrWhiteSpace(botType))
-            botType = BotInstanceTypes.Owned;
-        if (!string.Equals(botType, BotInstanceTypes.Owned, StringComparison.OrdinalIgnoreCase))
+        var botKind = BotOwnershipKindParser.TryParse(CurrentBot?.Type ?? BotContextAccessor.CurrentBotType, out var parsedKind)
+            ? parsedKind
+            : string.IsNullOrWhiteSpace(CurrentBot?.Type ?? BotContextAccessor.CurrentBotType)
+                ? BotOwnershipKind.Owned
+                : BotOwnershipKind.Tenant;
+        if (!TelegramAccessPolicy.CanAccessOwnedSuperAdminPanel(botKind, message.From.Id, _appConfig.AdminsUserIds))
             return false;
 
         // High-priority navigation: abandon any stale bot-scoped conversation (XUI admin/customer/renewal/purchase/
@@ -991,7 +997,7 @@ public partial class TelegramBotService
 
             await _userActivityLog.LogCallbackAsync(callbackQuery, callbackCredUser, callbackIsSuperAdmin, cancellationToken);
 
-            if (!callbackIsSuperAdmin && callbackCredUser?.IsBlocked == true)
+            if (TelegramAccessPolicy.IsGloballyBlocked(callbackIsSuperAdmin, callbackCredUser?.IsBlocked == true))
             {
                 await SafeAnswerCallbackQueryAsync(botClient,
                     callbackQueryId: callbackQuery.Id,
@@ -1162,8 +1168,7 @@ public partial class TelegramBotService
         if (message.From == null)
             return;
 
-        List<long> allowedValues = _appConfig.AdminsUserIds;
-        var isSuperAdmin = message.From != null && allowedValues != null && allowedValues.Contains(message.From.Id);
+        var isSuperAdmin = message.From != null && IsSuperAdminUser(message.From.Id);
         var messageCredUser = message.From == null
             ? null
             : await _credentialsDbContext.GetUserStatus(GetCreduserFromMessage(message));
@@ -1174,25 +1179,22 @@ public partial class TelegramBotService
         var isTenantBot = string.Equals(currentBotType, BotInstanceTypes.Tenant, StringComparison.OrdinalIgnoreCase);
         var isOwnedBot = string.Equals(currentBotType, BotInstanceTypes.Owned, StringComparison.OrdinalIgnoreCase) ||
                          string.IsNullOrWhiteSpace(currentBotType);
+        var botKind = isTenantBot ? BotOwnershipKind.Tenant : isOwnedBot ? BotOwnershipKind.Owned : BotOwnershipKind.SalesAssistant;
         var currentBotUsername = CurrentBot?.Username ?? BotContextAccessor.CurrentBotUsername;
-        var hasNavigationCommand = TelegramNavigationCommandParser.TryParse(
+        var preAccessDecision = ConversationResetCoordinator.EvaluatePreAccessReset(
+            botKind,
             message.Text,
-            currentBotUsername,
-            allowRefresh: isOwnedBot,
-            out var navigationCommand);
-        var isOwnedPaymentReturn = isOwnedBot && TryParseNowPaymentsReturnCommand(
-            message.Text,
-            currentBotUsername,
-            out _);
+            currentBotUsername);
+        var hasNavigationCommand = preAccessDecision.HasNavigationCommand;
 
-        if (hasNavigationCommand || isOwnedPaymentReturn)
+        if (preAccessDecision.ShouldResetConversation)
         {
             // Both stores derive their key from the active BotContext, so this cannot clear the same Telegram user's
             // independent flow in another owned brand or tenant storefront.
             await ResetCurrentBotConversationAsync(message.From.Id, cancellationToken);
         }
 
-        if (!isSuperAdmin && messageCredUser?.IsBlocked == true)
+        if (TelegramAccessPolicy.IsGloballyBlocked(isSuperAdmin, messageCredUser?.IsBlocked == true))
         {
             await SendBlockedUserMessageAsync(botClient, message.Chat.Id, cancellationToken);
             return;
@@ -3939,37 +3941,8 @@ public partial class TelegramBotService
     private static bool TryParseNowPaymentsReturnCommand(
         string text,
         string currentBotUsername,
-        out bool isSuccess)
-    {
-        isSuccess = false;
-        var normalized = text?.Trim();
-        if (string.Equals(normalized, "payment_success", StringComparison.OrdinalIgnoreCase))
-        {
-            isSuccess = true;
-            return true;
-        }
-
-        if (string.Equals(normalized, "payment_cancel", StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        if (!TelegramNavigationCommandParser.TryParse(
-                text,
-                currentBotUsername,
-                allowRefresh: false,
-                out var command) ||
-            command.Kind != TelegramNavigationCommandKind.Start)
-        {
-            return false;
-        }
-
-        if (command.HasPayloadToken("payment_success"))
-        {
-            isSuccess = true;
-            return true;
-        }
-
-        return command.HasPayloadToken("payment_cancel");
-    }
+        out bool isSuccess) =>
+        AppRouting.TelegramNavigationCommandParser.TryParsePaymentReturn(text, currentBotUsername, out isSuccess);
 
     private async Task CheckAndSettleCryptoPaymentCoreAsync(
         SwapinoPaymentInfo payment,
@@ -4712,10 +4685,8 @@ public partial class TelegramBotService
         return null;
     }
 
-    private bool IsSuperAdminUser(long telegramUserId)
-    {
-        return telegramUserId != 0 && _appConfig.AdminsUserIds?.Contains(telegramUserId) == true;
-    }
+    private bool IsSuperAdminUser(long telegramUserId) =>
+        TelegramAccessPolicy.IsGlobalSuperAdmin(telegramUserId, _appConfig.AdminsUserIds);
 
     private async Task<bool> TryHandleUserActivityLogCommandAsync(
         ITelegramBotClient botClient,
@@ -6286,7 +6257,7 @@ public partial class TelegramBotService
         }
 
         // Stale menu buttons and the join confirmation must use the same admission rule as /start.
-        var isEntryMenuAction = message.Text is "عضو شدم!" or "🏠منو" or "لغو" or "منوی اصلی";
+        var isEntryMenuAction = TelegramCallbackRouter.IsOwnedEntryMenuAction(message.Text);
         if ((hasNavigationCommand || isEntryMenuAction || BotVersionFlow.IsRequest(message.Text, BotContextAccessor.CurrentBotUsername)) &&
             NeedsOwnedPhoneVerification(credUser))
         {

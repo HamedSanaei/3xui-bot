@@ -24,6 +24,18 @@ Root adapters (`ClientDownloadFlow`, `ConnectionGuideFlow`, `BotVersionFlow`, `T
 `TenantBotService`, `XuiV3PurchaseService`) keep live switches, authorization, conversation state, storage, and
 Telegram sends. No second executable, receiver, or business-effect owner exists.
 
+For routing, access, and conversation state (phase 6), [Domain](../../src/Adminbot.Domain/Adminbot.Domain.csproj)
+owns `BotOwnershipKind`, `IranianPhoneNumber`, `TelegramAccessPolicy`, `ConversationKey`,
+`ConversationStateTransition`, and fair queue/terminal policies (`TelegramQueueLimits`, `TelegramInboxTerminalPolicy`,
+`TelegramLaneFairScheduler`). [Application](../../src/Adminbot.Application/Adminbot.Application.csproj) owns
+`TelegramNavigationCommandParser`, `TelegramEmergencyCommandParser`, `TenantOwnerCallbackEnvelope`,
+`MandatoryJoinMembershipCache`, and `ConversationResetCoordinator` with scoped reset ports.
+[Adminbot.Telegram](../../src/Adminbot.Telegram/Adminbot.Telegram.csproj) adds `TelegramUpdateAdmission`,
+`TelegramUpdateActorResolver`, `TelegramDeliveryErrorClassifier`, `RenewalSelectorCoalescer`,
+`TelegramCallbackRouter`, and `TelegramPhoneContactValidator`. Root host receivers, `TelegramUpdateInboxStore`,
+`TelegramUpdateScheduler`, `TelegramInboxAdminService`, `UserStateStore`, `XuiV3PurchaseSessionStore`, and bot
+services remain the sole runtime receiver, persistence writer, and business-effect owners.
+
 For pricing, [the catalog adapter](../../Services/XuiV3PurchaseService.cs) resolves eligibility and
 two rates from one catalog. [Domain pricing](../../src/Adminbot.Domain/Pricing) handles unit arithmetic;
 [StorefrontQuote](../../src/Adminbot.Application/Pricing/StorefrontQuote.cs) computes a gross selling
