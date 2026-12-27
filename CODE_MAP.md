@@ -376,9 +376,11 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
   --migration-check` executable validates fresh databases and SQLite online-backup copies; this mode starts no host,
   HTTP listener, Telegram receiver, hosted worker, or remote logger. The same non-serving shape is used by
   `--recover-missed-tenant-card-receipts` (see the tenant receipt recovery notes below).
-- `scripts/deploy-release.sh` is a separate immutable-release path, not the current Actions entry point.
-  The [workflow](.github/workflows/deploy-production.yml) calls `scripts/deploy-production.sh` for protected
-  runtime synchronization and restart. Its Linux runner verifies through `scripts/verify-release.sh`:
+- Product version is compiled from `Adminbot.csproj`; `scripts/product_release.py` checks the embedded
+  `releases/versions`, changelog and owner approval. `ReleaseHistory` filters owned/tenant outcomes;
+  `BotVersionFlow` offers private `/version` / `🆕 تغییرات ربات`. `ReleaseNoticeStore` conditionally claims
+  `ReleaseNoticeReceipts` (bot/sender/sortable version); never replay uncertain sends or prune on /start.
+- The [workflow](.github/workflows/deploy-production.yml) verifies through `scripts/verify-release.sh`:
   clean exact SHA, complete Release build/discovery/test run with explicit TRX proof, both EF model checks,
   application-only linux-x64 publish, assets and fresh published migration preflight. `45fc9c5`'s explicit
   failure propagation is retained; bounded commands do not rely on conditional-subshell errexit.
@@ -386,15 +388,14 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
   of invoking current storefront admission, which requires the later `TenantCustomerBlocks` table.
   `scripts/release-artifact.py` binds the data-free runtime archive to commit/runtime and file checksums/modes.
   Actions proves upload/exact-ID download/checksum round trip on every verification; Production verifies again
-  and runs only copy-only live-database migration preflight before protected runtime rsync/restart.
-  It no longer builds/tests/syncs source.
-  All pushes/PRs verify; successful main pushes automatically activate the same verified artifact.
-  Manual main dispatch deploys by default; `verify_only=true` is the explicit dry run. Other branches/PRs never deploy.
+  and runs copy-only migration and configuration preflight. Push/dispatch never deploy. Only owner-approved
+  PR merges to current main qualify. `scripts/deploy-production.sh` holds the lock through `activate_release.py`;
+  shared Data, atomic current switch, `ReleaseReadiness` challenge and conditional binary rollback only.
   `scripts/deploy-workflow.tests.py` checks the event matrix and intact verification/artifact gates without secrets/SSH.
   Telemetry graceful-restart regression uses the unchanged five-second production drain budget (not the one-second fixture),
   asserting zero loss/failure for both writers and all 41 records; forced-cancellation tests retain short deadlines.
   `scripts/deploy-production.tests.sh` exercises failure blocking, archive safety, timeout and real state preservation.
-  Production requires Python3/GNU timeout/rsync/flock and .NET runtime, not SDK. See `docs/deployment.md`.
+  Requires operator bootstrap, Python3/GNU timeout/Git/flock and .NET runtime, not SDK. See `docs/deployment.md`.
 - Server publish: `dotnet publish Adminbot.csproj -c Release -f net10.0 -r linux-x64 --self-contained false`.
   `Data/**` is excluded because databases, production configuration, certificates, and the runtime plan catalog are
   shared state rather than release artifacts.

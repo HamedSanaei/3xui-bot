@@ -1,10 +1,10 @@
 # ADR 011 — Verified PR releases and safe activation
 
-**Status:** Accepted target; current automation differs · [Release lifecycle](../architecture/release-lifecycle.md)
+**Status:** Implemented in phase 2; operator bootstrap required · [Release lifecycle](../architecture/release-lifecycle.md)
 
 ## Context
 
-A direct push and a manually dispatched workflow can currently activate production. A partially
+The former push and manual-dispatch triggers could activate production. A partially
 updated runtime, concurrent receivers, or code rollback over an incompatible schema can cause
 outages and duplicate side effects.
 

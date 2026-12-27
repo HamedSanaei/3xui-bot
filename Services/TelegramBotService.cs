@@ -222,6 +222,8 @@ public partial class TelegramBotService
     private readonly UserWorkflowStore _workflow;
     /// <summary>Independent bot/user state operations; no EF context is retained by the store.</summary>
     private readonly UserStateStore _state;
+    /// <summary>Private product history and bot-scoped announcements, absent in legacy standalone fixtures.</summary>
+    private readonly BotVersionFlow _versions;
     private readonly CredentialsStore _credentialsDbContext;
     private readonly IConfiguration _configuration;
     private readonly AppConfig _appConfig;
@@ -393,6 +395,7 @@ public partial class TelegramBotService
     /// <param name="publicChannelPosts">Required singleton public-channel draft/job manager; private-customer broadcasts remain separate.</param>
     /// <param name="trialAccountLogging">Required singleton global trial-channel preference; never changes trial eligibility or issuance.</param>
     /// <param name="phoneVerification">Host singleton for the owned-customer phone requirement. Standalone callers may omit it to use startup configuration.</param>
+    /// <param name="versions">Optional in standalone fixtures; the host supplies the shared bot-scoped history handler.</param>
     /// <param name="interactionTimeouts">
     /// Optional immutable budgets for UX-only Telegram interactions. When null the production budgets are used:
     /// two seconds for callback acknowledgement and one overall five-second budget for mandatory-join
@@ -461,8 +464,10 @@ public partial class TelegramBotService
         AppleMobileConfigTelegramFlow appleMobileConfigFlow = null,
         TelegramEndpointAdminService endpointAdmin = null,
         TenantCardProvisionalManualReviewAdminService provisionalManualReview = null,
-        PhoneVerificationSettings phoneVerification = null)
+        PhoneVerificationSettings phoneVerification = null,
+        BotVersionFlow versions = null)
     {
+        _versions = versions;
         _botClient = botClient;
         _workflow = dbContext;
         _state = stateStore;
@@ -932,7 +937,8 @@ public partial class TelegramBotService
     /// happens before blocked-user and forced-join responses, but those access policies still decide whether a home
     /// menu can be displayed. Reset never mutates credentials, wallet balances, ledgers, payments, orders, referrals,
     /// XUI accounts, or another bot's state. Known payment and referral start payloads continue through their existing
-    /// handlers after the transient reset.
+    /// handlers after the transient reset. Private product history preserves input, including owned administrator
+    /// drafts. Storefront history is routed after the respective owned or tenant access checks.
     /// Owned installation callbacks use the shared built-in tenant image albums and acknowledge before upload;
     /// tutorial platform/parent navigation never clears the requesting bot/user's active conversation.
     /// Download navigation accepts fixed Happ/parent callbacks behind existing access gates and the live download switch;
@@ -1186,6 +1192,11 @@ public partial class TelegramBotService
             await SendBlockedUserMessageAsync(botClient, message.Chat.Id, cancellationToken);
             return;
         }
+
+        // Read-only history must not consume a super-admin draft as input.
+        if (isOwnedBot && isSuperAdmin && _versions != null && BotVersionFlow.IsRequest(message.Text, currentBotUsername) &&
+            await _versions.HandleAsync(botClient, message, false, cancellationToken))
+            return;
 
         // Administrative navigation must abandon a composition even when its existing dispatcher preempts intake.
         // CancelDraft is safe for any sender and cannot recall an already admitted channel publication.
@@ -6157,6 +6168,7 @@ public partial class TelegramBotService
     /// promise. Neither text changes the gateway amount or authorizes credit.
     /// Account management contains miscellaneous tutorials, then installation guidance with Android/iOS/Windows
     /// image choices. These navigation actions run before purchase/APN text handling and preserve that bot/user state.
+    /// Version history is read-only; idle release notices follow the same join and phone gates.
     /// </remarks>
     /// <example>
     /// <code>
@@ -6228,7 +6240,8 @@ public partial class TelegramBotService
                 rows.Add(new[] { InlineKeyboardButton.WithUrl(channel.Label, channel.Url) });
             }
 
-            await _state.ClearUserStatus(new User { Id = message.From.Id });
+            if (!BotVersionFlow.IsRequest(message.Text, BotContextAccessor.CurrentBotUsername))
+                await _state.ClearUserStatus(new User { Id = message.From.Id });
             if (rows.Count > 0)
             {
                 InlineKeyboardMarkup inlineKeyboard = new InlineKeyboardMarkup(rows.ToArray());
@@ -6269,7 +6282,7 @@ public partial class TelegramBotService
 
         // Stale menu buttons and the join confirmation must use the same admission rule as /start.
         var isEntryMenuAction = message.Text is "عضو شدم!" or "🏠منو" or "لغو" or "منوی اصلی";
-        if ((hasNavigationCommand || isEntryMenuAction) &&
+        if ((hasNavigationCommand || isEntryMenuAction || BotVersionFlow.IsRequest(message.Text, BotContextAccessor.CurrentBotUsername)) &&
             NeedsOwnedPhoneVerification(credUser))
         {
             if (isEntryMenuAction)
@@ -6284,6 +6297,10 @@ public partial class TelegramBotService
                 BuildReferralRegistrationMessage(referralRegistration));
             return;
         }
+
+        if (_versions != null && !NeedsOwnedPhoneVerification(credUser) &&
+            await _versions.HandleAsync(botClient, message, false, cancellationToken))
+            return;
 
         // Educational navigation must win over pending purchase/APN input without discarding that bot/user state.
         if (await TryHandleOwnedTutorialMessageAsync(botClient, message, cancellationToken))
@@ -6309,6 +6326,10 @@ public partial class TelegramBotService
         if (hasNavigationCommand)
         {
             var registrationText = BuildReferralRegistrationMessage(referralRegistration);
+            if (_versions != null && string.IsNullOrWhiteSpace(registrationText) &&
+                await _versions.HandleAsync(botClient, message, false, cancellationToken,
+                    "به ربات خوش آمدید!", MainReplyMarkupKeyboardFa()))
+                return;
             await botClient.CustomSendTextMessageAsync(
                chatId: message.Chat.Id,
                text: string.IsNullOrWhiteSpace(registrationText)
@@ -10363,7 +10384,7 @@ public partial class TelegramBotService
     /// <returns>A resized owned home keyboard with the connection guide, or the single tenant /start return action.</returns>
     /// <remarks>
     /// Owned regular customers and colleagues share the same two-column home layout, including the final menu action.
-    /// The referral button is available only in owned routing. Tenant payment inquiry receives only /start,
+    /// The referral and product history buttons belong to the owned menu. Tenant payment inquiry receives only /start,
     /// which reloads its fresh storefront menu and cannot expose owned wallet or referral navigation.
     /// The connection guide opens the platform chooser directly. Miscellaneous tutorials remain accessible from
     /// account management.
@@ -10380,7 +10401,7 @@ public partial class TelegramBotService
             new KeyboardButton[] { "⚙️ مدیریت اکانت", OwnedRenewAction },
             new KeyboardButton[] { "🌟اکانت تست", "🎁 دعوت از دوستان" },
             new KeyboardButton[] { "💻 ارتباط با ادمین", "🏠منو" },
-            new KeyboardButton[] { ConnectionGuideFlow.MenuCommand }
+            new KeyboardButton[] { ConnectionGuideFlow.MenuCommand, BotVersionFlow.Menu }
         };
 
         ReplyKeyboardMarkup replyKeyboardMarkup = new(rows)
@@ -10428,6 +10449,9 @@ public partial class TelegramBotService
 
     }
 
+    /// <summary>Builds the owned administrator home menu including read-only product history.</summary>
+    /// <returns>Fresh navigation buttons, not an authorization grant.</returns>
+    /// <remarks>Version history bypasses admin data entry without clearing it.</remarks>
     static ReplyKeyboardMarkup GetMainMenuKeyboard()
     {
         var keyboard = new ReplyKeyboardMarkup(new[]
@@ -10451,6 +10475,7 @@ public partial class TelegramBotService
             new[]
             {
                 new KeyboardButton("📑 Menu"),
+                new KeyboardButton(BotVersionFlow.Menu),
             }
         });
 

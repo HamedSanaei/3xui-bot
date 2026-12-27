@@ -69,6 +69,6 @@ approval. See the [test strategy](docs/testing/testing-strategy.md) for acceptan
 - Inspect readable UTF-8, emoji, labels, casing and callback bytes; scan for corruption.
 - Update the code map and affected docs. Record actual checks, failures and skipped work in
   the PR. Update the tracker when phase status changes; do not mark a phase done from a plan.
-- The owner controls merge. The [current workflow](.github/workflows/deploy-production.yml)
-  can activate verified main pushes and manual main runs. Do not confuse it with the
-  [approved future policy](docs/architecture/release-lifecycle.md).
+- The owner controls merge. Follow the [release review protocol](docs/architecture/release-lifecycle.md)
+  for product fragments, the exact-head approval and the deployment prerequisites. Push and
+  dispatch only verify. Never bypass a failed merge gate with a second build on the server.

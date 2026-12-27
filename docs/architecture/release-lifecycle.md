@@ -1,19 +1,30 @@
 # Product version and release lifecycle
 
 [ADR 010](../decisions/ADR-010-versioning.md) and [ADR 011](../decisions/ADR-011-deployment.md)
-are phase-2 targets. This page is **not** an activation runbook.
+are implemented on the refactoring branch. See [operator prerequisites](../deployment.md) before merging.
 
-## What exists now
+## Release PR checklist
 
-- The [project](../../Adminbot.csproj) sets a version; [Program](../../Program.cs) reports commit
-  and build configuration. This does not constitute a user-facing release history.
-- The [Actions workflow](../../.github/workflows/deploy-production.yml) verifies pushes and PRs.
-  A verified push to main or a main dispatch without `verify_only` can deploy today.
-  [deploy-production.sh](../../scripts/deploy-production.sh) checks the artifact and migration
-  copies, synchronizes runtime files and restarts the service. The separate
-  [immutable release script](../../scripts/deploy-release.sh) is not the active workflow.
-- See [current operations](../deployment.md). Do not assume a branch protection rule,
-  a symlink switch or a PR-only gate has been installed by this decision.
+- Start from current main. Run `python3 -B scripts/product_release.py --base origin/main`.
+  The suggestion uses the last integrated version entry (the pre-catalog baseline is `03663bb`)
+  and commit messages, not a tag or a tariff change. Review the suggestion; it is not approval.
+- Set the host `Version` in `Adminbot.csproj`. Add new single-object JSON fragments under
+  `releases/unreleased/` with unique filenames. Assemble exactly those new objects in review order
+  in `releases/versions/<version>.json` and add public outcomes under `## <version>` in `CHANGELOG.md`.
+  Existing entries are immutable; previously integrated fragments are ignored. Audiences are
+  `owned`, `tenant`, `all` or `internal`, categories `feature`, `fix`, `change` or `internal`.
+  For infrastructure only, use an internal audience and a heading without public outcomes.
+- On a same-repository PR the owner reviews the final contents and posts a standalone comment
+  `approve-release <version> <full-40-character-PR-head-sha>` **before** merge. Repeat after edits.
+  This works for owner-authored PRs too. Protect main and workflow paths, disallow direct pushes and
+  require verification checks in repository settings. No local script changes repository settings.
+- Merge via merge commit, squash or rebase. The closed event must identify the exact resulting
+  main commit. The job checks the owner's unedited-before-merge proof, notes at the approved head,
+  release increment and current main, then offers only the verified artifact to Production.
+  No matching proof means no automatic activation. Dispatch is verification-only.
+- `BuildInfo` uses run number.attempt in CI (UTC timestamp locally) and full source SHA.
+  `--release-info` also identifies the open-workflow compatibility epoch and both EF histories.
+  Change the epoch before a breaking change to pending workflows. Never ship by running a legacy script.
 
 ## Version and announcement contract
 
@@ -36,12 +47,13 @@ are phase-2 targets. This page is **not** an activation runbook.
    A new build of the same release is not another notice. History remains available even when
    automatic delivery was uncertain.
 
-## Target production gate
+## Production gate
 
 | Input | Verification | Activate? |
 |---|---|---|
 | Feature branch, open PR or PR closed without merge | Applicable checks only | No |
-| Direct push to main, tag or manual verification | Verification only | No |
+| Direct push to main or manual verification | Verification only | No |
+| Tag | No release trigger | No |
 | Owner-approved PR merged into main | Prove merged result SHA, all required tests and release checks | Only for the eligible, current, verified artifact |
 | Missing evidence, superseded candidate or failed check | Fail closed | No |
 

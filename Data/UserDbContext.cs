@@ -65,6 +65,8 @@ public class UserDbContext : DbContext
     public DbSet<TenantCardProvisionalReview> TenantCardProvisionalReviews { get; set; }
     public DbSet<BotInstance> BotInstances { get; set; }
     public DbSet<BotUserState> BotUserStates { get; set; }
+    /// <summary>Durable release receipts, independent of per-conversation resets and payment notifications.</summary>
+    public DbSet<ReleaseNoticeReceipt> ReleaseNoticeReceipts { get; set; }
     // Tenant storefront state stays in users.db; credentials.db owns global profiles, balances, and wallet receipts.
     public DbSet<TenantBotOrder> TenantBotOrders { get; set; }
     /// <summary>Owner definitions scoped to users.db tenant storefronts.</summary>
@@ -193,9 +195,15 @@ public class UserDbContext : DbContext
     /// Active customer restrictions use the storefront/customer composite key, with logical links to the bot and source receipt.
     /// The pending receipt lookup is nonunique to retain existing receipt evidence. No restrictions are inferred during migration.
     /// Campaign promises use a provider/local-payment composite key and a due-recovery index; there is no historical backfill.
+    /// Release receipt keys isolate the same sender across bots and order versions for downgrade suppression.
     /// </remarks>
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        modelBuilder.Entity<ReleaseNoticeReceipt>(entity =>
+        {
+            entity.HasKey(x => new { x.BotId, x.TelegramUserId, x.VersionKey });
+            entity.Property(x => x.Status).IsRequired();
+        });
         TelegramEndpointModelConfiguration.Configure(modelBuilder);
         // Exact inbox links complement the existing bot/user fallback for historical recovery records.
         modelBuilder.Entity<XuiV3RenewalOperation>().HasIndex(x => x.InboxSequence);

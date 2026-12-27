@@ -1117,6 +1117,17 @@ public class MultiBotHostedService : IHostedService, ITelegramEndpointReceiverLi
     private readonly Dictionary<string, CancellationTokenSource> _botReceivers = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>Tracked receiver generations; a replacement waits for its predecessor to exit.</summary>
     private readonly Dictionary<string, Task> _receiverTasks = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Checks real receiver ownership for an activation probe without starting or recovering a poller.</summary>
+    /// <param name="botId">Required internal id from the host's enabled bot registry, not a Telegram token.</param>
+    /// <returns>True for a tracked, live generation whose stop has not been requested.</returns>
+    /// <remarks>The lifecycle lock pairs the cancellation source and task for the same bot.</remarks>
+    internal bool HasLiveReceiver(string botId)
+    {
+        lock (_syncRoot)
+            return _botReceivers.TryGetValue(botId, out var cts) && !cts.IsCancellationRequested &&
+                   _receiverTasks.TryGetValue(botId, out var generation) && !generation.IsCompleted;
+    }
     /// <summary>Live receiver, initialization, and recovery tasks observed through host shutdown.</summary>
     private readonly HashSet<Task> _backgroundTasks = new();
     private readonly Dictionary<string, SemaphoreSlim> _lifecycleGates = new(StringComparer.OrdinalIgnoreCase);
@@ -2890,7 +2901,8 @@ public class MultiBotHostedService : IHostedService, ITelegramEndpointReceiverLi
     /// client when configuring another owned brand bot or a tenant storefront.
     /// </param>
     /// <param name="bot">
-    /// Runtime bot configuration from the registry. Tenant storefronts receive only <c>/start</c>, while owned bots
+    /// Runtime bot configuration from the registry. Both storefronts receive <c>/version</c>. Tenant storefronts
+    /// also receive <c>/start</c>, while owned bots
     /// receive <c>/start</c>, its <c>/refresh</c> reset alias, and the public account commands used by customers and
     /// colleagues.
     /// </param>
@@ -2948,7 +2960,8 @@ public class MultiBotHostedService : IHostedService, ITelegramEndpointReceiverLi
             return;
         }
 
-        await client.SetMyCommands(commands, cancellationToken: cancellationToken);
+        await client.SetMyCommands(commands.Append(new BotCommand { Command = "version", Description = "نسخه و تغییرات ربات" }),
+            cancellationToken: cancellationToken);
     }
 
     /// <summary>

@@ -4121,6 +4121,7 @@ public partial class TenantBotService
     /// in-memory XUI selection before every valid tenant <c>/start</c>, then this method preserves the storefront-enabled
     /// and mandatory-join gates before displaying home. Payment success/cancel payloads retain their existing order
     /// behavior after that reset. Tenant bots deliberately do not accept <c>/refresh</c>.
+    /// Private version history preserves pending input. Idle notices follow storefront and membership admission.
     /// </remarks>
     /// <example>
     /// <code>
@@ -4142,6 +4143,10 @@ public partial class TenantBotService
         }
 
         if (!await EnsureTenantCustomerJoinAsync(botClient, Message, tenant, CancellationToken))
+            return;
+
+        if (_serviceProvider.GetService<BotVersionFlow>() is { } versions &&
+            await versions.HandleAsync(botClient, Message, true, CancellationToken))
             return;
 
         if (Message.Text?.Trim() == ConnectionGuideFlow.MenuCommand)
@@ -4212,7 +4217,7 @@ public partial class TenantBotService
                 return;
             }
 
-            await SendTenantHomeAsync(botClient, Message.Chat.Id, tenant, CancellationToken);
+            await SendTenantHomeAsync(botClient, Message.Chat.Id, tenant, CancellationToken, Message);
             return;
         }
 
@@ -6883,23 +6888,32 @@ public partial class TenantBotService
     }
 
     /// <summary>
-    /// sends the tenant storefront home Message and Reply keyboard.
+    /// Sends the tenant welcome and keyboard, optionally including one newly claimed notice in the same request.
     /// </summary>
-    /// <param name="botClient">tenant Bot client.</param>
-    /// <param name="ChatId">customer chat Id.</param>
-    /// <param name="tenant">current tenant Bot row.</param>
-    /// <param name="CancellationToken">Cancellation Token.</param>
-    private async Task SendTenantHomeAsync(ITelegramBotClient botClient, ChatId ChatId, BotInstance tenant, CancellationToken CancellationToken)
+    /// <param name="botClient">Required transport for this tenant, never the default owned client.</param>
+    /// <param name="ChatId">Customer Telegram chat id from the admitted message or callback.</param>
+    /// <param name="tenant">Enabled storefront supplying this bot's brand, custom welcome and wallet visibility.</param>
+    /// <param name="CancellationToken">Update lifetime for the receipt write and the Telegram request.</param>
+    /// <param name="start">Original admitted private start message, omitted for callbacks and fallback navigation.</param>
+    /// <returns>A single welcome attempt, never a replay of an uncertain send.</returns>
+    /// <remarks>Store-specific HTML and the current customer keyboard remain tenant-scoped. Payment returns bypass this path.</remarks>
+    private async Task SendTenantHomeAsync(ITelegramBotClient botClient, ChatId ChatId, BotInstance tenant, CancellationToken CancellationToken,
+        Message start = null)
     {
         var WELCOME = string.IsNullOrWhiteSpace(tenant.TenantWelcomeText)
             ? $"به فروشگاه {tenant.BrandName ?? tenant.Username} خوش آمدید."
             : tenant.TenantWelcomeText;
 
+        var text = $"{Html(WELCOME)}\n\nبرای خرید اکانت یا دیدن تعرفه‌ها از دکمه‌های پایین استفاده کنید.";
+        var keyboard = BuildTenantReplyKeyboardForStore(tenant);
+        if (start != null && _serviceProvider.GetService<BotVersionFlow>() is { } versions &&
+            await versions.HandleAsync(botClient, start, true, CancellationToken, text, keyboard))
+            return;
         await botClient.SendMessage(
             chatId: ChatId,
-            text: $"{Html(WELCOME)}\n\nبرای خرید اکانت یا دیدن تعرفه‌ها از دکمه‌های پایین استفاده کنید.",
+            text: text,
             parseMode: ParseMode.Html,
-            replyMarkup: BuildTenantReplyKeyboardForStore(tenant),
+            replyMarkup: keyboard,
             cancellationToken: CancellationToken);
     }
 
@@ -6918,7 +6932,8 @@ public partial class TenantBotService
 
     /// <summary>Builds the tenant home keyboard with customer-wallet navigation only for a freshly approved store.</summary>
     /// <param name="store">Fresh storefront snapshot; null never displays wallet actions.</param>
-    /// <returns>A reply keyboard with the connection guide and actions subject to fresh callback/message authorization.</returns>
+    /// <returns>A fresh keyboard with the connection guide, read-only product history and authorized customer actions.</returns>
+    /// <remarks>Product history is independent of wallet approval and the client-download feature switch.</remarks>
     private ReplyKeyboardMarkup BuildTenantReplyKeyboardForStore(BotInstance store)
     {
         // The latest-client-download button is global and read from the live switch on every render, so a super-admin
@@ -6929,7 +6944,8 @@ public partial class TenantBotService
             new KeyboardButton[] { "💳 خرید اکانت", "📋 تعرفه‌ها" },
             new KeyboardButton[] { "اکانت‌های من", "🔄 تمدید اکانت" },
             new KeyboardButton[] { "جستجوی اکانت", ConnectionGuideFlow.MenuCommand },
-            new KeyboardButton[] { "🌟اکانت تست", "💬 پشتیبانی" }
+            new KeyboardButton[] { "🌟اکانت تست", "💬 پشتیبانی" },
+            new KeyboardButton[] { BotVersionFlow.Menu }
         };
 
         if (TenantCustomerWalletPolicy.IsApproved(store))

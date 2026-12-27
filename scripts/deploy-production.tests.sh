@@ -9,10 +9,7 @@ sha=1111111111111111111111111111111111111111
 verifier="$script_dir/release-artifact.py"
 export TEST_ROOT="$test_root" TEST_SHA="$sha"
 mkdir -p "$test_root/mock-bin" "$test_root/source" "$test_root/fixtures"
-real_rsync="$(command -v rsync)"
-export REAL_RSYNC="$real_rsync"
-
-# These command fixtures drive the real orchestration/timeout/archive/rsync paths without .NET or production access.
+# Exercise the orchestration, timeouts and archive verifier without .NET or production access.
 cat > "$test_root/mock-bin/git" <<'SH'
 #!/usr/bin/env bash
 if [[ "$1" == ls-files ]]; then
@@ -82,17 +79,6 @@ elif [[ "$step" == publish ]]; then
   [[ "${MOCK_FAIL:-}" != testdep ]] || touch "$output/xunit.core.dll"
 fi
 SH
-cat > "$test_root/mock-bin/systemctl" <<'SH'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >> "$TEST_ROOT/service.log"
-[[ "${MOCK_SERVICE_FAIL:-}" != yes ]]
-SH
-cat > "$test_root/mock-bin/rsync" <<'SH'
-#!/usr/bin/env bash
-printf 'sync\n' >> "$TEST_ROOT/sync.log"
-[[ "${MOCK_SYNC_FAIL:-}" != yes ]] || exit 23
-exec "$REAL_RSYNC" "$@"
-SH
 chmod +x "$test_root/mock-bin/"*
 export PATH="$test_root/mock-bin:$PATH"
 
@@ -105,6 +91,11 @@ cat > "$test_root/fixtures/publish/Adminbot" <<'SH'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 [[ ! -e /proc/self/fd/9 ]] || exit 31
+if [[ "$1" == --release-info ]]; then
+  [[ "${MOCK_FAIL:-}" != identity ]] || exit 24
+  printf '%s %s %s workflows1-%064d\n' "$TEST_SHA" "${GITHUB_RUN_NUMBER:-1}.${GITHUB_RUN_ATTEMPT:-1}" 1.2.0 0
+  exit 0
+fi
 printf '%s\n' "$*" >> "$TEST_ROOT/migration.log"
 [[ "${MOCK_FAIL:-}" != fresh-migration && "${MOCK_LIVE_FAIL:-}" != yes ]] || exit 24
 if [[ "$#" -gt 1 ]]; then
@@ -125,7 +116,7 @@ XML
 
 # Deliberately call under an OR-list, reproducing the Bash errexit suppression behind failed run 37996826248.
 for step in tool restore build sln omitted msbuild outward domain-sdk duplicate discovery test second-suite incomplete emptytests \
-            user-ef credentials-ef publish missingexec missinglib extrahost testdep fresh-migration; do
+            user-ef credentials-ef publish missingexec missinglib extrahost testdep fresh-migration identity; do
   : > "$test_root/gate.log"
   export MOCK_FAIL="$step"
   if ( verify_release "$sha" "$test_root/output-$step" "$test_root/source" ) > "$test_root/failure.log" 2>&1; then
@@ -182,8 +173,8 @@ for refusal in checksum commit migration; do
   [[ "$refusal" != checksum ]] || rejected_checksum="${checksum:1}${checksum:0:1}"
   [[ "$refusal" != commit ]] || rejected_sha=2222222222222222222222222222222222222222
   if [[ "$refusal" == migration ]]; then export MOCK_LIVE_FAIL=yes; fi
-  if ( install_verified_release "$archive" "$rejected_sha" "$rejected_checksum" "$test_root/refused-$refusal" \
-       "$live_publish" "$EXPECTED_SERVICE_NAME" "$verifier" ) >/dev/null 2>&1; then exit 1; fi
+  if ( prepare_verified_release "$archive" "$rejected_sha" "$rejected_checksum" "$test_root/refused-$refusal" \
+       "$live_publish" "$verifier" ) >/dev/null 2>&1; then exit 1; fi
   unset MOCK_LIVE_FAIL
   [[ ! -e "$test_root/sync.log" && ! -e "$test_root/service.log" ]]
   [[ "$(cat "$live_publish/Adminbot.dll")" == old ]]
@@ -222,8 +213,8 @@ for attack in ('traversal', 'absolute', 'symlink', 'hardlink', 'duplicate', 'tam
     path.with_suffix('.sha256').write_text(hashlib.sha256(path.read_bytes()).hexdigest())
 PY
 for attack in traversal absolute symlink hardlink duplicate tamper data tests configuration token; do
-  if ( install_verified_release "$test_root/$attack.tar.gz" "$sha" "$(cat "$test_root/$attack.tar.sha256")" \
-       "$test_root/extract-$attack" "$live_publish" "$EXPECTED_SERVICE_NAME" "$verifier" ) >/dev/null 2>&1; then
+  if ( prepare_verified_release "$test_root/$attack.tar.gz" "$sha" "$(cat "$test_root/$attack.tar.sha256")" \
+       "$test_root/extract-$attack" "$live_publish" "$verifier" ) >/dev/null 2>&1; then
     printf 'Expected malicious archive refusal: %s\n' "$attack" >&2; exit 1
   fi
   [[ ! -e "$test_root/extract-$attack" && ! -e "$test_root/sync.log" && ! -e "$test_root/service.log" ]]
@@ -241,26 +232,18 @@ for forbidden in Data/users.db Adminbot.Tests.dll configuration.json token.txt; 
   if python3 "$verifier" pack "$candidate" "$sha" "$candidate.tar.gz" >/dev/null 2>&1; then exit 1; fi
 done
 
-# Tutorial loss after publish and a synchronization failure both block service restart.
+# An isolated installation must reject missing tutorials and preserve every old runtime and Data byte.
 cp -r "$test_root/fixtures/publish" "$test_root/missing-tutorial"
 rm -rf "$test_root/missing-tutorial/Assets/tutorials/android_v2rayng"
 if ( assert_tutorial_assets "$test_root/missing-tutorial" ) >/dev/null 2>&1; then exit 1; fi
-export MOCK_SYNC_FAIL=yes
-if install_verified_release "$archive" "$sha" "$checksum" "$test_root/sync-failure" \
-   "$live_publish" "$EXPECTED_SERVICE_NAME" "$verifier" >/dev/null 2>&1; then exit 1; fi
-unset MOCK_SYNC_FAIL
-[[ ! -e "$test_root/service.log" ]]
-install_verified_release "$archive" "$sha" "$checksum" "$test_root/installed" \
-  "$live_publish" "$EXPECTED_SERVICE_NAME" "$verifier"
-[[ "$(cat "$live_publish/Adminbot.dll")" == runtime && ! -e "$live_publish/obsolete.dll" ]]
-[[ "$(cat "$live_publish/Data/users.db")" == live-db ]]
-[[ "$(cat "$live_publish/Data/credentials.db")" == live-credentials ]]
-[[ "$(cat "$live_publish/Data/configuration.json")" == live-config ]]
-[[ "$(cat "$live_publish/Data/Telemetry/live.jsonl")" == live-telemetry ]]
-[[ "$(cat "$live_publish/token.txt")" == live-token ]]
-[[ "$(cat "$live_publish/configuration.json")" == root-config ]]
+prepare_verified_release "$archive" "$sha" "$checksum" "$test_root/installed" "$live_publish" "$verifier"
+[[ "$(cat "$test_root/installed/Adminbot.dll")" == runtime && "$(cat "$live_publish/Adminbot.dll")" == old ]]
+[[ -f "$live_publish/obsolete.dll" && ! -e "$test_root/service.log" ]]
+[[ "$(realpath "$test_root/installed/Data")" == "$live_publish/Data" ]]
+[[ "$(cat "$live_publish/Data/users.db")" == live-db && "$(cat "$live_publish/Data/credentials.db")" == live-credentials ]]
+[[ "$(cat "$live_publish/Data/configuration.json")" == live-config && "$(cat "$live_publish/Data/Telemetry/live.jsonl")" == live-telemetry ]]
+[[ "$(cat "$live_publish/token.txt")" == live-token && "$(cat "$live_publish/configuration.json")" == root-config ]]
 [[ "$(cat "$live_publish/legacy.db")" == root-db && "$(cat "$live_publish/legacy.db-wal")" == wal ]]
-[[ "$(cat "$test_root/service.log")" == "restart $EXPECTED_SERVICE_NAME" ]]
 [[ "$(cat "$test_root/migration.log")" == *"--users-source $live_publish/Data/users.db --credentials-source $live_publish/Data/credentials.db"* ]]
 assert_data_unchanged
-printf 'Copy-only preflight, restart blocking and real Data/config/token/database preservation: PASS\n'
+printf 'Copy-only preflight, separate runtime and Data/config/token/database preservation: PASS\n'

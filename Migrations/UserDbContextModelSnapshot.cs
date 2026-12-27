@@ -541,6 +541,26 @@ namespace Adminbot.Migrations
                     b.ToTable("BotUserStates", (string)null);
                 });
 
+            modelBuilder.Entity("Adminbot.Domain.ReleaseNoticeReceipt", b =>
+                {
+                    b.Property<string>("BotId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("TelegramUserId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("VersionKey")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("BotId", "TelegramUserId", "VersionKey");
+
+                    b.ToTable("ReleaseNoticeReceipts", (string)null);
+                });
+
             modelBuilder.Entity("Adminbot.Domain.ColleagueTrialGrant", b =>
                 {
                     b.Property<string>("Id")

@@ -34,6 +34,7 @@ store revision, expiry and one-use semantics. Reject unmatched input rather than
 | Entry or callback family | Current owner and state or effect |
 |---|---|
 | `/start`, payloads and `@bot` mentions; owned `/refresh` | `TelegramNavigationCommandParser`, owned and tenant dispatchers; reset only this conversation, recheck access and mandatory join. Owned also advertises `renew_email`, `enable_email`, `disable_email`, `account_number`. |
+| `/version`, `🆕 تغییرات ربات` | `BotVersionFlow`, owned and tenant private navigation; read-only history, per-bot/user release receipts outside reset. A plain start combines new outcomes with the welcome in one request. |
 | `/renew_{email}`, `/enable_{email}`, `/disable_{email}`, account number and reply text | `TelegramBotService` / `XuiV3BotFlowService`; keep old state names and role/ownership checks. `owned:renew:accounts` is not a payment. |
 | `x3:svc:{service}`, `gb`, `dur`, `upl`, `cnt`, `ok`, `sitepay`, `back`, `cancel`, `home` | [XuiV3PurchaseCallbacks](../../Services/XuiV3PurchaseService.cs), owned purchase session, text and confirmation handlers; service, GB, duration or unlimited key, count and comment. Both compact unlimited and metered confirmations exist. |
 | `x3:alist`, `asrch`, `asl`, `aview`, `asv`, `acfg`, `acct`, `asacct`, `acom`, `ascom`, `adelask`, `asdelask`, `adel`, `asdel` | Account list/search, configs, toggle, comment, deletion. Re-read the numeric client and check ownership. Keep list/search page and page-less legacy toggle. |

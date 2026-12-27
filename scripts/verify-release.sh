@@ -52,6 +52,14 @@ verify_release() {
     [[ -s "$canonical_output/publish/Adminbot.Domain.dll" && -s "$canonical_output/publish/Adminbot.Application.dll" ]] \
       || fail "published host is missing a core library."
     run_bounded 180 "$canonical_output/publish/Adminbot" --migration-check || exit $?
+    local identity
+    identity="$(run_bounded 30 "$canonical_output/publish/Adminbot" --release-info)" || exit $?
+    [[ "$identity" =~ ^$sha\ [0-9]+(\.[0-9]+)?\ [0-9]+\.[0-9]+\.[0-9]+\ workflows[0-9]+-[0-9A-F]{64}$ ]] \
+      || fail "bad artifact build identity."
+    if [[ -n "${GITHUB_RUN_NUMBER:-}" ]]; then
+      [[ "$identity" == "$sha $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT "* ]] || fail "build number mismatch."
+    fi
+    printf '%s\n' "$identity" > "$canonical_output/publish/release.identity" || exit $?
     run_bounded 120 python3 "$script_dir/release-artifact.py" pack "$canonical_output/publish" "$sha" \
       "$canonical_output/release.tar.gz" > "$canonical_output/release.sha256" || exit $?
     local checksum

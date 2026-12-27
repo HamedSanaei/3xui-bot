@@ -34,6 +34,8 @@ public class Program
     /// <param name="args">Command-line arguments passed by the hosting environment.</param>
     /// <returns>A task that completes when the host shuts down.</returns>
     /// <remarks>
+    /// <c>--release-info</c> prints only immutable build and compatibility evidence. <c>--release-preflight</c>
+    /// validates the active configuration and catalog without opening a listener, migrating or starting any jobs.
     /// <c>--migration-check</c> exits before host construction and validates both real EF migration models against
     /// isolated temporary databases. <c>--recover-missed-tenant-card-receipts</c> also exits before host construction
     /// and queues (or, in its default dry run, only reports) receipt re-upload reminders for tenant card orders whose
@@ -52,6 +54,12 @@ public class Program
     /// </remarks>
     static async Task Main(string[] args)
     {
+        if (args is ["--release-info"])
+        {
+            Console.WriteLine(ReleaseReadiness.Identity());
+            return;
+        }
+        Console.WriteLine($"[Build] Version={BuildInfo.ProductVersion} Build={BuildInfo.Number}");
         Console.WriteLine($"[Build] Commit={BuildInfo.Commit}");
         Console.WriteLine($"[Build] Configuration={BuildInfo.Configuration}");
 
@@ -108,6 +116,20 @@ public class Program
         // pointed at the same file. Telegram log destinations are deliberately NOT checked here: they are reported as
         // sanitized warnings after bot hydration so a logging misconfiguration can never stop the process from starting.
         ConfigurationPreflight.ValidateEnabledFeatures(appConfig);
+
+        if (args is ["--release-preflight"])
+        {
+            TelegramUpdateScheduler.ValidateConfiguration(appConfig);
+            TenantStoreStore.ValidateConfiguration(appConfig);
+            var catalog = XuiV3ServicePlanCatalog.Load(appConfig.XuiV3ServicePlansPath);
+            XuiV3PurchaseService.ValidateCatalogPricingConfiguration(catalog);
+            // Copy checks and the systemd unit must address the same shared files, never a fallback empty database.
+            if (!catalog.Services.Any(x => x.IsEnabled) ||
+                !ReleaseReadiness.SharedPathsMatch(appConfig))
+                throw new InvalidOperationException("Release configuration is incompatible with the shared layout.");
+            Console.WriteLine($"DrainSeconds={appConfig.TelegramUpdateShutdownDrainSeconds + 30}");
+            return;
+        }
 
         ConfigureDatabasePaths(builder.Environment.ContentRootPath, appConfig);
         // Telegrams logs use their own SQLite outbox next to the runtime databases. The path is resolved against
@@ -167,6 +189,8 @@ public class Program
     /// <param name="contentRootPath">Application content root for local configuration and logging outbox paths.</param>
     /// <remarks>Singletons never capture scoped database contexts. Legacy coordinated handler graphs are scoped to one execution; state and wallet stores own shorter contexts.
     /// Owner handlers share the bounded token-probe cache but retain isolated tenant selections.
+    /// The immutable product catalog and notice handler are shared, but receipt claims use bot plus sender.
+    /// Release readiness observes the existing scheduler and receiver generations; it never starts another poller.
     /// Backup channels resolve nonblank global configuration before the default-owned channel; the dispatcher supplies durable fallback.
     /// The colleague trial store shares a global per-user Tehran-day allowance across owned bots, without retaining a context.
     /// The single IServiceSalesAvailability snapshot governs customer sale/renewal admission in every owned and tenant bot.
@@ -287,6 +311,9 @@ public class Program
         services.AddSingleton<BotRuntimeStatusStore>();
         services.AddSingleton<XuiV3PurchaseService>();
         services.AddSingleton<XuiV3PurchaseSessionStore>();
+        services.AddSingleton(_ => BotVersionFlow.Load());
+        services.AddSingleton<ReleaseNoticeStore>();
+        services.AddSingleton<BotVersionFlow>();
         services.AddSingleton<UserActivityLogService>();
         services.AddSingleton<UsageAnalyticsService>();
         services.AddSingleton<UsageReportChartRenderer>();
@@ -394,6 +421,7 @@ public class Program
         services.AddHostedService(sp => sp.GetRequiredService<TelegramUpdateScheduler>());
         services.AddSingleton<MultiBotHostedService>();
         services.AddHostedService(sp => sp.GetRequiredService<MultiBotHostedService>());
+        services.AddHostedService<ReleaseReadiness>();
         services.AddSingleton<ITelegramEndpointReceiverLifecycle>(sp => sp.GetRequiredService<MultiBotHostedService>());
         // Migration work starts after receiver host initialization and stops before receivers: no detached migration survives shutdown.
         services.AddHostedService<TelegramEndpointCoordinatorWorker>();

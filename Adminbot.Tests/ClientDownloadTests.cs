@@ -756,8 +756,8 @@ public sealed partial class ConcurrencyTests
         Assert.Contains(AppleMobileConfigText.MenuCommand, OwnedAccountManagementLabels(service, new CredUser()));
     }
 
-    /// <summary>The owned home keeps paired rows and puts the new connection guide on the final row.</summary>
-    /// <remarks>The trial and home buttons stay in their existing pairs. The connection guide is the only unpaired action.</remarks>
+    /// <summary>The owned home pairs the guide with product history in its last row.</summary>
+    /// <remarks>Six two-column rows keep existing trial and home actions in place.</remarks>
     [Fact]
     public void Owned_customer_keyboard_packs_all_actions_in_two_columns()
     {
@@ -770,8 +770,8 @@ public sealed partial class ConcurrencyTests
 
         var rows = OwnedKeyboardRows(service);
         Assert.Equal(6, rows.Count);
-        Assert.All(rows.Take(5), row => Assert.Equal(2, row.Length));
-        Assert.Equal(ConnectionGuideFlow.MenuCommand, Assert.Single(rows[^1]));
+        Assert.All(rows, row => Assert.Equal(2, row.Length));
+        Assert.Equal(new[] { ConnectionGuideFlow.MenuCommand, "🆕 تغییرات ربات" }, rows[^1]);
     }
 
     /// <summary>Account-management rows remain paired after role-specific and optional actions are selected.</summary>

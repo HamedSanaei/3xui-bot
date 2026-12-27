@@ -4,18 +4,16 @@ on:
   push:
     branches: ['**']
   pull_request:
+    types: [opened, synchronize, reopened, closed]
   workflow_dispatch:
-    inputs:
-      verify_only:
-        description: Verify only; skip deployment (main deploys by default)
-        type: boolean
-        default: false
 
 permissions:
   contents: read
+  issues: read
+  pull-requests: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -31,13 +29,20 @@ jobs:
     outputs:
       archive_sha256: ${{ steps.gate.outputs.archive_sha256 }}
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      approved_sha: ${{ steps.approval.outputs.sha }}
     steps:
       - name: Checkout exact workflow commit
         uses: actions/checkout@v5
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 1
+          fetch-depth: 0
           persist-credentials: false
+      - name: Check product history and propose a version
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || 'origin/main' }}
+          REVIEW: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && '--check-pr' || '' }}
+        run: python3 -B scripts/product_release.py --base "$BASE" $REVIEW | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
       - name: Install .NET 10 SDK
         uses: actions/setup-dotnet@v5
         with:
@@ -45,7 +50,8 @@ jobs:
       - name: Exercise deployment regressions
         shell: bash
         run: |
-          timeout --kill-after=5s 30s python3 scripts/deploy-workflow.tests.py
+          timeout --kill-after=5s 30s python3 -B scripts/deploy-workflow.tests.py
+          timeout --kill-after=5s 30s python3 -B scripts/activation.tests.py
           timeout --kill-after=10s 180s bash scripts/deploy-production.tests.sh
       - name: Run full isolated release gate
         id: gate
@@ -88,15 +94,23 @@ jobs:
           set -Eeuo pipefail
           timeout --kill-after=10s 120s python3 scripts/release-artifact.py verify \
             "$RUNNER_TEMP/verified-download/release.tar.gz" "$GITHUB_SHA" "$ARCHIVE_SHA256"
+      - name: Verify merged result and pre-merge owner approval
+        id: approval
+        if: github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged && github.event.pull_request.base.ref == 'main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          timeout 90s python3 -B scripts/product_release.py --base "$BASE" --promote
+          printf 'sha=%s\n' "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
   deploy:
     needs: verify
-    # Only verified main pushes or explicit main dispatches activate Production; PRs and other branches never deploy.
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.verify_only))
+    if: github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged && github.event.pull_request.base.ref == 'main' && github.ref == 'refs/heads/main' && needs.verify.outputs.approved_sha == github.sha
     name: Deploy Production
     runs-on: ubuntu-latest
     environment:
       name: production
-    timeout-minutes: 20
+    timeout-minutes: 65
     steps:
       - name: Checkout exact workflow commit
         uses: actions/checkout@v5
@@ -172,7 +186,7 @@ jobs:
             exit 64
           }
 
-      - name: Deploy exact pushed commit
+      - name: Activate exact approved merge
         shell: bash
         env:
           PROD_HOST: ${{ secrets.PROD_HOST }}
@@ -201,12 +215,12 @@ jobs:
             -o ConnectTimeout=15 -o ConnectionAttempts=2 -o StrictHostKeyChecking=yes
             -o UserKnownHostsFile="$HOME/.ssh/known_hosts")
           timeout --kill-after=10s 180s scp "${scp_options[@]}" \
-            "$RUNNER_TEMP/release-download/release.tar.gz" scripts/deploy-production.sh scripts/release-artifact.py \
+            "$RUNNER_TEMP/release-download/release.tar.gz" scripts/deploy-production.sh scripts/release-artifact.py scripts/activate_release.py \
             "$PROD_USER@$PROD_HOST:$incoming/"
-          remote_cmd="$(printf 'timeout --signal=TERM --kill-after=15s 900s bash %q %q %q %q %q %q %q %q' \
+          remote_cmd="$(printf 'timeout --signal=TERM --kill-after=30s 3300s bash %q %q %q %q %q %q %q %q' \
             "$incoming/deploy-production.sh" "$GITHUB_SHA" "$REPO_URL" "$GITHUB_RUN_ID" \
             "$GITHUB_RUN_ATTEMPT" "$DEPLOY_PATH" "$SERVICE_NAME" "$ARCHIVE_SHA256")"
-          timeout --kill-after=15s 960s ssh "${ssh_options[@]}" -- "$PROD_USER@$PROD_HOST" "$remote_cmd"
+          timeout --kill-after=15s 3360s ssh "${ssh_options[@]}" -- "$PROD_USER@$PROD_HOST" "$remote_cmd"
 
       - name: Remove temporary SSH key
         if: always()

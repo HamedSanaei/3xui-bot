@@ -7,10 +7,9 @@
     <Nullable>disable</Nullable>
     <!-- Each nested project owns its sources, resources and generated build/publish trees. -->
     <DefaultItemExcludes>$(DefaultItemExcludes);src/**;tests/**</DefaultItemExcludes>
-    <Version>1.1.0</Version>
-    <AssemblyVersion>1.1.0.0</AssemblyVersion>
-    <FileVersion>1.1.0.0</FileVersion>
-    <InformationalVersion>1.1.0</InformationalVersion>
+    <Version>1.2.0</Version>
+    <ProductBuild Condition="'$(GITHUB_RUN_NUMBER)' != ''">$(GITHUB_RUN_NUMBER).$(GITHUB_RUN_ATTEMPT)</ProductBuild>
+    <ProductBuild Condition="'$(ProductBuild)' == ''">$([System.DateTime]::UtcNow.ToString('yyyyMMddHHmmss'))</ProductBuild>
   </PropertyGroup>
 
   <ItemGroup>
@@ -20,6 +19,9 @@
 
   <ItemGroup>
     <AssemblyMetadata Include="BuildConfiguration" Value="$(Configuration)" />
+    <AssemblyMetadata Include="ProductBuild" Value="$(ProductBuild)" />
+    <Content Remove="releases/**" />
+    <EmbeddedResource Include="releases/versions/*.json" LogicalName="ProductReleases.%(Filename).json" />
   </ItemGroup>
 
   <ItemGroup>

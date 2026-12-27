@@ -2149,7 +2149,7 @@ public class XuiV3PurchaseService
     /// <remarks>
     /// Validation is intentionally global rather than role-specific: a negative colleague price must be rejected
     /// even when the current caller is a normal customer, because tenant base-cost calculation may use it later.
-    /// This method has no persistence or external-service side effects.
+    /// The offline release preflight uses these same rules without persistence or external-service effects.
     /// </remarks>
     /// <exception cref="InvalidOperationException">
     /// Thrown when a metered financial or duration setting is invalid, or an enabled unlimited plan that fixes tenant
@@ -2160,7 +2160,7 @@ public class XuiV3PurchaseService
     /// ValidateCatalogPricingConfiguration(catalog);
     /// </code>
     /// </example>
-    private static void ValidateCatalogPricingConfiguration(XuiV3ServicePlanCatalog catalog)
+    internal static void ValidateCatalogPricingConfiguration(XuiV3ServicePlanCatalog catalog)
     {
         foreach (var service in catalog?.Services ?? new List<XuiV3ServiceDefinition>())
         {

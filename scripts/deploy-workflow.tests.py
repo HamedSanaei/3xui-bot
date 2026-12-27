@@ -5,13 +5,18 @@ import ast
 from pathlib import Path
 import re
 import unittest
+from product_release import approved, catalog, propose
 
 
-def evaluate_gate(expression, ref, event, verify_only):
+def evaluate_gate(expression, ref, event, merged, action="closed", base="main", approval="result"):
     """Evaluate only boolean literals/operators and equality after substituting synthetic Actions inputs."""
     expression = expression.replace('github.ref', repr(ref))
     expression = expression.replace('github.event_name', repr(event))
-    expression = expression.replace('inputs.verify_only', repr(verify_only))
+    expression = expression.replace('github.event.action', repr(action))
+    expression = expression.replace('github.event.pull_request.base.ref', repr(base))
+    expression = expression.replace('github.event.pull_request.merged', repr(merged))
+    expression = expression.replace('needs.verify.outputs.approved_sha', repr(approval))
+    expression = expression.replace('github.sha', repr('result'))
     expression = expression.replace('&&', ' and ').replace('||', ' or ')
     expression = re.sub(r'!(?!=)', ' not ', expression).strip()
 
@@ -32,7 +37,7 @@ def evaluate_gate(expression, ref, event, verify_only):
 
 
 class DeploymentWorkflowTests(unittest.TestCase):
-    """Main-only deployment follows successful verification; manual dry runs remain available."""
+    """Only an owner-approved, verified merge can reach the Production environment."""
 
     @classmethod
     def setUpClass(cls):
@@ -44,20 +49,22 @@ class DeploymentWorkflowTests(unittest.TestCase):
     def test_event_matrix(self):
         """Exercise absent push inputs, manual verification, PRs, feature branches and unrelated events."""
         cases = [
-            ('refs/heads/main', 'push', None, True),
-            ('refs/heads/main', 'push', False, True),
+            ('refs/heads/main', 'push', None, False),
+            ('refs/heads/main', 'pull_request', True, True),
             ('refs/heads/feature', 'push', None, False),
             ('refs/tags/v1', 'push', None, False),
-            ('refs/heads/main', 'workflow_dispatch', False, True),
+            ('refs/heads/main', 'workflow_dispatch', False, False),
             ('refs/heads/main', 'workflow_dispatch', True, False),
             ('refs/heads/feature', 'workflow_dispatch', False, False),
             ('refs/pull/1/merge', 'pull_request', False, False),
             ('refs/heads/main', 'pull_request', False, False),
             ('refs/heads/main', 'schedule', False, False),
         ]
-        for ref, event, verify_only, expected in cases:
-            with self.subTest(ref=ref, event=event, verify_only=verify_only):
-                self.assertEqual(expected, evaluate_gate(self.gate, ref, event, verify_only))
+        for ref, event, merged, expected in cases:
+            with self.subTest(ref=ref, event=event, merged=merged):
+                self.assertEqual(expected, evaluate_gate(self.gate, ref, event, merged))
+        for change in (dict(action="opened"), dict(base="feature"), dict(approval=""), dict(approval="other")):
+            self.assertFalse(evaluate_gate(self.gate, "refs/heads/main", "pull_request", True, **change))
 
     def test_discovery_and_execution_evidence_for_each_suite_is_retained(self):
         """Nested results must remain available for review even when a later suite fails."""
@@ -76,11 +83,38 @@ class DeploymentWorkflowTests(unittest.TestCase):
         self.assertIn('ARCHIVE_SHA256: ${{ needs.verify.outputs.archive_sha256 }}', self.deploy)
         self.assertIn('cancel-in-progress: false', self.workflow)
 
-    def test_manual_default_deploys_and_verification_remains_explicit(self):
-        """The manual UI defaults to deployment, but verify_only=true still suppresses it."""
-        self.assertRegex(self.workflow, r'(?s)verify_only:\n.*?type: boolean\n        default: false')
+    def test_no_dispatch_override(self):
+        self.assertNotIn("inputs.verify_only", self.workflow)
         self.assertIn("branches: ['**']", self.workflow)
-        self.assertIn('  pull_request:', self.workflow)
+        self.assertIn("types: [opened, synchronize, reopened, closed]", self.workflow)
+        self.assertIn("--promote", self.workflow)
+
+    def test_proposal_and_reviewed_catalog(self):
+        self.assertEqual("2.0.0", propose("1.0.0", "feat: x\nfix(api)!: y"))
+        self.assertEqual("2.0.0", propose("1.0.0", "feat: x\nBREAKING CHANGE: y"))
+        self.assertEqual("1.1.0", propose("1.0.0", "fix: x\nfeat(bot): y"))
+        self.assertEqual("1.0.1", propose("1.0.0", "fix: x"))
+        version, entries = catalog()
+        self.assertIn(version, entries)
+
+    def test_approval_bound_to_exact_head_and_current_merge_result(self):
+        # Merge commit, squash commit and rebased tip differ from PR head. Parent count is immaterial.
+        head = "a" * 40
+        for strategy, sha in [("merge", "1" * 40), ("squash", "2" * 40), ("rebase", "3" * 40)]:
+            with self.subTest(strategy=strategy):
+                repo = {"full_name": "HamedSanaei/3xui-bot"}
+                pr = {"merged": True, "merged_at": "2026-12-01T14:00:00Z", "merge_commit_sha": sha,
+                      "base": {"ref": "main", "repo": repo}, "head": {"sha": head, "repo": repo}}
+                event = {"action": "closed", "pull_request": pr}
+                review = {"body": "approve-release 1.2.0 " + head, "updated_at": "2026-12-01T13:59:59Z",
+                          "user": {"login": "HamedSanaei", "type": "User"}}
+                self.assertTrue(approved(event, sha, "1.2.0", [review], sha))
+                self.assertFalse(approved(event, sha, "1.2.0", [review], head))
+                self.assertFalse(approved(event, head, "1.2.0", [review], head))
+                self.assertFalse(approved(event, sha, "1.2.1", [review], sha))
+                for edit in (dict(body="approve-release 1.2.0 " + sha), dict(updated_at=pr["merged_at"]),
+                             dict(user={"login": "somebody", "type": "User"})):
+                    self.assertFalse(approved(event, sha, "1.2.0", [dict(review, **edit)], sha))
 
 
 if __name__ == '__main__':

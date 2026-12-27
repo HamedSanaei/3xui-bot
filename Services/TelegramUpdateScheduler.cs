@@ -177,6 +177,9 @@ public sealed class TelegramUpdateScheduler : ITelegramUpdateScheduler, IHostedS
     /// <summary>Returns the current executing handler count for diagnostics and regression verification.</summary>
     public int ActiveHandlerCount => Volatile.Read(ref _activeCount);
 
+    /// <summary>True only while the recovered inbox coordinator is running and accepting work, never during drain.</summary>
+    internal bool IsReadyForRelease => _loop is { IsCompleted: false } && !_draining && !_admission.IsCancellationRequested;
+
     /// <inheritdoc />
     public void StopAdmission() => _admission.Cancel();
 
