@@ -1,4 +1,5 @@
 using Adminbot.Domain;
+using Adminbot.Domain.Pricing;
 using Adminbot.Services;
 using Microsoft.EntityFrameworkCore;
 using System.Globalization;
@@ -116,18 +117,13 @@ public partial class TenantBotService
     /// <param name="tenant">Storefront containing nullable manual GB/day prices.</param>
     /// <param name="service">Enabled metered catalog entry with current colleague unit floors.</param>
     /// <returns>True when this service can be priced; unknown metered keys fail closed in manual mode.</returns>
-    /// <remarks>Rates can become stale after a catalog change without hiding another service or changing existing orders.</remarks>
+    /// <remarks>Shares checkout's manual floor policy. A stale rate affects this service, not existing orders.</remarks>
+    /// <example><code>if (!IsTenantMeteredServicePriced(store, service)) return;</code></example>
     private static bool IsTenantMeteredServicePriced(BotInstance tenant, XuiV3ServiceDefinition service)
     {
         if (tenant?.TenantPricingMode == TenantPricingModes.Percent) return true;
-        if (tenant?.TenantPricingMode != TenantPricingModes.Manual) return false;
-        var normal = string.Equals(service.Key, "normal", StringComparison.OrdinalIgnoreCase);
-        var national = string.Equals(service.Key, "national", StringComparison.OrdinalIgnoreCase);
-        if (!normal && !national) return false;
-        var gb = normal ? tenant.TenantNormalPricePerGbToman : tenant.TenantNationalPricePerGbToman;
-        var daily = normal ? tenant.TenantNormalPricePerDayToman : service.GetPricePerDay(true);
-        return gb.HasValue && daily.HasValue && gb.Value > 0 &&
-            gb.Value >= service.GetPricePerGb(true) && daily.Value >= service.GetPricePerDay(true);
+        return tenant?.TenantPricingMode == TenantPricingModes.Manual &&
+            TenantStorefrontPricing.TryGetManualRates(tenant, service, out _, out _);
     }
 
     /// <summary>Checks if an enabled service offers at least one currently priced tenant customer choice.</summary>
@@ -135,7 +131,8 @@ public partial class TenantBotService
     /// <param name="service">Enabled global catalog service; unlimited visibility is rechecked.</param>
     /// <param name="unlimitedPrices">Parsed fixed-price map reused for all plan checks.</param>
     /// <returns>False for a missing or below-cost manual offering; percent mode retains existing visibility.</returns>
-    /// <remarks>This check only filters menus. Typed input and admission repeat live price resolution.</remarks>
+    /// <remarks>Uses the same fixed-plan cost floor as checkout. Typed input and admission still resolve live prices.</remarks>
+    /// <example><code>if (!IsTenantServicePriced(store, service, prices)) continue;</code></example>
     private static bool IsTenantServicePriced(BotInstance tenant, XuiV3ServiceDefinition service,
         IReadOnlyDictionary<string, Dictionary<string, long>> unlimitedPrices)
     {
@@ -144,7 +141,7 @@ public partial class TenantBotService
         if (tenant?.TenantPricingMode != TenantPricingModes.Manual) return false;
         return XuiV3PurchaseService.GetUnlimitedPlansForTenant(service).Any(plan =>
             unlimitedPrices != null && unlimitedPrices.TryGetValue(service.Key, out var plans) &&
-            plans.TryGetValue(plan.Key, out var price) && price > 0 && price >= plan.Price.Colleague);
+            plans.TryGetValue(plan.Key, out var price) && PricePolicy.CoversCost(price, plan.Price.Colleague));
     }
     /// <summary>Appends an explicit customer-safe notice when a renewed service has no priced choices.</summary>
     /// <param name="tenant">Storefront containing current rates.</param>

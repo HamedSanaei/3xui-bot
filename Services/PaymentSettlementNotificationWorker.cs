@@ -1,4 +1,5 @@
 using Adminbot.Domain;
+using Adminbot.Workers;
 using Microsoft.EntityFrameworkCore;
 using Telegram.Bot;
 using Telegram.Bot.Exceptions;
@@ -76,37 +77,22 @@ public sealed class PaymentSettlementNotificationWorker : BackgroundService
     /// provider payment or wallet state.
     /// Fixed payload-free SQLite metadata identifies this worker's read/write contention. No customer, amount or provider
     /// payload is emitted, and settlement/debit/credit/duplicate-delivery semantics remain unchanged.
-    /// </remarks>
+    /// Scans are serial; a broken destination does not abort the batch. </remarks>
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         using var sqliteDiagnostics = LatencySqliteOperationScope.Push(LatencySqliteOperationCategory.PaymentSettlementNotification);
-        while (!stoppingToken.IsCancellationRequested)
+        await WorkerLoop.RunAsync(async ct =>
         {
-            try
-            {
-                await MarkExpiredClaimsUncertainAsync(stoppingToken);
-                var claimed = await ClaimDueBatchAsync(stoppingToken);
-                foreach (var notification in claimed)
-                    await DeliverClaimAsync(notification, stoppingToken);
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                return;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Payment settlement notification worker scan failed.");
-            }
-
-            try
-            {
-                await Task.Delay(ScanInterval, stoppingToken);
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                return;
-            }
-        }
+            await MarkExpiredClaimsUncertainAsync(ct);
+            var claimed = await ClaimDueBatchAsync(ct);
+            await WorkerLoop.VisitAsync(claimed, DeliverClaimAsync,
+                (_, error) => _logger.LogError("Payment settlement delivery interrupted. ErrorType={ErrorType}", error.GetType().Name), ct);
+            return ScanInterval;
+        }, error =>
+        {
+            _logger.LogError("Payment settlement notification worker scan failed. ErrorType={ErrorType}", error.GetType().Name);
+            return ScanInterval;
+        }, stoppingToken);
     }
 
     /// <summary>

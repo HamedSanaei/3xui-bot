@@ -1,3 +1,4 @@
+using Adminbot.Services.Renewals;
 using Adminbot.Domain;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
@@ -61,18 +62,18 @@ public enum XuiV3RenewalActivationStatus
 /// XUI client email of the renewed account. It is the panel's stable client key and is URL-escaped by the API layer.
 /// An empty value is rejected without any panel request.
 /// </param>
+/// <param name="ExpectedUuid">Original private UUID from the foreground write, never the payer's identifier.</param>
+/// <param name="ExpectedTotalBytes">Exact acknowledged total quota in bytes, not the added allowance.</param>
+/// <param name="ExpectedExpiryTime">Exact signed expiry value in milliseconds, including zero and first-use.</param>
 /// <param name="RenewalApplied">
-/// <c>true</c> only when the renewal mutation was accepted by the panel (or was proven applied by a read-back after an
-/// ambiguous timeout). When <c>false</c> the activation step performs no panel request at all, which is what keeps a
-/// rejected renewal from enabling an account.
+/// True only after a direct acknowledgement. Ambiguous or rejected writes must not trigger activation.
 /// </param>
 /// <param name="RenewalKind">
-/// Short audit label of the renewal entry point, such as <c>user-renew</c>, <c>tenant-renew</c>, <c>admin-renew</c>, or
-/// a recovery label. It is written to logs and must never contain secrets, callback text, or payload data.
+/// Safe foreground audit label such as <c>user-renew</c>, <c>tenant-renew</c> or <c>admin-renew</c>.
 /// </param>
 /// <param name="ActorTelegramUserId">
 /// Numeric Telegram id of the customer or administrator whose renewal triggered the step. Pass <c>0</c> when the actor
-/// is unknown (for example a background recovery worker). It is logged for audit only and never replaces ownership.
+/// is unknown. It is logged for audit only and never replaces ownership.
 /// </param>
 /// <param name="Logger">
 /// Logger of the calling service. Its category is preserved so operator channels keep attributing the activation
@@ -87,6 +88,9 @@ public sealed record XuiV3RenewalActivationRequest(
     ServerInfo ServerInfo,
     IConfiguration Configuration,
     string Email,
+    string ExpectedUuid,
+    long ExpectedTotalBytes,
+    long ExpectedExpiryTime,
     bool RenewalApplied,
     string RenewalKind,
     long ActorTelegramUserId,
@@ -134,9 +138,8 @@ public sealed record XuiV3RenewalActivationResult(
 /// <para>
 /// <b>Idempotency.</b> The step short-circuits when the panel already reports the client enabled, so it issues no
 /// mutation on the common path and a second call for the same renewal performs no work. When it does enable, it sends
-/// an absolute <c>enable = true</c> write through <see cref="ApiServicev3.SetClientEnabledAsync" />, which re-reads the
-/// client first and preserves its quota, expiry, UUID, password, subscription id, and ownership, so replaying the step
-/// converges instead of compounding and never resets the renewed entitlement.
+/// a single absolute <c>enable = true</c> update using the identity-checked GET snapshot. There is no
+/// second lookup by email or merge with a potentially stale list before the update.
 /// </para>
 /// <para>
 /// <b>Fail-closed rules.</b> A renewal that was not accepted never enables anything, an unreadable client is never
@@ -152,9 +155,7 @@ public sealed record XuiV3RenewalActivationResult(
 /// Caller-initiated cancellation is still propagated.
 /// </para>
 /// <para>
-/// <b>Cost.</b> The already-enabled path costs one panel read. The repair path costs the state read, the read-then-update
-/// pair inside <see cref="ApiServicev3.SetClientEnabledAsync" />, and one verification read, so callers on an interactive
-/// Telegram budget should place it after the renewal is already durable.
+/// <b>Cost.</b> One detail read, plus at most one enable and one read-back on the repair path.
 /// </para>
 /// </remarks>
 /// <example>
@@ -164,6 +165,9 @@ public sealed record XuiV3RenewalActivationResult(
 ///         serverInfo,
 ///         _configuration,
 ///         client.Email,
+///         target.Uuid,
+///         target.TotalGB,
+///         target.ExpiryTime,
 ///         RenewalApplied: updateResponse.Success,
 ///         RenewalKind: "user-renew",
 ///         ActorTelegramUserId: credUser.TelegramUserId,
@@ -194,10 +198,9 @@ public static class XuiV3RenewalClientActivation
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="request" /> is <c>null</c>.</exception>
     /// <exception cref="OperationCanceledException">Thrown when <paramref name="cancellationToken" /> is cancelled.</exception>
     /// <remarks>
-    /// This method is the single shared implementation used by owned-bot customer renewals, tenant storefront renewals,
-    /// super-admin renewals, and their crash-recovery settlement paths, so the "renewal implies an active account"
-    /// property cannot drift between entry points. It performs no financial, Telegram, reminder, or order writes and
-    /// leaves the caller responsible for its own success message and settlement.
+    /// Only foreground owned, tenant and admin paths may call this after direct success. Require the original
+    /// email, UUID, quota and expiry on both reads. Never call this during settlement recovery or retry a
+    /// mutation. This method performs no wallet, Telegram, reminder or order writes.
     /// </remarks>
     public static async Task<XuiV3RenewalActivationResult> EnsureClientEnabledAfterRenewalAsync(
         XuiV3RenewalActivationRequest request,
@@ -227,9 +230,7 @@ public static class XuiV3RenewalClientActivation
         if (!request.RenewalApplied)
         {
             request.Logger?.LogDebug(
-                "XUI v3 renewal client activation skipped because the renewal was not accepted by the panel. renewalKind={RenewalKind}, accountEmail={AccountEmail}",
-                kind,
-                email);
+                "XUI v3 renewal activation skipped without direct acceptance. renewalKind={RenewalKind}", kind);
             return new XuiV3RenewalActivationResult(
                 XuiV3RenewalActivationStatus.SkippedRenewalNotApplied,
                 email,
@@ -244,16 +245,15 @@ public static class XuiV3RenewalClientActivation
                 request.ServerInfo,
                 request.Configuration,
                 email,
-                cancellationToken);
+                cancellationToken, suppressIdentifierBearingRetryLogs: true);
 
-            if (!currentResponse.Success || currentResponse.Obj == null)
+            if (!currentResponse.Success || !RenewalFollowUp.Matches(currentResponse.Obj, email,
+                    request.ExpectedUuid, request.ExpectedTotalBytes, request.ExpectedExpiryTime))
             {
                 // An unreadable client cannot be classified as active or disabled, so nothing is mutated. The renewal
                 // itself already applied; this only means the enable state was not proven.
                 request.Logger?.LogWarning(
-                    "XUI v3 renewal could not read the client to verify its enable state; no enable update was sent. renewalKind={RenewalKind}, accountEmail={AccountEmail}",
-                    kind,
-                    email);
+                    "XUI v3 renewal target could not be verified; no enable update sent. renewalKind={RenewalKind}", kind);
                 return new XuiV3RenewalActivationResult(
                     XuiV3RenewalActivationStatus.ClientUnreadable,
                     email,
@@ -275,9 +275,7 @@ public static class XuiV3RenewalClientActivation
         if (currentClient.Enable)
         {
             request.Logger?.LogDebug(
-                "XUI v3 renewal client is already enabled; no enable mutation was issued. renewalKind={RenewalKind}, accountEmail={AccountEmail}",
-                kind,
-                email);
+                "XUI v3 renewal client is already enabled. renewalKind={RenewalKind}", kind);
             return new XuiV3RenewalActivationResult(
                 XuiV3RenewalActivationStatus.AlreadyEnabled,
                 email,
@@ -286,24 +284,23 @@ public static class XuiV3RenewalClientActivation
         }
 
         // The panel disabled this client when it expired or exhausted its quota, and the renewal did not clear the flag.
-        // The enable update preserves whatever quota and expiry the renewal just wrote, because the shared enable
-        // primitive re-reads the client and replaces only the enable field.
+        // Use the same checked snapshot for the write. A second email lookup could select a new account.
         request.Logger?.LogInformation(
-            "Client was disabled after previous expiration. Re-enabling client. renewalKind={RenewalKind}, accountEmail={AccountEmail}, actorTelegramUserId={ActorTelegramUserId}",
+            "Client was disabled after previous expiration. Re-enabling client. renewalKind={RenewalKind}, actorTelegramUserId={ActorTelegramUserId}",
             kind,
-            email,
             request.ActorTelegramUserId);
 
         XuiV3ApiResponse<JToken> enableResponse;
         try
         {
-            enableResponse = await ApiServicev3.SetClientEnabledAsync(
+            enableResponse = await ApiServicev3.SetVerifiedClientEnabledAsync(
                 request.ServerInfo,
                 request.Configuration,
-                email,
+                currentClient,
                 enable: true,
                 request.ExpectedOwnerTelegramUserId,
-                cancellationToken);
+                cancellationToken,
+                retryMode: XuiV3RequestRetryMode.NoAutomaticRetry);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -319,10 +316,7 @@ public static class XuiV3RenewalClientActivation
         if (!enableResponse.Success)
         {
             request.Logger?.LogWarning(
-                "XUI v3 renewal enable update was rejected by the panel; the client remains disabled. renewalKind={RenewalKind}, accountEmail={AccountEmail}, panelMessage={PanelMessage}",
-                kind,
-                email,
-                ShortenPanelMessage(enableResponse.Msg));
+                "XUI v3 renewal enable update rejected. renewalKind={RenewalKind}", kind);
             return new XuiV3RenewalActivationResult(
                 XuiV3RenewalActivationStatus.EnableRejected,
                 email,
@@ -336,14 +330,13 @@ public static class XuiV3RenewalClientActivation
                 request.ServerInfo,
                 request.Configuration,
                 email,
-                cancellationToken);
+                cancellationToken, suppressIdentifierBearingRetryLogs: true);
 
-            if (!readBackResponse.Success || readBackResponse.Obj == null)
+            if (!readBackResponse.Success || !RenewalFollowUp.Matches(readBackResponse.Obj, email,
+                    request.ExpectedUuid, request.ExpectedTotalBytes, request.ExpectedExpiryTime))
             {
                 request.Logger?.LogWarning(
-                    "XUI v3 renewal enable update was accepted but the panel state could not be re-read, so the account is not proven active. renewalKind={RenewalKind}, accountEmail={AccountEmail}",
-                    kind,
-                    email);
+                    "XUI v3 renewal enable read-back unavailable or mismatched. renewalKind={RenewalKind}", kind);
                 return new XuiV3RenewalActivationResult(
                     XuiV3RenewalActivationStatus.ClientUnreadable,
                     email,
@@ -354,9 +347,7 @@ public static class XuiV3RenewalClientActivation
             if (!readBackResponse.Obj.Enable)
             {
                 request.Logger?.LogWarning(
-                    "XUI v3 renewal enable update was accepted but the read-back still reports the client as disabled. renewalKind={RenewalKind}, accountEmail={AccountEmail}",
-                    kind,
-                    email);
+                    "XUI v3 renewal client still disabled after enable update. renewalKind={RenewalKind}", kind);
                 return new XuiV3RenewalActivationResult(
                     XuiV3RenewalActivationStatus.EnableNotReflected,
                     email,
@@ -374,9 +365,7 @@ public static class XuiV3RenewalClientActivation
         }
 
         request.Logger?.LogInformation(
-            "Client enable status restored successfully. renewalKind={RenewalKind}, accountEmail={AccountEmail}",
-            kind,
-            email);
+            "Client enable status restored successfully. renewalKind={RenewalKind}", kind);
         return new XuiV3RenewalActivationResult(
             XuiV3RenewalActivationStatus.Enabled,
             email,
@@ -388,7 +377,7 @@ public static class XuiV3RenewalClientActivation
     /// Converts an unexpected panel failure inside the activation step into an unproven, non-throwing result.
     /// </summary>
     /// <param name="exception">The transport, protocol, or timeout failure raised by the panel call.</param>
-    /// <param name="email">Trimmed client email the step was working on; safe for logs.</param>
+    /// <param name="email">Trimmed private account key for the result only, not for diagnostics.</param>
     /// <param name="kind">Short renewal audit label of the calling entry point.</param>
     /// <param name="mutationIssued">
     /// Whether an enable update had already been started when the failure was raised. It states intent, not success, so
@@ -411,10 +400,9 @@ public static class XuiV3RenewalClientActivation
         ILogger logger)
     {
         logger?.LogWarning(
-            exception,
-            "XUI v3 renewal client activation could not verify the enable state because a panel call failed; the renewal itself is unaffected. renewalKind={RenewalKind}, accountEmail={AccountEmail}, enableUpdateStarted={EnableUpdateStarted}",
+            "XUI v3 renewal activation unverified. ErrorType={ErrorType}, renewalKind={RenewalKind}, enableUpdateStarted={EnableUpdateStarted}",
+            exception.GetType().Name,
             kind,
-            email,
             mutationIssued);
 
         return new XuiV3RenewalActivationResult(
@@ -422,23 +410,5 @@ public static class XuiV3RenewalClientActivation
             email,
             IsActive: false,
             MutationIssued: mutationIssued);
-    }
-
-    /// <summary>
-    /// Bounds a panel message before it reaches a log entry.
-    /// </summary>
-    /// <param name="panelMessage">Raw panel message; it may be null, empty, or unexpectedly long.</param>
-    /// <returns>
-    /// The trimmed message truncated to a fixed length, or an empty string when the panel supplied none. The value is
-    /// for diagnostics only and must never be shown to a customer.
-    /// </returns>
-    /// <remarks>
-    /// Panel messages can echo request bodies on validation failures, so the length bound keeps an enable-rejection log
-    /// line readable without copying an unbounded payload into journald.
-    /// </remarks>
-    private static string ShortenPanelMessage(string panelMessage)
-    {
-        var value = (panelMessage ?? string.Empty).Trim();
-        return value.Length <= 200 ? value : value[..200];
     }
 }

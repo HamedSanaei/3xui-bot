@@ -1,4 +1,5 @@
 using Adminbot.Domain;
+using Adminbot.Workers;
 using Microsoft.EntityFrameworkCore;
 using Adminbot.Services.Telemetry;
 
@@ -57,42 +58,33 @@ public sealed class TenantManualReceiptNotificationWorker : BackgroundService
     /// <returns>The worker lifetime task; individual notification failures retain the existing handling.</returns>
     /// <remarks>A fixed payload-free SQLite category identifies this worker's reads/writes and contention.
     /// Tenant ownership remains in the existing receipt queries; no tenant/customer id or payment details enter telemetry.
-    /// The category creates no database write, Telegram request, balance effect or additional retry.</remarks>
+    /// The category creates no database write, Telegram request, balance effect or additional retry. The shared scheduler stops before admitting another batch. </remarks>
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         using var sqliteDiagnostics = LatencySqliteOperationScope.Push(LatencySqliteOperationCategory.TenantManualReceiptNotification);
-        while (!stoppingToken.IsCancellationRequested)
+        await WorkerLoop.RunAsync(async ct =>
         {
-            try
-            {
-                await ProcessOnceAsync(stoppingToken);
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                return;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError("Tenant receipt notification scan failed. ErrorType={ErrorType}", ex.GetType().Name);
-            }
-
-            try { await Task.Delay(ScanInterval, stoppingToken); }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
-        }
+            await ProcessOnceAsync(ct);
+            return ScanInterval;
+        }, error =>
+        {
+            _logger.LogError("Tenant receipt notification scan failed. ErrorType={ErrorType}", error.GetType().Name);
+            return ScanInterval;
+        }, stoppingToken);
     }
 
     /// <summary>Recovers abandoned claims, claims due receipts, and delivers one bounded durable scan.</summary>
     /// <param name="cancellationToken">Host token for local scan work and receipt transport; accepted-send quarantine is independent of it.</param>
     /// <returns>The number of notifications claimed for this scan, including attempts ending in uncertainty; zero when no receipt is due.</returns>
-    /// <remarks>An idle WAL scan is read-only. A send acknowledgement followed by persistence failure never authorizes another automatic send.</remarks>
+    /// <remarks>An idle WAL scan is read-only. A send acknowledgement followed by persistence failure never authorizes another automatic send. A failed destination is isolated.</remarks>
     /// <exception cref="OperationCanceledException">The scan or transport is cancelled before an accepted-send outcome can be handled.</exception>
     /// <example><code>var attempted = await worker.ProcessOnceAsync(cancellationToken);</code></example>
     internal async Task<int> ProcessOnceAsync(CancellationToken cancellationToken = default)
     {
         await MarkExpiredClaimsUncertainAsync(cancellationToken);
         var rows = await ClaimDueBatchAsync(cancellationToken);
-        foreach (var row in rows)
-            await DeliverAsync(row, cancellationToken);
+        await WorkerLoop.VisitAsync(rows, DeliverAsync,
+            (_, error) => _logger.LogError("Tenant receipt delivery interrupted. ErrorType={ErrorType}", error.GetType().Name), cancellationToken);
         return rows.Count;
     }
 

@@ -1,4 +1,7 @@
 using Adminbot.Domain;
+using Adminbot.Domain.Background;
+using Adminbot.Persistence.Background;
+using Adminbot.Workers;
 using Adminbot.Services.TelegramEndpoints;
 using Microsoft.EntityFrameworkCore;
 
@@ -35,41 +38,35 @@ public sealed class DatabaseCleanupService : BackgroundService
     /// <summary>Runs delayed, configuration-driven cleanup independently of Telegram handlers.</summary>
     /// <param name="stoppingToken">Hosted lifetime; cancellation stops scheduling and future batches.</param>
     /// <returns>A task completing when disabled or the host shuts down.</returns>
-    /// <remarks>Failed scans retain durable data and wait a full configured interval; no rapid retry or external mutation occurs.</remarks>
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    /// <remarks>The serial scheduler observes the initial delay and full configured interval even after a failed scan.</remarks>
+    protected override Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        if (!_options.Enabled) return;
-        try
+        if (!_options.Enabled) return Task.CompletedTask;
+        return WorkerLoop.RunAsync(async ct =>
         {
-            await Task.Delay(_options.InitialDelay, stoppingToken);
-            while (!stoppingToken.IsCancellationRequested)
-            {
-                try
-                {
-                    var counts = await RunOnceAsync(stoppingToken);
-                    _logger.LogDebug("users.db disposable retention finished. Inbox={Inbox} Payloads={Payloads} History={History} Alerts={Alerts}",
-                        counts["inbox"], counts["payloads"], counts["history"], counts["alerts"]);
-                }
-                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning("users.db diagnostic cleanup deferred. ExceptionType={ExceptionType}", ex.GetType().Name);
-                }
-                await Task.Delay(_options.Interval, stoppingToken);
-            }
-        }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+            var counts = await RunOnceAsync(ct);
+            _logger.LogDebug("users.db disposable retention finished. Inbox={Inbox} Payloads={Payloads} History={History} Alerts={Alerts}",
+                counts["inbox"], counts["payloads"], counts["history"], counts["alerts"]);
+            return _options.Interval;
+        }, ex =>
+        {
+            _logger.LogWarning("users.db diagnostic cleanup deferred. ExceptionType={ExceptionType}", ex.GetType().Name);
+            return _options.Interval;
+        }, stoppingToken, _options.InitialDelay);
     }
 
     /// <summary>Prunes only allowlisted disposable records, preserving permanent deduplication and current-operation evidence.</summary>
     /// <param name="token">Local scan cancellation; no external API or wallet mutation occurs.</param>
     /// <returns>Payload-free removal counts; disabled/concurrent scans return zero counts without writes.</returns>
-    /// <remarks>Each table has independent batch limits. Active/unknown/uncertain states never match deletion. Endpoint
-    /// history keeps the latest twenty receipts per exact bot identity and every receipt of its current operation.</remarks>
+    /// <remarks>Each table has independent batch limits. Endpoint history keeps the latest twenty and the current
+    /// operation. Only old complete, fully acknowledged broadcasts and expired daily keys are disposable. Uncertain jobs remain.</remarks>
     /// <example><code>var counts = await cleanup.RunOnceAsync(shutdownToken);</code></example>
     public async Task<IReadOnlyDictionary<string, int>> RunOnceAsync(CancellationToken token)
     {
-        var counts = new Dictionary<string, int> { ["inbox"] = 0, ["payloads"] = 0, ["history"] = 0, ["alerts"] = 0 };
+        var counts = new Dictionary<string, int>
+        {
+            ["inbox"] = 0, ["payloads"] = 0, ["history"] = 0, ["alerts"] = 0, ["broadcasts"] = 0, ["daily"] = 0
+        };
         if (!_options.Enabled || !await _scan.WaitAsync(0, token)) return counts;
         try
         {
@@ -101,6 +98,22 @@ public sealed class DatabaseCleanupService : BackgroundService
                 var ids = await query.OrderBy(x => x.Id).Select(x => x.Id).Take(_options.BatchSize).ToArrayAsync(ct);
                 return ids.Length == 0 ? 0 : await query.Where(x => ids.Contains(x.Id)).ExecuteDeleteAsync(ct);
             }, token);
+            counts["broadcasts"] = await BatchesAsync(async (db, ct) =>
+            {
+                var query = db.Set<BroadcastJob>().Where(x => x.CompletedAtUtc < cutoff && x.Processed == x.Total &&
+                    x.SendStartedAtUtc == null && x.Uncertain == 0 && !x.SummaryUncertain);
+                var ids = await query.OrderBy(x => x.CompletedAtUtc).Select(x => x.Id).Take(_options.BatchSize).ToArrayAsync(ct);
+                return ids.Length == 0 ? 0 : await query.Where(x => ids.Contains(x.Id)).ExecuteDeleteAsync(ct);
+            }, token);
+            // Use the earlier UTC day: even at the Tehran date boundary a current key cannot be pruned.
+            var expiredDay = DateOnly.FromDateTime(cutoff).DayNumber;
+            counts["daily"] = await BatchesAsync(async (db, ct) =>
+            {
+                var query = db.Set<DailyReminderReceipt>().Where(x => x.IranDay < expiredDay)
+                    .OrderBy(x => x.IranDay).ThenBy(x => x.BotId).ThenBy(x => x.UserId).ThenBy(x => x.ClientId)
+                    .Take(_options.BatchSize);
+                return await query.AnyAsync(ct) ? await query.ExecuteDeleteAsync(ct) : 0;
+            }, token);
             if (_options.MaintenanceEnabled) await MaintainAsync(token);
             return counts;
         }
@@ -111,24 +124,14 @@ public sealed class DatabaseCleanupService : BackgroundService
     /// <param name="batch">Safe allowlisted read-then-conditional mutation; no external or financial action is allowed.</param>
     /// <param name="token">Cancellation checked before every batch.</param>
     /// <returns>Affected rows capped by BatchSize times MaxBatchesPerTable.</returns>
-    /// <remarks>An empty batch takes no write turn. SQLite alone arbitrates concurrent instances.</remarks>
+    /// <remarks>Each scheduled batch has a fresh context. An empty batch takes no write turn. SQLite arbitrates concurrent instances.</remarks>
     /// <example><code>var removed = await BatchesAsync(batch, token); // The delegate selects bounded keys and rechecks its predicates.</code></example>
-    private async Task<int> BatchesAsync(Func<UserDbContext, CancellationToken, Task<int>> batch, CancellationToken token)
-    {
-        var total = 0;
-        for (var i = 0; i < _options.MaxBatchesPerTable; i++)
+    private Task<int> BatchesAsync(Func<UserDbContext, CancellationToken, Task<int>> batch, CancellationToken token) =>
+        WorkerLoop.DrainAsync(_options.MaxBatchesPerTable, cancel => SqliteOperation.RunAsync(async ct =>
         {
-            var count = await SqliteOperation.RunAsync(async ct =>
-            {
-                await using var db = _factory.CreateDbContext();
-                return await batch(db, ct);
-            }, token);
-            total += count;
-            if (count == 0) break;
-            await Task.Yield();
-        }
-        return total;
-    }
+            await using var db = _factory.CreateDbContext();
+            return await batch(db, ct);
+        }, cancel), token);
 
     /// <summary>Checkpoints without waiting for readers and reclaims a bounded number of already-free incremental-vacuum pages.</summary>
     /// <param name="token">Host cancellation checked before local maintenance commands.</param>

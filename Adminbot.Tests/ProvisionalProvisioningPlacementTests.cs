@@ -351,6 +351,14 @@ public sealed partial class ConcurrencyTests
         /// <summary>Gets the number of add POST requests observed.</summary>
         public int PostCount { get; private set; }
 
+        /// <summary>Counts compensating deletes separately so a failed identity check cannot hide among provisioning calls.</summary>
+        public int DeleteCount { get; private set; }
+
+
+        /// <summary>Optional synthetic panel failure on the second add; null preserves the all-success fixture.</summary>
+        /// <remarks>The failed item is not persisted. A subsequent read must not mistake the first client for the second.</remarks>
+        public string? SecondAddFailure { get; set; }
+
         /// <summary>Gets the client object captured from the most recent add POST.</summary>
         public JObject? LastClient { get; private set; }
 
@@ -364,7 +372,8 @@ public sealed partial class ConcurrencyTests
         public JArray? LastInboundIds { get; private set; }
 
         /// <summary>Starts the fake panel on an ephemeral loopback port.</summary>
-        /// <returns>The started panel.</returns>
+        /// <returns>The started panel. Dispose it after the last read-back assertion.</returns>
+        /// <remarks>Counts adds, separate compensation attempts and configured rejections. Echoes only the most recent accepted client.</remarks>
         public static async Task<ProvisionalPanel> StartAsync()
         {
             var panel = new ProvisionalPanel();
@@ -376,13 +385,24 @@ public sealed partial class ConcurrencyTests
             {
                 if (context.Request.Method == "POST")
                 {
+                    if (context.Request.Path.StartsWithSegments("/panel/api/clients/del"))
+                    {
+                        panel.DeleteCount++;
+                        await context.Response.WriteAsJsonAsync(new { success = true });
+                        return;
+                    }
                     var body = await new StreamReader(context.Request.Body).ReadToEndAsync();
                     var payload = JObject.Parse(body);
+                    panel.PostCount++;
+                    if (panel.PostCount == 2 && panel.SecondAddFailure is { } failure)
+                    {
+                        await context.Response.WriteAsJsonAsync(new { success = false, msg = failure });
+                        return;
+                    }
                     panel.LastClient = (JObject)payload["client"]!;
                     // The add request carries placement beside the client object, mirroring the 3x-ui create contract.
                     panel.LastInboundIds = payload["inboundIds"] as JArray ?? new JArray();
                     panel.LastClient["inboundIds"] = panel.LastInboundIds;
-                    panel.PostCount++;
                     await context.Response.WriteAsync("{\"success\":true,\"obj\":{}}");
                     return;
                 }

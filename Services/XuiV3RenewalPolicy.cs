@@ -1,3 +1,4 @@
+using Adminbot.Domain.Renewals;
 using Adminbot.Domain;
 using Newtonsoft.Json;
 
@@ -184,6 +185,9 @@ public static class XuiV3RenewalPolicy
     /// <c>TotalGB = renewedTrafficBytes</c>, negative first-connection expiry, and a required counter reset.
     /// No nearest-plan or duration-to-fair-usage interpretation occurs here.
     /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException">Invalid duration, counters or panel date.</exception>
+    /// <exception cref="OverflowException">The quota or duration would wrap. Do not submit a mutation.</exception>
+    /// <example><code>var change = Calculate(client, selected, "customer-renew", payer, false);</code></example>
     private static XuiV3RenewalCalculation CalculateCore(
         XuiV3Client client,
         XuiV3ServiceDefinition service,
@@ -209,43 +213,17 @@ public static class XuiV3RenewalPolicy
         var currentTotalBytes = GetTotalBytes(client);
         var usedBytes = GetUsedBytes(client);
         var currentExpiryTime = GetExpiryTime(client);
-        var remainingDays = CalculateRemainingDays(currentExpiryTime);
-        var isExpired = IsExpired(currentExpiryTime);
-
-        long updatedTotalBytes;
-        long updatedExpiryTime;
-        long targetAvailableBytes;
-        int targetAvailableGb;
-        int finalDurationDays;
-        var shouldResetTraffic = false;
-
-        if (isUnlimited)
-        {
-            shouldResetTraffic = isExpired;
-            updatedTotalBytes = shouldResetTraffic
-                ? renewedTrafficBytes
-                : currentTotalBytes + renewedTrafficBytes;
-            updatedExpiryTime = CalculateUnlimitedExpiryTime(currentExpiryTime, addedDurationDays, shouldResetTraffic);
-            finalDurationDays = CalculateRemainingDays(updatedExpiryTime);
-
-            // Report the actual quota left after the update. The panel total itself is always a direct add or replace;
-            // it is never reconstructed from duration or a nearest fair-usage plan.
-            targetAvailableBytes = shouldResetTraffic
-                ? renewedTrafficBytes
-                : Math.Max(0, updatedTotalBytes - usedBytes);
-            targetAvailableGb = BytesToRoundedGb(targetAvailableBytes);
-        }
-        else
-        {
-            finalDurationDays = addedDurationDays <= 0 ? 0 : remainingDays + addedDurationDays;
-            updatedExpiryTime = CalculateMeteredExpiryTime(currentExpiryTime, addedDurationDays);
-            shouldResetTraffic = isExpired;
-            targetAvailableBytes = renewedTrafficBytes;
-            targetAvailableGb = renewedTrafficGb;
-            updatedTotalBytes = shouldResetTraffic
-                ? renewedTrafficBytes
-                : currentTotalBytes + renewedTrafficBytes;
-        }
+        var now = DateTimeOffset.UtcNow;
+        var target = RenewalTarget.Calculate(isUnlimited, currentTotalBytes, usedBytes, currentExpiryTime,
+            renewedTrafficBytes, addedDurationDays, now);
+        var remainingDays = target.RemainingDays;
+        var isExpired = target.Expired;
+        var shouldResetTraffic = target.Expired;
+        var updatedTotalBytes = target.TotalBytes;
+        var updatedExpiryTime = target.ExpiryTime;
+        var targetAvailableBytes = target.AvailableBytes;
+        var targetAvailableGb = isUnlimited ? BytesToRoundedGb(targetAvailableBytes) : renewedTrafficGb;
+        var finalDurationDays = target.FinalDays;
 
         metadata ??= new XuiV3ClientMetadata
         {
@@ -274,7 +252,7 @@ public static class XuiV3RenewalPolicy
         metadata.PriceToman = priceToman > 0 ? priceToman : metadata.PriceToman;
         metadata.LastUpdatedByTelegramUserId = actorTelegramUserId > 0 ? actorTelegramUserId : ownerTelegramUserId;
         metadata.LastAction = action;
-        metadata.LastRenewedAtUtc = DateTime.UtcNow;
+        metadata.LastRenewedAtUtc = now.UtcDateTime;
         metadata.DurationDays = finalDurationDays;
         metadata.TrafficBytes = updatedTotalBytes;
         metadata.TrafficGb = BytesToRoundedGb(metadata.TrafficBytes);
@@ -339,79 +317,6 @@ public static class XuiV3RenewalPolicy
     }
 
     /// <summary>
-    /// Calculates the XUI expiry value for an unlimited renewal without converting total days into a different plan.
-    /// </summary>
-    /// <param name="currentExpiryTime">
-    /// Existing XUI expiry in milliseconds. A negative value means duration from first connection, a positive value
-    /// is an absolute Unix timestamp, and zero has no usable remaining duration for this renewal calculation.
-    /// </param>
-    /// <param name="addedDurationDays">Exact number of plan days being added; values at or below zero add no duration.</param>
-    /// <param name="resetFromFirstConnection">
-    /// Whether the account is expired and must restart from first connection. When true, the previous timestamp is
-    /// ignored and the result is the negative duration of the selected plan.
-    /// </param>
-    /// <returns>
-    /// Negative duration milliseconds for first-connection accounts, an extended positive Unix timestamp for active
-    /// connected accounts, or the unchanged/zero value when no duration is added.
-    /// </returns>
-    /// <remarks>
-    /// This method preserves the panel's current expiry mode for active accounts. It intentionally does not round an
-    /// absolute timestamp into whole days, preventing renewal from moving the user's expiration time of day.
-    /// </remarks>
-    private static long CalculateUnlimitedExpiryTime(
-        long currentExpiryTime,
-        int addedDurationDays,
-        bool resetFromFirstConnection)
-    {
-        if (addedDurationDays <= 0)
-            return resetFromFirstConnection ? 0 : currentExpiryTime;
-
-        var addedMilliseconds = DaysToMilliseconds(addedDurationDays);
-        if (resetFromFirstConnection || currentExpiryTime == 0)
-            return -addedMilliseconds;
-
-        return currentExpiryTime < 0
-            ? currentExpiryTime - addedMilliseconds
-            : currentExpiryTime + addedMilliseconds;
-    }
-
-    private static long CalculateMeteredExpiryTime(long currentExpiryTime, int addedDurationDays)
-    {
-        if (addedDurationDays <= 0)
-            return 0;
-
-        var now = DateTimeOffset.UtcNow;
-        var baseDate = currentExpiryTime > 0
-            ? DateTimeOffset.FromUnixTimeMilliseconds(currentExpiryTime)
-            : now;
-
-        if (baseDate < now)
-            baseDate = now;
-
-        return baseDate.AddDays(addedDurationDays).ToUnixTimeMilliseconds();
-    }
-
-    private static int CalculateRemainingDays(long expiryTime)
-    {
-        if (expiryTime < 0)
-            return Math.Max(0, (int)Math.Ceiling(Math.Abs(expiryTime) / (double)TimeSpan.FromDays(1).TotalMilliseconds));
-
-        if (expiryTime == 0)
-            return 0;
-
-        var remainingMilliseconds = expiryTime - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        if (remainingMilliseconds <= 0)
-            return 0;
-
-        return (int)Math.Ceiling(remainingMilliseconds / (double)TimeSpan.FromDays(1).TotalMilliseconds);
-    }
-
-    private static bool IsExpired(long expiryTime)
-    {
-        return expiryTime > 0 && expiryTime <= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-    }
-
-    /// <summary>
     /// Resolves the account owner without allowing a target-locked renewal payer to take ownership of an ownerless client.
     /// </summary>
     /// <param name="client">Current panel client whose positive <c>TgId</c> has first priority.</param>
@@ -459,7 +364,11 @@ public static class XuiV3RenewalPolicy
                (client.Traffic?.Down ?? ReadLongExtra(client, "down"));
     }
 
-    private static long GetTotalBytes(XuiV3Client client)
+    /// <summary>Resolves the panel quota consistently for freezing and comparing a renewal.</summary>
+    /// <param name="client">Current panel DTO, optionally missing traffic information.</param>
+    /// <returns>Quota in bytes from the client, traffic row or extension data; zero if absent.</returns>
+    /// <remarks>No conversion to GiB occurs and the client is not modified.</remarks>
+    internal static long GetTotalBytes(XuiV3Client client)
     {
         if (client == null)
             return 0;
@@ -476,7 +385,11 @@ public static class XuiV3RenewalPolicy
         return ReadLongExtra(client, "totalGB");
     }
 
-    private static long GetExpiryTime(XuiV3Client client)
+    /// <summary>Resolves signed expiry with the same precedence at admission and during delayed read-back.</summary>
+    /// <param name="client">Panel client with optional traffic and extension values.</param>
+    /// <returns>Milliseconds: positive Unix instant, negative first-use duration, or zero for no time limit.</returns>
+    /// <remarks>Absence of a traffic row must not mask extension data.</remarks>
+    internal static long GetExpiryTime(XuiV3Client client)
     {
         if (client == null)
             return 0;
@@ -519,10 +432,6 @@ public static class XuiV3RenewalPolicy
         return (int)Math.Ceiling(bytes / (double)BytesPerGb);
     }
 
-    private static long DaysToMilliseconds(int days)
-    {
-        return (long)Math.Round(TimeSpan.FromDays(days).TotalMilliseconds);
-    }
 }
 
 /// <summary>

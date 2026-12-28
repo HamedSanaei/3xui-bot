@@ -1,4 +1,5 @@
 using Adminbot.Domain;
+using Adminbot.Application.Payments;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Telegram.Bot.Types;
@@ -21,7 +22,7 @@ public sealed partial class ConcurrencyTests
 
     /// <summary>The actual production registrations must reject captive contexts and provide isolated execution graphs.</summary>
     /// <returns>A task completing after the documented regression invariant has been verified.</returns>
-    /// <remarks>New registry identities remain unavailable until exact durable route hydration, matching production's before-receiver startup ordering.</remarks>
+    /// <remarks>Independent requests resolve the actual Web application parts through scoped handlers. Registry identities stay unavailable until durable route hydration.</remarks>
     /// <example><code>dotnet test Adminbot.Tests/Adminbot.Tests.csproj --filter "FullyQualifiedName~Production_service_graph_has_no_singleton_capturing_a_scoped_context"</code></example>
     [Fact]
     public async Task Production_service_graph_has_no_singleton_capturing_a_scoped_context()
@@ -44,6 +45,13 @@ public sealed partial class ConcurrencyTests
         Assert.NotSame(first.ServiceProvider.GetRequiredService<UserDbContext>(), second.ServiceProvider.GetRequiredService<UserDbContext>());
         Assert.NotSame(first.ServiceProvider.GetRequiredService<UserWorkflowStore>(), second.ServiceProvider.GetRequiredService<UserWorkflowStore>());
         Assert.NotSame(first.ServiceProvider.GetRequiredService<TelegramBotService>(), second.ServiceProvider.GetRequiredService<TelegramBotService>());
+        // Exercise factory registrations that ValidateOnBuild cannot execute. No gateway receives a request.
+        var firstHttp = ActivatorUtilities.CreateInstance<PaymentController>(first.ServiceProvider);
+        var secondHttp = ActivatorUtilities.CreateInstance<PaymentController>(second.ServiceProvider);
+        Assert.NotSame(firstHttp, secondHttp);
+        Assert.NotSame(first.ServiceProvider.GetRequiredService<IPaymentCallback<UniquePayTrigger>>(),
+            second.ServiceProvider.GetRequiredService<IPaymentCallback<UniquePayTrigger>>());
+        Assert.IsType<AtlasPayCallback>(first.ServiceProvider.GetRequiredService<IPaymentCallback<AtlasPayEvidence>>());
         Assert.IsType<CredentialsStore>(provider.GetRequiredService<CredentialsStore>());
         var executor = provider.GetRequiredService<ITelegramUpdateExecutor>();
         Assert.False(executor.IsAvailable("test-bot"));

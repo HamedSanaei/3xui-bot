@@ -138,7 +138,11 @@ users.db
 bin
 
 Data/servers.json
+*.db.host.lock
 Data/configuration.json
+Data/Configuration/
+Data/.configuration-*/
+Data/configuration.mode*
 
 Data/credentials_backup.db
 Data/credentials.db

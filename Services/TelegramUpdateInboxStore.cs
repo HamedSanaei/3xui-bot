@@ -1,4 +1,5 @@
 using Adminbot.Domain;
+using Adminbot.Domain.Routing;
 using Microsoft.EntityFrameworkCore;
 using Newtonsoft.Json;
 using Telegram.Bot.Types;
@@ -159,9 +160,7 @@ public sealed partial class TelegramUpdateInboxStore
         {
             await using var db = _factory.CreateDbContext();
             if (!await db.TelegramUpdateInbox.AnyAsync(x => x.Sequence == sequence && x.Status == "running", ct)) return 0;
-            var terminalStatus = failureCode == null ? "completed"
-                : failureCode is "creation_requires_review" or "process_interrupted" or "execution_cancelled" ? "completed_with_review"
-                : "completed_with_error";
+            var terminalStatus = TelegramInboxTerminalPolicy.ClassifyStatus(failureCode);
             return await db.TelegramUpdateInbox.Where(x => x.Sequence == sequence && x.Status == "running")
                 .ExecuteUpdateAsync(set => set.SetProperty(x => x.Status, terminalStatus)
                     .SetProperty(x => x.Payload, (string)null).SetProperty(x => x.FailureCode, failureCode)

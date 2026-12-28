@@ -68,6 +68,29 @@ internal sealed class FakeUpstreamPanel : IAsyncDisposable
     public bool FailReads { get; set; }
     /// <summary>Test-only ambiguous update: commit the payload but answer 503, requiring GET-only recovery.</summary>
     public bool FailUpdateAfterCommit { get; set; }
+    /// <summary>Responds with a gateway timeout before committing the next update; replaces real-time waits in restart tests.</summary>
+    public bool DelayNextUpdate { get; set; }
+
+    /// <summary>One request retained by the fake gateway even after the caller loses its HTTP response.</summary>
+    private (string Email, JObject Payload)? _pendingUpdate;
+
+    /// <summary>Counts client detail and list requests independently of mutation attempts.</summary>
+    public int ReadCount { get; private set; }
+
+    /// <summary>Exposes the original update to subsequent GETs without a second HTTP request from the caller.</summary>
+    /// <remarks>Shares the same locked mutation interpreter as the normal immediate response path.</remarks>
+    /// <exception cref="InvalidOperationException">No timed-out update is pending.</exception>
+    /// <example><code>panel.CommitDelayedUpdate();</code></example>
+    public void CommitDelayedUpdate()
+    {
+        lock (_sync)
+        {
+            var delayed = _pendingUpdate ?? throw new InvalidOperationException("No delayed update.");
+            _pendingUpdate = null;
+            ApplyClientUpdate(delayed.Email, delayed.Payload);
+        }
+    }
+
     /// <summary>Optional synthetic race hook after a traffic observation; used only to test live configuration changes.</summary>
     public Action? AfterTrafficRead { get; set; }
 
@@ -316,12 +339,63 @@ internal sealed class FakeUpstreamPanel : IAsyncDisposable
         }
     }
 
+    /// <summary>Applies the received wire fields, including lost acknowledgements and simulated delayed commits.</summary>
+    /// <param name="email">Exact fake panel address from the update route.</param>
+    /// <param name="payload">Submitted JSON, not reconstructed from an expected result.</param>
+    /// <remarks>The caller holds the fake panel lock. An ordinary client update must not reset usage counters.</remarks>
+    /// <example><code>ApplyClientUpdate(email, payload);</code></example>
+    private void ApplyClientUpdate(string email, JObject payload)
+    {
+        var wasEnabled = _clients[email]["enable"]!.Value<bool>();
+        foreach (var property in payload.Properties())
+        {
+            // The panel's client-update contract never carries usage counters; those live in
+            // client_traffics and are written only by the traffic endpoints. Modeling that keeps a stale
+            // read-back value in the update payload from clobbering the counters.
+            if (string.Equals(property.Name, "up", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(property.Name, "down", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            // When enable writes are ignored the envelope is still accepted and every other field is applied,
+            // which models a panel that keeps a depleted client disabled across a renewal update.
+            if (IgnoreClientEnableWrites &&
+                string.Equals(property.Name, "enable", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            // `id` is the protocol UUID in the update contract, not the numeric record id.
+            if (string.Equals(property.Name, "id", StringComparison.OrdinalIgnoreCase))
+            {
+                _clients[email]["uuid"] = property.Value.DeepClone();
+                continue;
+            }
+
+            _clients[email][property.Name] = property.Value.DeepClone();
+        }
+
+        var isEnabled = _clients[email]["enable"]!.Value<bool>();
+        if (wasEnabled != isEnabled)
+        {
+            EnableMutationCount++;
+            if (isEnabled)
+                RuntimeAddUserCount++;
+            else
+                RuntimeRemoveUserCount++;
+        }
+    }
+
     /// <summary>Dispatches one fake panel request.</summary>
     /// <param name="context">Request being served.</param>
     /// <returns>A task that completes when the response has been written.</returns>
+    /// <remarks>Delayed mode fails the original POST with HTTP 504 while holding its exact payload for a later commit.</remarks>
     private async Task HandleAsync(HttpContext context)
     {
         var path = context.Request.Path.Value ?? string.Empty;
+        if (context.Request.Method == "GET" && (path.Contains("/get/") || path.Contains("/list")))
+            ReadCount++;
         if (context.Request.Method == "GET" && FailReads)
         { context.Response.StatusCode = 503; return; }
         var email = Uri.UnescapeDataString(path[(path.LastIndexOf('/') + 1)..]);
@@ -379,45 +453,14 @@ internal sealed class FakeUpstreamPanel : IAsyncDisposable
                 var payload = string.IsNullOrWhiteSpace(body) ? new JObject() : JObject.Parse(body);
                 lock (_sync)
                 {
-                    var wasEnabled = _clients[email]["enable"]!.Value<bool>();
-                    foreach (var property in payload.Properties())
+                    if (DelayNextUpdate)
                     {
-                        // The panel's client-update contract never carries usage counters; those live in
-                        // client_traffics and are written only by the traffic endpoints. Modeling that keeps a stale
-                        // read-back value in the update payload from clobbering the counters.
-                        if (string.Equals(property.Name, "up", StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(property.Name, "down", StringComparison.OrdinalIgnoreCase))
-                        {
-                            continue;
-                        }
-
-                        // When enable writes are ignored the envelope is still accepted and every other field is applied,
-                        // which models a panel that keeps a depleted client disabled across a renewal update.
-                        if (IgnoreClientEnableWrites &&
-                            string.Equals(property.Name, "enable", StringComparison.OrdinalIgnoreCase))
-                        {
-                            continue;
-                        }
-
-                        // `id` is the protocol UUID in the update contract, not the numeric record id.
-                        if (string.Equals(property.Name, "id", StringComparison.OrdinalIgnoreCase))
-                        {
-                            _clients[email]["uuid"] = property.Value.DeepClone();
-                            continue;
-                        }
-
-                        _clients[email][property.Name] = property.Value.DeepClone();
+                        DelayNextUpdate = false;
+                        _pendingUpdate = (email, payload);
+                        context.Response.StatusCode = 504;
+                        return;
                     }
-
-                    var isEnabled = _clients[email]["enable"]!.Value<bool>();
-                    if (wasEnabled != isEnabled)
-                    {
-                        EnableMutationCount++;
-                        if (isEnabled)
-                            RuntimeAddUserCount++;
-                        else
-                            RuntimeRemoveUserCount++;
-                    }
+                    ApplyClientUpdate(email, payload);
                 }
 
                 if (FailUpdateAfterCommit) { context.Response.StatusCode = 503; return; }

@@ -1,4 +1,4 @@
-using System;
+using AppRouting = Adminbot.Application.Routing;
 
 /// <summary>
 /// Identifies the high-priority Telegram commands that abandon a bot-scoped conversation and return to a home menu.
@@ -21,6 +21,8 @@ internal enum TelegramNavigationCommandKind
 /// </summary>
 internal readonly struct TelegramNavigationCommand
 {
+    private readonly AppRouting.TelegramNavigationCommand _inner;
+
     /// <summary>
     /// Creates a parsed navigation command.
     /// </summary>
@@ -31,19 +33,33 @@ internal readonly struct TelegramNavigationCommand
     /// </param>
     public TelegramNavigationCommand(TelegramNavigationCommandKind kind, string payload)
     {
-        Kind = kind;
-        Payload = payload ?? string.Empty;
+        var appKind = kind == TelegramNavigationCommandKind.Refresh
+            ? AppRouting.TelegramNavigationCommandKind.Refresh
+            : AppRouting.TelegramNavigationCommandKind.Start;
+        _inner = new AppRouting.TelegramNavigationCommand(appKind, payload);
+    }
+
+    /// <summary>Wraps a parsed application command for existing Telegram handlers.</summary>
+    /// <param name="inner">Command kind and payload already parsed by the application router; do not log the payload.</param>
+    /// <remarks>Does not parse untrusted text again or change conversation state.</remarks>
+    /// <example><code>var command = new TelegramNavigationCommand(parsed);</code></example>
+    internal TelegramNavigationCommand(AppRouting.TelegramNavigationCommand inner)
+    {
+        _inner = inner;
     }
 
     /// <summary>
     /// Gets the parsed start or refresh command kind.
     /// </summary>
-    public TelegramNavigationCommandKind Kind { get; }
+    public TelegramNavigationCommandKind Kind =>
+        _inner.Kind == AppRouting.TelegramNavigationCommandKind.Refresh
+            ? TelegramNavigationCommandKind.Refresh
+            : TelegramNavigationCommandKind.Start;
 
     /// <summary>
     /// Gets the optional start payload after whitespace or the legacy equals separator; never <c>null</c>.
     /// </summary>
-    public string Payload { get; }
+    public string Payload => _inner.Payload;
 
     /// <summary>
     /// Checks whether the start payload begins with one complete routing token.
@@ -57,22 +73,10 @@ internal readonly struct TelegramNavigationCommand
     /// always return <c>false</c> because their payload is empty.
     /// </returns>
     /// <remarks>
-    /// The token-boundary check prevents a value such as <c>payment_success_fake</c> from being routed as an official
-    /// payment return while retaining compatibility with legacy start links that append whitespace-delimited data.
+    /// Delegates to <see cref="AppRouting.TelegramNavigationCommand.HasPayloadToken"/>.
     /// </remarks>
     /// <example><code>command.HasPayloadToken("payment_success");</code></example>
-    public bool HasPayloadToken(string token)
-    {
-        if (string.IsNullOrWhiteSpace(token) || string.IsNullOrWhiteSpace(Payload))
-            return false;
-
-        if (Payload.Equals(token, StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        return Payload.Length > token.Length &&
-               Payload.StartsWith(token, StringComparison.OrdinalIgnoreCase) &&
-               char.IsWhiteSpace(Payload[token.Length]);
-    }
+    public bool HasPayloadToken(string token) => _inner.HasPayloadToken(token);
 }
 
 /// <summary>
@@ -102,14 +106,11 @@ internal static class TelegramNavigationCommandParser
     /// <c>/refresh</c>, and any bot mention targets the current bot; otherwise <c>false</c>.
     /// </returns>
     /// <remarks>
-    /// Start payloads are retained for payment and referral handlers. The legacy <c>/start=payload</c> form remains
-    /// supported, while refresh deliberately rejects payloads so it cannot become an alternate deep-link surface.
-    /// This method only parses text and has no database, wallet, order, account, or Telegram side effects.
+    /// Delegates parsing to <see cref="AppRouting.TelegramNavigationCommandParser.TryParse"/> with zero side effects.
     /// </remarks>
     /// <example>
     /// <code>
     /// TelegramNavigationCommandParser.TryParse(" /start@ShopBot ref_ab12 ", "ShopBot", true, out var command);
-    /// // command.Kind == TelegramNavigationCommandKind.Start; command.Payload == "ref_ab12"
     /// </code>
     /// </example>
     public static bool TryParse(
@@ -118,78 +119,17 @@ internal static class TelegramNavigationCommandParser
         bool allowRefresh,
         out TelegramNavigationCommand command)
     {
-        command = default;
-        if (string.IsNullOrWhiteSpace(text))
+        if (!AppRouting.TelegramNavigationCommandParser.TryParse(
+                text,
+                currentBotUsername,
+                allowRefresh,
+                out var parsed))
+        {
+            command = default;
             return false;
-
-        var normalized = text.Trim();
-        var separatorIndex = FindFirstWhitespace(normalized);
-        var commandToken = separatorIndex < 0 ? normalized : normalized[..separatorIndex];
-        var payload = separatorIndex < 0 ? string.Empty : normalized[(separatorIndex + 1)..].Trim();
-
-        var equalsIndex = commandToken.IndexOf('=');
-        if (equalsIndex >= 0)
-        {
-            if (payload.Length > 0)
-                return false;
-
-            payload = commandToken[(equalsIndex + 1)..].Trim();
-            commandToken = commandToken[..equalsIndex];
         }
 
-        if (commandToken.Length == 0 || commandToken[0] != '/')
-            return false;
-
-        var commandName = commandToken[1..];
-        var mentionIndex = commandName.IndexOf('@');
-        if (mentionIndex >= 0)
-        {
-            var mentionedUsername = commandName[(mentionIndex + 1)..];
-            commandName = commandName[..mentionIndex];
-            var normalizedCurrentUsername = currentBotUsername?.Trim().TrimStart('@') ?? string.Empty;
-            if (mentionedUsername.Length == 0 ||
-                normalizedCurrentUsername.Length == 0 ||
-                !mentionedUsername.Equals(normalizedCurrentUsername, StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-        }
-
-        if (commandName.Equals("start", StringComparison.OrdinalIgnoreCase))
-        {
-            command = new TelegramNavigationCommand(TelegramNavigationCommandKind.Start, payload);
-            return true;
-        }
-
-        if (allowRefresh &&
-            payload.Length == 0 &&
-            commandName.Equals("refresh", StringComparison.OrdinalIgnoreCase))
-        {
-            command = new TelegramNavigationCommand(TelegramNavigationCommandKind.Refresh, string.Empty);
-            return true;
-        }
-
-        return false;
-    }
-
-    /// <summary>
-    /// Finds the first Unicode whitespace separator between a Telegram command token and its payload.
-    /// </summary>
-    /// <param name="value">Trimmed non-empty Telegram message text to scan.</param>
-    /// <returns>The zero-based whitespace index, or <c>-1</c> when the text contains only one token.</returns>
-    /// <remarks>
-    /// Telegram normally uses an ASCII space, but accepting other Unicode whitespace keeps Persian and mobile-client
-    /// input predictable without normalizing or rewriting the payload text.
-    /// </remarks>
-    /// <example><code>FindFirstWhitespace("/start ref_demo"); // 6</code></example>
-    private static int FindFirstWhitespace(string value)
-    {
-        for (var index = 0; index < value.Length; index++)
-        {
-            if (char.IsWhiteSpace(value[index]))
-                return index;
-        }
-
-        return -1;
+        command = new TelegramNavigationCommand(parsed);
+        return true;
     }
 }

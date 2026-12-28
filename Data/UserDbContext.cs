@@ -5,6 +5,7 @@ using Adminbot.Services.TelegramEndpoints;
 
 /// <summary>
 /// Entity Framework context for <c>users.db</c>.
+/// Owned purchase snapshots link accepted terms, creation evidence, settlement and per-item delivery claims.
 /// It stores bot-scoped conversation state, payment metadata, tenant storefront definitions,
 /// tenant orders, tenant ledger rows, durable settlement-notification delivery, global owned-colleague daily trial grants,
 /// XUI volume-reminder cycles, identity-scoped Telegram endpoint routing and independent operator alerts,
@@ -65,6 +66,8 @@ public class UserDbContext : DbContext
     public DbSet<TenantCardProvisionalReview> TenantCardProvisionalReviews { get; set; }
     public DbSet<BotInstance> BotInstances { get; set; }
     public DbSet<BotUserState> BotUserStates { get; set; }
+    /// <summary>Durable release receipts, independent of per-conversation resets and payment notifications.</summary>
+    public DbSet<ReleaseNoticeReceipt> ReleaseNoticeReceipts { get; set; }
     // Tenant storefront state stays in users.db; credentials.db owns global profiles, balances, and wallet receipts.
     public DbSet<TenantBotOrder> TenantBotOrders { get; set; }
     /// <summary>Owner definitions scoped to users.db tenant storefronts.</summary>
@@ -193,12 +196,22 @@ public class UserDbContext : DbContext
     /// Active customer restrictions use the storefront/customer composite key, with logical links to the bot and source receipt.
     /// The pending receipt lookup is nonunique to retain existing receipt evidence. No restrictions are inferred during migration.
     /// Campaign promises use a provider/local-payment composite key and a due-recovery index; there is no historical backfill.
+    /// Release receipt keys isolate the same sender across bots and order versions for downgrade suppression.
+    /// Owned order IDs bind the bot-scoped purchase session to immutable item keys without backfilling historical purchases.
+    /// Daily reminder barriers and paged broadcast cursors are additive and start empty; no historical sends are inferred.
     /// </remarks>
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        Adminbot.Persistence.Orders.PurchaseOrderMapping.Configure(modelBuilder);
+        Adminbot.Persistence.Background.BackgroundMapping.Configure(modelBuilder);
+        modelBuilder.Entity<ReleaseNoticeReceipt>(entity =>
+        {
+            entity.HasKey(x => new { x.BotId, x.TelegramUserId, x.VersionKey });
+            entity.Property(x => x.Status).IsRequired();
+        });
         TelegramEndpointModelConfiguration.Configure(modelBuilder);
         // Exact inbox links complement the existing bot/user fallback for historical recovery records.
-        modelBuilder.Entity<XuiV3RenewalOperation>().HasIndex(x => x.InboxSequence);
+        Adminbot.Persistence.Renewals.RenewalOperationMapping.Configure(modelBuilder);
         modelBuilder.Entity<XuiV3LinkChangeOperation>().HasIndex(x => x.InboxSequence);
         modelBuilder.Entity<XuiV3CreationOperation>(entity =>
         {
@@ -822,55 +835,6 @@ public class UserDbContext : DbContext
             entity.HasIndex(x => x.BotId);
             entity.Property(x => x.BotId).HasMaxLength(64);
             entity.Property(x => x.BotUsername).HasMaxLength(128);
-        });
-
-        modelBuilder.Entity<XuiV3RenewalOperation>(entity =>
-        {
-            entity.ToTable("XuiV3RenewalOperations");
-            entity.HasKey(x => x.Id);
-            entity.Property(x => x.Id).ValueGeneratedOnAdd();
-            entity.Property(x => x.OperationKey).IsRequired().HasMaxLength(180);
-            entity.Property(x => x.OperationId).IsRequired().HasMaxLength(64);
-            entity.Property(x => x.BotId).HasMaxLength(64);
-            entity.Property(x => x.TenantBotId).HasMaxLength(64);
-            entity.Property(x => x.TenantBotOrderId).HasMaxLength(140);
-            entity.Property(x => x.TargetEmail).HasMaxLength(160);
-            entity.Property(x => x.TargetUuid).HasMaxLength(64);
-            entity.Property(x => x.NormalizedTargetEmail).HasMaxLength(160);
-            entity.Property(x => x.NormalizedTargetUuid).HasMaxLength(64);
-            entity.Property(x => x.AccountLockKey).HasMaxLength(240);
-            entity.Property(x => x.ExpectedInboundIdsJson).HasMaxLength(2000);
-            entity.Property(x => x.PreMutationSnapshotJson).HasMaxLength(8000);
-            entity.Property(x => x.ServiceKey).HasMaxLength(64);
-            entity.Property(x => x.PaymentMethod).HasMaxLength(64);
-            entity.Property(x => x.Status).IsRequired().HasMaxLength(32);
-            entity.Property(x => x.SettlementStatus).IsRequired().HasMaxLength(32);
-            entity.Property(x => x.ClaimToken).HasMaxLength(40);
-            entity.Property(x => x.RecoveryClaimToken).HasMaxLength(40);
-            entity.Property(x => x.LastError).HasMaxLength(2000);
-            entity.Property(x => x.LastComparisonOutcome).HasMaxLength(40);
-            entity.Property(x => x.LastMismatchSummary).HasMaxLength(1000);
-            // Closed-vocabulary administrator resolution, never free text or account identity.
-            entity.Property(x => x.ManualReviewResolution).HasMaxLength(64);
-            // Serves both the administrator pending list and the one-shot notification sweep without a table scan.
-            entity.HasIndex(x => new { x.Status, x.ManualReviewNotifiedAtUtc });
-            // The unique key is the database-level duplicate guard for repeated confirmations.
-            entity.HasIndex(x => x.OperationKey).IsUnique();
-            entity.HasIndex(x => x.TenantBotOrderId)
-                .IsUnique()
-                .HasFilter("\"TenantBotOrderId\" IS NOT NULL");
-            entity.HasIndex(x => x.BotId);
-            entity.HasIndex(x => x.TelegramUserId);
-            entity.HasIndex(x => new { x.Status, x.LeaseUntilUtc });
-            entity.HasIndex(x => new { x.SettlementStatus, x.SettlementStartedAtUtc });
-            // A nullable partial unique key is held for the entire mutation-plus-settlement lifecycle. Clearing it is
-            // the only operation that permits another renewal for the same exact panel account.
-            entity.HasIndex(x => x.AccountLockKey)
-                .IsUnique()
-                .HasFilter("\"AccountLockKey\" IS NOT NULL");
-            entity.HasIndex(x => new { x.NormalizedTargetUuid, x.Status, x.SettlementStatus });
-            entity.HasIndex(x => new { x.NormalizedTargetEmail, x.Status, x.SettlementStatus });
-            entity.HasIndex(x => new { x.Status, x.NextReconcileAtUtc, x.RecoveryLeaseUntilUtc });
         });
 
         modelBuilder.Entity<BotUserState>(entity =>

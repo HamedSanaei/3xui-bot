@@ -1,3 +1,4 @@
+using Adminbot.Services.Renewals;
 using System;
 using System.Collections.Generic;
 using System.Threading;
@@ -36,6 +37,44 @@ public sealed class XuiV3RenewalClientActivationTests
 
     /// <summary>Numeric Telegram id of the customer or administrator whose renewal is being replayed.</summary>
     private const long ActorTelegramUserId = 4242;
+
+    /// <summary>Stable synthetic UUID independent from the lookup email so reuse is detectable.</summary>
+    private const string TestUuid = "dfa3c88a-87b8-43e0-bfb7-a4e1c01cc416";
+
+    /// <summary>Neither an email replacement nor stale entitlement can authorize a reset or enable.</summary>
+    /// <param name="mismatch">One changed authoritative field, or none for the positive control.</param>
+    /// <returns>A task completing after the loopback panel counts the exact authorized writes.</returns>
+    [Theory]
+    [InlineData("uuid")]
+    [InlineData("quota")]
+    [InlineData("expiry")]
+    [InlineData("none")]
+    public async Task Renewal_foreground_repairs_require_the_acknowledged_target(string mismatch)
+    {
+        await using var panel = await FakeUpstreamPanel.StartAsync();
+        var configuration = BuildConfiguration();
+        const string email = "replacement";
+        var expiry = FutureExpiryMs();
+        await SeedClientAsync(panel, configuration, email, false, 50 * Gib, expiry);
+        var before = panel.UpdateRequestCount;
+        var target = new XuiV3ClientPayload
+        {
+            Email = email, Uuid = mismatch == "uuid" ? Guid.NewGuid().ToString() : TestUuid,
+            TotalGB = (mismatch == "quota" ? 49 : 50) * Gib, ExpiryTime = expiry + (mismatch == "expiry" ? 1 : 0)
+        };
+
+        var activation = await XuiV3RenewalClientActivation.EnsureClientEnabledAfterRenewalAsync(
+            new XuiV3RenewalActivationRequest(panel.ServerInfo, configuration, email, target.Uuid, target.TotalGB,
+                target.ExpiryTime, true, "tenant-renew", ActorTelegramUserId, NullLogger.Instance));
+        var reset = await RenewalFollowUp.ResetAsync(panel.ServerInfo, configuration,
+            new XuiV3RenewalCalculation { ShouldResetTraffic = true, Payload = target }, NullLogger.Instance, default);
+
+        var expectedWrites = mismatch == "none" ? 1 : 0;
+        Assert.Equal(expectedWrites == 1, activation.IsActive);
+        Assert.Equal(expectedWrites == 1, reset);
+        Assert.Equal(before + expectedWrites, panel.UpdateRequestCount);
+        Assert.Equal(expectedWrites, panel.ResetRequestCount);
+    }
 
     /// <summary>
     /// Scenario A: a client the panel already reports as enabled is left completely untouched by the activation step.
@@ -373,6 +412,7 @@ public sealed class XuiV3RenewalClientActivationTests
                 unreachablePanel,
                 configuration,
                 "unreachable@example.test",
+                TestUuid, 30 * Gib, FutureExpiryMs(),
                 RenewalApplied: true,
                 RenewalKind: "user-renew",
                 ActorTelegramUserId: ActorTelegramUserId,
@@ -419,12 +459,12 @@ public sealed class XuiV3RenewalClientActivationTests
         long ownerTelegramUserId = 0)
     {
         panel.SeedClient(email, up: usedBytes, down: 0, enable: enable);
-        panel.SetClientIdentity(email, $"uuid-{email}", $"sub-{email}");
+        panel.SetClientIdentity(email, TestUuid, $"sub-{email}");
 
         var seedPayload = new XuiV3ClientPayload
         {
             Email = email,
-            Uuid = $"uuid-{email}",
+            Uuid = TestUuid,
             SubId = $"sub-{email}",
             TotalGB = quotaBytes,
             ExpiryTime = expiryTimeMs,
@@ -473,6 +513,7 @@ public sealed class XuiV3RenewalClientActivationTests
     /// <param name="renewalApplied">Panel verdict passed by the renewal entry point.</param>
     /// <param name="logger">Optional recording logger; a null logger is used when absent.</param>
     /// <returns>The activation result.</returns>
+    /// <remarks>Use the exact seeded target except for negative cases where the fake client is absent.</remarks>
     private static Task<XuiV3RenewalActivationResult> ActivateAsync(
         FakeUpstreamPanel panel,
         IConfiguration configuration,
@@ -484,6 +525,9 @@ public sealed class XuiV3RenewalClientActivationTests
                 panel.ServerInfo,
                 configuration,
                 email,
+                TestUuid,
+                renewalApplied && email != "missing-client" ? ReadQuota(panel, email) : 0,
+                renewalApplied && email != "missing-client" ? ReadExpiry(panel, email) : 0,
                 RenewalApplied: renewalApplied,
                 RenewalKind: "admin-renew",
                 ActorTelegramUserId: ActorTelegramUserId,

@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\Adminbot.Domain\Adminbot.Domain.csproj" />
+    <ProjectReference Include="..\Adminbot.Application\Adminbot.Application.csproj" />
+    <PackageReference Include="Newtonsoft.Json" />
+  </ItemGroup>
+</Project>

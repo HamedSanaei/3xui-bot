@@ -1,8 +1,6 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Globalization;
-using System.Linq;
+using Adminbot.Application.Access;
 
 namespace Adminbot.Domain
 {
@@ -32,7 +30,7 @@ namespace Adminbot.Domain
     /// customers, or two channel sets can never share one entry.
     /// </para>
     /// </remarks>
-    public interface ITelegramMandatoryJoinMembershipCache
+    public interface ITelegramMandatoryJoinMembershipCache : IMandatoryJoinMembershipCache
     {
         /// <summary>
         /// Looks up whether a complete successful membership evaluation is still valid for one bot, customer, and
@@ -65,7 +63,7 @@ namespace Adminbot.Domain
         ///     return true;
         /// </code>
         /// </example>
-        bool TryGetPositive(string botId, long telegramUserId, IEnumerable<string> channelIds);
+        new bool TryGetPositive(string botId, long telegramUserId, IEnumerable<string> channelIds);
 
         /// <summary>
         /// Stores one complete successful membership evaluation for the exact bot, customer, and channel set.
@@ -92,7 +90,7 @@ namespace Adminbot.Domain
         /// membershipCache.RememberPositive(botId, userId, channelIds);
         /// </code>
         /// </example>
-        void RememberPositive(string botId, long telegramUserId, IEnumerable<string> channelIds);
+        new void RememberPositive(string botId, long telegramUserId, IEnumerable<string> channelIds);
     }
 
     /// <summary>
@@ -124,19 +122,14 @@ namespace Adminbot.Domain
         /// Positive lifetime of one stored membership result. Production value: thirty seconds.
         /// </summary>
         /// <remarks>
-        /// The window is deliberately short. It is long enough to collapse the repeated checks produced by one customer
-        /// tapping through a menu, and short enough that leaving a channel cannot stay invisible for long.
+        /// Delegates to <see cref="MandatoryJoinMembershipCache.PositiveLifetime"/>.
         /// </remarks>
-        public static readonly TimeSpan PositiveLifetime = TimeSpan.FromSeconds(30);
+        public static readonly TimeSpan PositiveLifetime = MandatoryJoinMembershipCache.PositiveLifetime;
 
         /// <summary>Maximum number of distinct composite keys retained before the dictionary is cleared.</summary>
-        public const int MaxEntries = 8192;
+        public const int MaxEntries = MandatoryJoinMembershipCache.MaxEntries;
 
-        /// <summary>Separator that cannot appear in a Telegram chat identifier or a configured bot id.</summary>
-        private const char KeySeparator = '\u001f';
-
-        /// <summary>Composite key to monotonic expiry timestamp in milliseconds.</summary>
-        private readonly ConcurrentDictionary<string, long> _positiveExpiryByKey = new(StringComparer.Ordinal);
+        private readonly MandatoryJoinMembershipCache _inner = new();
 
         /// <summary>
         /// Gets the number of retained positive entries for diagnostics and regression verification.
@@ -145,11 +138,11 @@ namespace Adminbot.Domain
         /// Exposed for tests and local diagnosis only. A production caller must not make authorization decisions from
         /// this value.
         /// </remarks>
-        public int Count => _positiveExpiryByKey.Count;
+        public int Count => _inner.Count;
 
         /// <inheritdoc />
         public bool TryGetPositive(string botId, long telegramUserId, IEnumerable<string> channelIds)
-            => TryGetPositive(botId, telegramUserId, channelIds, Environment.TickCount64);
+            => _inner.TryGetPositive(botId, telegramUserId, channelIds);
 
         /// <summary>
         /// Looks up one positive membership entry against an explicit monotonic timestamp.
@@ -159,30 +152,12 @@ namespace Adminbot.Domain
         /// <param name="channelIds">Normalized channel set that was verified together; empty never matches.</param>
         /// <param name="nowTicks">Monotonic millisecond timestamp used for expiry evaluation.</param>
         /// <returns><c>true</c> when a non-expired positive entry exists for the exact composite key.</returns>
-        /// <remarks>
-        /// This overload exists so regression tests can prove expiry deterministically without waiting thirty seconds.
-        /// Production code always uses the ambient clock through the public overload.
-        /// </remarks>
         internal bool TryGetPositive(string botId, long telegramUserId, IEnumerable<string> channelIds, long nowTicks)
-        {
-            var key = TryBuildKey(botId, telegramUserId, channelIds);
-            if (key == null)
-                return false;
-
-            if (!_positiveExpiryByKey.TryGetValue(key, out var expiryTicks))
-                return false;
-
-            if (nowTicks - expiryTicks < 0)
-                return true;
-
-            // Expired: drop the entry so the next caller performs a real Telegram check.
-            _positiveExpiryByKey.TryRemove(key, out _);
-            return false;
-        }
+            => _inner.TryGetPositiveAt(botId, telegramUserId, channelIds, nowTicks);
 
         /// <inheritdoc />
         public void RememberPositive(string botId, long telegramUserId, IEnumerable<string> channelIds)
-            => RememberPositive(botId, telegramUserId, channelIds, Environment.TickCount64);
+            => _inner.RememberPositive(botId, telegramUserId, channelIds);
 
         /// <summary>
         /// Stores one verified membership result using an explicit monotonic timestamp.
@@ -191,52 +166,8 @@ namespace Adminbot.Domain
         /// <param name="telegramUserId">Numeric Telegram user id of the verified customer; non-positive is a no-op.</param>
         /// <param name="channelIds">Complete verified channel set; empty is a no-op.</param>
         /// <param name="nowTicks">Monotonic millisecond timestamp the entry starts from.</param>
-        /// <remarks>
-        /// This overload exists so regression tests can prove that a stored entry expires exactly at the configured
-        /// lifetime without sleeping. Production code always uses the ambient clock.
-        /// </remarks>
         internal void RememberPositive(string botId, long telegramUserId, IEnumerable<string> channelIds, long nowTicks)
-        {
-            var key = TryBuildKey(botId, telegramUserId, channelIds);
-            if (key == null)
-                return;
-
-            if (_positiveExpiryByKey.Count >= MaxEntries)
-                _positiveExpiryByKey.Clear();
-
-            _positiveExpiryByKey[key] = nowTicks + (long)PositiveLifetime.TotalMilliseconds;
-        }
-
-        /// <summary>
-        /// Builds the composite cache key for one bot, customer, and channel set.
-        /// </summary>
-        /// <param name="botId">Exact runtime bot id that performed the membership check.</param>
-        /// <param name="telegramUserId">Numeric Telegram user id of the customer.</param>
-        /// <param name="channelIds">Channel set that was verified together, in any order and casing.</param>
-        /// <returns>
-        /// A stable key that changes whenever the bot, the customer, or the configured channel set changes, or
-        /// <c>null</c> when any key component is missing so the caller performs a real Telegram check instead.
-        /// </returns>
-        /// <remarks>
-        /// Channel identifiers are trimmed, lowercased with the invariant culture, de-duplicated, and sorted with an
-        /// ordinal comparer, so a reordered or re-cased configuration cannot produce a second entry for the same
-        /// effective channel set. Only identifiers already configured by the operator are used, so no customer-supplied
-        /// text can reach the key.
-        /// </remarks>
-        private static string TryBuildKey(string botId, long telegramUserId, IEnumerable<string> channelIds)
-        {
-            var normalizedBotId = (botId ?? string.Empty).Trim();
-            if (normalizedBotId.Length == 0 || telegramUserId <= 0)
-                return null;
-
-            var channelKey = NormalizeChannelSet(channelIds);
-            if (channelKey.Length == 0)
-                return null;
-
-            return normalizedBotId + KeySeparator +
-                   telegramUserId.ToString(CultureInfo.InvariantCulture) + KeySeparator +
-                   channelKey;
-        }
+            => _inner.RememberPositiveAt(botId, telegramUserId, channelIds, nowTicks);
 
         /// <summary>
         /// Produces a stable, order-independent representation of one configured channel set.
@@ -247,21 +178,7 @@ namespace Adminbot.Domain
         /// <returns>
         /// Comma-joined normalized channel identifiers, or an empty string when no usable channel exists.
         /// </returns>
-        /// <remarks>
-        /// The result is used only as a cache-key component. It is never logged and never rendered to a customer.
-        /// </remarks>
         internal static string NormalizeChannelSet(IEnumerable<string> channelIds)
-        {
-            if (channelIds == null)
-                return string.Empty;
-
-            return string.Join(
-                ",",
-                channelIds
-                    .Select(channel => (channel ?? string.Empty).Trim().ToLowerInvariant())
-                    .Where(channel => channel.Length > 0)
-                    .Distinct(StringComparer.Ordinal)
-                    .OrderBy(channel => channel, StringComparer.Ordinal));
-        }
+            => MandatoryJoinMembershipCache.NormalizeChannelSet(channelIds);
     }
 }

@@ -112,7 +112,10 @@ public sealed class TenantCustomerWalletFunding
     /// <param name="quote">Optional frozen discounted quote and message binding for new purchases.</param>
     /// <param name="token">Cancellation of the local users.db transaction.</param>
     /// <returns>The new or existing order, with no wallet debit recorded by this method.</returns>
-    /// <remarks>Writes with any discount redemption and rechecks live sales and the active restriction in the admission transaction. An older matching admission may reach debit evidence through the separate recovery path.</remarks>
+    /// <remarks>Rechecks store, original merchant, payer, live sales and customer restrictions in the users.db admission transaction.
+    /// A reused key must match the same parties before returning an order. Any discount reservation shares the transaction;
+    /// immutable debit evidence remains recoverable separately after revocation.</remarks>
+    /// <example><code>await AdmitCoreAsync(order, admissionKey, quote: null, token);</code></example>
     /// <exception cref="InvalidOperationException">The store, method, selection, price or claim changed.</exception>
     /// <exception cref="ArgumentException">The admission key or wallet sale identity is invalid.</exception>
     /// <exception cref="TenantCustomerBlockedException">The customer is blocked in the exact storefront.</exception>
@@ -128,12 +131,13 @@ public sealed class TenantCustomerWalletFunding
             await using var db = _users.CreateDbContext();
             await using var tx = await db.Database.BeginTransactionAsync(ct);
             var store = await db.BotInstances.AsNoTracking().SingleOrDefaultAsync(x => x.Id == order.TenantBotId, ct);
-            if (!TenantCustomerWalletPolicy.IsApproved(store) || store.OwnerTelegramUserId != order.OwnerTelegramUserId)
+            var parties = StorefrontIdentityAdapter.Parties(order);
+            if (!StorefrontIdentityAdapter.Access(store).CanAdmitWalletOrder(parties))
                 throw new InvalidOperationException("Storefront is not approved for wallet admission.");
             var existing = await db.TenantBotOrders.SingleOrDefaultAsync(x => x.CustomerWalletAdmissionKey == admissionKey, ct);
             if (existing != null)
             {
-                if (existing.TenantBotId != order.TenantBotId || existing.CustomerTelegramUserId != order.CustomerTelegramUserId)
+                if (!parties.SameParticipants(StorefrontIdentityAdapter.Parties(existing)))
                     throw new InvalidOperationException("Wallet admission identity conflicts.");
                 if (existing.ServiceKey != order.ServiceKey || existing.TrafficGb != order.TrafficGb || existing.DurationKey != order.DurationKey
                     || existing.UnlimitedPlanKey != order.UnlimitedPlanKey)
@@ -141,7 +145,7 @@ public sealed class TenantCustomerWalletFunding
                 if (quote == null && existing.PaidAtUtc == null
                     && (existing.SalePriceToman != order.SalePriceToman || existing.BaseCostToman != order.BaseCostToman))
                     throw new InvalidOperationException("Wallet confirmation price changed; request a new quote.");
-                if (quote != null && (existing.PaymentProvider != "wallet" || existing.CustomerChatId != order.CustomerChatId
+                if (quote != null && (existing.PaymentProvider != "wallet" || existing.CustomerChatId != parties.DeliveryChatId
                     || !await db.TenantDiscountQuotes.AnyAsync(x => x.Id == quote.QuoteId && x.TenantBotId == order.TenantBotId
                         && x.CustomerTelegramUserId == order.CustomerTelegramUserId && x.ChatId == order.CustomerChatId
                         && x.MessageId == quote.MessageId && x.SelectionKey == quote.SelectionKey && x.OrderId == existing.Id
@@ -164,7 +168,7 @@ public sealed class TenantCustomerWalletFunding
             if (order.Id > 0)
             {
                 var candidate = await db.TenantBotOrders.SingleAsync(x => x.Id == order.Id, ct);
-                if (candidate.CustomerTelegramUserId != order.CustomerTelegramUserId || candidate.TenantBotId != order.TenantBotId
+                if (!parties.SameParticipants(StorefrontIdentityAdapter.Parties(candidate))
                     || candidate.PaymentProvider != "pending" || candidate.PaidAtUtc != null || candidate.IsFulfilled)
                     throw new InvalidOperationException("Tenant order already has a payment channel.");
                 if (candidate.TenantDiscountCodeId.HasValue && (candidate.DiscountInvoiceAttemptState != "none"
@@ -205,7 +209,10 @@ public sealed class TenantCustomerWalletFunding
     /// <param name="freshGrossToman">Current gross tariff for a discounted order; must match its original snapshot before any debit.</param>
     /// <param name="freshBaseCostToman">Current colleague base for a discounted order; must match its original snapshot.</param>
     /// <returns>True when the exact debit receipt exists; false when no receipt was created or the order is terminal.</returns>
-    /// <remarks>The caller supplies fresh gross/base for an unpaid discounted order. The live sale switch and storefront customer block are checked for a first debit after exact existing debit evidence is reconciled. Once a frozen debit attempt starts, retries can reconcile immutable evidence. Insufficient funds terminate the order, while uncertain outcomes retain its claim.</remarks>
+    /// <remarks>The caller supplies fresh gross/base for an unpaid discounted order. Reconcile immutable receipt evidence
+    /// before checking live consent, original store owner, sale switch and customer block for a first debit. The global
+    /// customer wallet spends the positive persisted net in whole toman once per order debit key in credentials.db;
+    /// separate users.db repair never repeats that debit. A frozen insufficient attempt terminates; uncertainty retains its claim.</remarks>
     /// <exception cref="InvalidOperationException">A first debit is globally closed or lacks its policy, or persisted admission, fresh approval or receipt parameters do not match.</exception>
     /// <exception cref="TenantCustomerBlockedException">An unpaid order belongs to a customer blocked within its tenant storefront.</exception>
     /// <example><code>bool paid = await funding.DebitAsync(admitted, token, freshGrossToman: gross, freshBaseCostToman: baseCost);</code></example>
@@ -230,7 +237,10 @@ public sealed class TenantCustomerWalletFunding
         await using (var db = _users.CreateDbContext())
         {
             var store = await db.BotInstances.AsNoTracking().SingleOrDefaultAsync(x => x.Id == order.TenantBotId, token);
-            if (!TenantCustomerWalletPolicy.IsApproved(store)) throw new InvalidOperationException("Wallet admission was revoked.");
+            // A replacement merchant's grant cannot finance an unpaid order of the previous merchant.
+            // A committed receipt was handled above and does not require renewed consent.
+            if (!StorefrontIdentityAdapter.Access(store).CanAdmitWalletOrder(StorefrontIdentityAdapter.Parties(order)))
+                throw new InvalidOperationException("Wallet admission was revoked.");
             await TenantCustomerAdmission.RequireUnblockedAsync(db, order, token);
         }
         // Immutable debit evidence was reconciled above. A pending admission/insufficient balance is not

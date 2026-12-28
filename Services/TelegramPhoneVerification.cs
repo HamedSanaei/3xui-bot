@@ -1,3 +1,4 @@
+using Adminbot.Telegram.Access;
 using Telegram.Bot;
 using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
@@ -13,32 +14,34 @@ internal static class TelegramPhoneVerification
     /// <param name="mainKeyboard">This bot's menu to restore after an invalid mobile number.</param>
     /// <param name="cancellationToken">Cancellation for Telegram feedback.</param>
     /// <returns>Canonical Iranian mobile number, or null after rejection; never log the returned phone.</returns>
-    /// <remarks>Does not persist profiles or change trial quotas. Callers save a valid number to the shared profile.</remarks>
+    /// <remarks>Delegates validation and rejection message construction to <see cref="TelegramPhoneContactValidator"/>. Does not persist profiles or change trial quotas. Callers save a valid number to the shared profile.</remarks>
     /// <example><code>var phone = await TelegramPhoneVerification.ValidateAsync(client, message, support, menu, token);</code></example>
     internal static async Task<string> ValidateAsync(ITelegramBotClient botClient, Message message,
         string supportHtml, ReplyMarkup mainKeyboard, CancellationToken cancellationToken)
     {
-        if (message.From?.Id == null || message.Contact?.UserId == null || message.From.Id != message.Contact.UserId)
+        var result = TelegramPhoneContactValidator.Validate(message, supportHtml, mainKeyboard);
+        if (result.Status == PhoneContactValidationStatus.Valid)
+            return result.NormalizedPhoneNumber;
+
+        var rejection = result.RejectionMessage!;
+        if (rejection.ParseMode == ParseMode.None)
         {
-            await botClient.SendMessage(message.Chat.Id,
-                "شماره ارسالی باید متعلق به همین حساب تلگرام باشد. لطفاً دوباره از دکمه «ارسال شماره تلفن» استفاده کنید.",
-                replyMarkup: new ReplyKeyboardMarkup(new[]
-                {
-                    new[] { KeyboardButton.WithRequestContact("ارسال شماره تلفن") },
-                    new KeyboardButton[] { "لغو" }
-                }) { ResizeKeyboard = true, OneTimeKeyboard = true }, cancellationToken: cancellationToken);
-            return null;
+            await botClient.SendMessage(
+                message.Chat.Id,
+                rejection.Text,
+                replyMarkup: rejection.ReplyMarkup,
+                cancellationToken: cancellationToken);
+        }
+        else
+        {
+            await botClient.SendMessage(
+                message.Chat.Id,
+                rejection.Text,
+                parseMode: rejection.ParseMode,
+                replyMarkup: rejection.ReplyMarkup,
+                cancellationToken: cancellationToken);
         }
 
-        if (IranianPhoneNumberNormalizer.TryNormalize(message.Contact.PhoneNumber, out var phone))
-            return phone;
-
-        var supportText = string.IsNullOrWhiteSpace(supportHtml)
-            ? "پشتیبانی این ربات هنوز تنظیم نشده است."
-            : $"برای بررسی دستی به پشتیبانی همین ربات پیام بدهید: {supportHtml}";
-        await botClient.SendMessage(message.Chat.Id,
-            "شماره‌های غیرایرانی به‌صورت خودکار تأیید نمی‌شوند. فقط شماره موبایل ایران قابل تأیید خودکار است.\n\n" + supportText,
-            parseMode: ParseMode.Html, replyMarkup: mainKeyboard, cancellationToken: cancellationToken);
         return null;
     }
 }

@@ -1,4 +1,5 @@
 using Adminbot.Domain;
+using Adminbot.Services;
 using Microsoft.Extensions.Configuration;
 using Newtonsoft.Json;
 
@@ -18,7 +19,7 @@ internal enum XuiV3ReminderCommentResolutionStatus
 }
 
 /// <summary>
-/// Detached, log-safe result of resolving one reminder's customer-authored comment.
+/// Ephemeral comment and routing evidence for a due reminder. Only the categorical status is safe to log.
 /// </summary>
 internal sealed class XuiV3ReminderCommentResolution
 {
@@ -30,6 +31,15 @@ internal sealed class XuiV3ReminderCommentResolution
     /// </summary>
     public string UserComment { get; init; } = string.Empty;
 
+    /// <summary>Optional original internal bot id from the verified detail, never shown to customers or logged.</summary>
+    public string OriginBotId { get; init; }
+
+    /// <summary>Current Telegram owner from detail, zero if not supplied. Conflicts with the list must defer delivery.</summary>
+    public long OwnerId { get; init; }
+
+    /// <summary>True if the detail identifies a temporary courtesy plan which must not receive paid-plan reminders.</summary>
+    public bool Provisional { get; init; }
+
     /// <summary><c>true</c> only when the detail identity and metadata were both safe to use.</summary>
     public bool Success => Status == XuiV3ReminderCommentResolutionStatus.Resolved;
 }
@@ -38,13 +48,33 @@ internal sealed class XuiV3ReminderCommentResolution
 /// Resolves the customer-authored comment used by time and volume expiration reminders.
 /// </summary>
 /// <remarks>
-/// Only <see cref="XuiV3ClientMetadata.UserComment"/> is exposed. Raw panel comments, metadata JSON, UUIDs,
+/// Only <see cref="XuiV3ClientMetadata.UserComment"/> is exposed to recipients. Raw panel comments, metadata JSON, UUIDs,
 /// subscription ids, request URIs, tokens, and response bodies never appear in the returned result. The resolver
 /// performs GET-only enrichment and never mutates XUI, reminder state, orders, payments, wallets, or Telegram state.
 /// </remarks>
 internal static class XuiV3ReminderCommentResolver
 {
     private const int MaximumUserCommentLength = 200;
+
+    /// <summary>Returns only unambiguous panel clients for daily and volume notifications.</summary>
+    /// <param name="clients">Complete read-only list from one panel; a missing list yields no candidates.</param>
+    /// <returns>Live references in panel order, excluding invalid and repeated numeric ids. May be empty.</returns>
+    /// <remarks>Never choose an owner by list order. Retention still uses the unfiltered presence set so
+    /// malformed duplicates do not delete an existing suppression record. Does not issue any panel reads.</remarks>
+    /// <example><code>foreach (var client in UniqueClients(response.Obj)) Evaluate(client);</code></example>
+    internal static IEnumerable<XuiV3Client> UniqueClients(IReadOnlyList<XuiV3Client> clients)
+    {
+        if (clients is null) yield break;
+        var seen = new HashSet<int>();
+        var duplicates = new HashSet<int>();
+        foreach (var item in clients)
+            if (item is { Id: > 0 } && !seen.Add(item.Id))
+                duplicates.Add(item.Id);
+
+        foreach (var item in clients)
+            if (item is { Id: > 0 } && !duplicates.Contains(item.Id))
+                yield return item;
+    }
 
     /// <summary>
     /// Reads one current XUI client detail row and safely extracts its customer-authored reminder comment.
@@ -61,7 +91,7 @@ internal static class XuiV3ReminderCommentResolver
     /// <param name="cancellationToken">Host shutdown token for the read-only panel request and its safe retries.</param>
     /// <returns>
     /// A detached result. <see cref="XuiV3ReminderCommentResolution.Success"/> is true for valid metadata even when
-    /// no user comment was registered; callers must defer the reminder for every other status.
+    /// no user comment was registered. Check ownership, provisional status and origin before claiming any send.
     /// </returns>
     /// <remarks>
     /// The GET is intentionally performed only after an account becomes due for a reminder. Transient transport or
@@ -125,8 +155,8 @@ internal static class XuiV3ReminderCommentResolver
     /// must not be logged or displayed directly.
     /// </param>
     /// <returns>
-    /// A resolved normalized comment, a resolved empty comment, or a safe failure status. The result contains no
-    /// account identifier or raw metadata and is safe to include in categorical local diagnostics.
+    /// A normalized comment plus private routing evidence, or a safe failure status. Log only the status, not
+    /// the returned comment, owner or bot identifier.
     /// </returns>
     /// <remarks>
     /// Volume-expiry verification uses this overload to reuse its existing GET response rather than requesting the
@@ -145,7 +175,7 @@ internal static class XuiV3ReminderCommentResolver
             return Failure(XuiV3ReminderCommentResolutionStatus.IdentityMismatch);
 
         if (string.IsNullOrWhiteSpace(detailClient.Comment))
-            return Success(string.Empty);
+            return Success(string.Empty, detailClient.TgId, null);
 
         XuiV3ClientMetadata metadata;
         try
@@ -162,7 +192,7 @@ internal static class XuiV3ReminderCommentResolver
 
         return Success(IsInternalTenantAuditComment(metadata.UserComment)
             ? string.Empty
-            : NormalizeUserComment(metadata.UserComment));
+            : NormalizeUserComment(metadata.UserComment), detailClient.TgId, metadata);
     }
 
     /// <summary>
@@ -220,16 +250,18 @@ internal static class XuiV3ReminderCommentResolver
     /// Produces a one-line bounded user comment suitable for later HTML encoding by a message builder.
     /// </summary>
     /// <param name="value">Optional customer-authored comment from trusted bot metadata.</param>
-    /// <returns>An empty string or at most 200 characters with line breaks replaced by spaces.</returns>
+    /// <returns>An empty string or at most 200 UTF-16 units, without splitting a surrogate pair.</returns>
+    /// <remarks>Line breaks become spaces. The message builder still performs HTML encoding.</remarks>
     private static string NormalizeUserComment(string value)
     {
         if (string.IsNullOrWhiteSpace(value))
             return string.Empty;
 
         var normalized = value.Replace("\r", " ").Replace("\n", " ").Trim();
-        return normalized.Length <= MaximumUserCommentLength
-            ? normalized
-            : normalized[..(MaximumUserCommentLength - 3)] + "...";
+        if (normalized.Length <= MaximumUserCommentLength) return normalized;
+        var cut = MaximumUserCommentLength - 3;
+        if (char.IsHighSurrogate(normalized[cut - 1])) cut--;
+        return normalized[..cut] + "...";
     }
 
     /// <summary>
@@ -274,12 +306,18 @@ internal static class XuiV3ReminderCommentResolver
     /// Creates a successful comment result without retaining raw metadata.
     /// </summary>
     /// <param name="userComment">Normalized user comment, which may be empty.</param>
-    /// <returns>A resolved detached result.</returns>
-    private static XuiV3ReminderCommentResolution Success(string userComment)
+    /// <param name="panelOwner">Telegram owner id from the matched detail, zero if unavailable.</param>
+    /// <param name="metadata">Optional parsed panel metadata used for routing only, never retained as raw JSON.</param>
+    /// <returns>A detached result with a customer comment and private routing evidence.</returns>
+    /// <remarks>Panel ownership takes precedence over historical metadata. Never serialize this result into logs or receipts.</remarks>
+    private static XuiV3ReminderCommentResolution Success(string userComment, long panelOwner, XuiV3ClientMetadata metadata)
         => new()
         {
             Status = XuiV3ReminderCommentResolutionStatus.Resolved,
-            UserComment = userComment ?? string.Empty
+            UserComment = userComment ?? string.Empty,
+            OwnerId = panelOwner > 0 ? panelOwner : metadata?.TelegramUserId ?? 0,
+            OriginBotId = metadata?.CreatedByBotId?.Trim(),
+            Provisional = TenantCardProvisionalProvisioningService.IsProvisionalPlanKey(metadata?.PlanKey)
         };
 
     /// <summary>

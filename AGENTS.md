@@ -34,6 +34,10 @@ Treat missing XML documentation on any new or materially changed C# member as an
 
 ## Repository policy: do not add test projects by default
 
+The existing non-publishable `Adminbot.Tests` xUnit suite is in the solution. Reuse it where applicable;
+it explicitly compiles top-level C# files only. The planned `tests/` split does not by itself authorize
+new projects or package changes in a documentation task. Keep the existing suite discoverable until parity.
+
 This repository is deployed as the single production `Adminbot` application project. Keep the solution and server publish path free of auxiliary test projects unless the user explicitly requests a persistent test project in the current task.
 
 - Do NOT create or add `Adminbot.Tests`, `*.Tests.csproj`, test-framework or test-adapter package references, project references, solution entries, or server-side test artifacts unless the user directly asks for a test project.
@@ -70,9 +74,27 @@ Before finalizing a task, the agent MUST review the diff for both the actual cod
 
 ---
 
+## Refactoring and architecture rules
+
+- After consulting the code map, read [the accepted design](docs/architecture/overview.md),
+  [development guide](CONTRIBUTING.md), [roadmap](docs/refactoring/ROADMAP.md) and
+  [progress](docs/refactoring/PROGRESS.md). Verify the actual code and workflow; a decision is not a rollout.
+- Apply the [dependency matrix](docs/architecture/dependency-rules.md) to new slices. Keep the root host
+  as the transitional adapter. Do not create a second executable, receiver or business-effect owner.
+- Characterize each path first. Compare pure results only. Never shadow-run writes, replay an ambiguous
+  request, infer settlement from notification status or change a financial policy during extraction.
+- Preserve bot/store scope, stable keys, existing callbacks, historical migrations and paid-order evidence.
+  Never rewrite the two live JSON sources from a template. The planned file split needs a separate cutover.
+- Follow the [test gates](docs/testing/testing-strategy.md). Changes to project layout must include discovery,
+  verification and publish isolation. Record actual evidence and rollback conditions before marking progress.
+- Write technical docs and decisions in English, planning and progress in Persian. Update the applicable
+  ADR links when a decision is superseded. Do not merge, push or deploy without explicit authorization.
+
+---
+
 ## Critical source-text safety rule: preserve UTF-8 Persian and emoji text
 
-This repository contains Persian/RTL Telegram messages, payment texts, reply keyboards, inline buttons, admin-panel labels, Sales Assistant messages, and emoji. These strings are production UI. Codex MUST treat every non-ASCII source string as user-visible behavior, not as disposable formatting.
+This repository contains Persian/RTL Telegram messages, payment texts, reply keyboards, inline buttons, admin-panel labels, Sales Assistant messages, and emoji. These strings are production UI. Agents MUST treat every non-ASCII source string as user-visible behavior, not as disposable formatting.
 
 Encoding corruption is a release blocker. A build that succeeds after Persian text has become mojibake, replacement characters, missing emoji, or wrong casing is still a failed implementation.
 
@@ -95,13 +117,13 @@ Required handling when editing files with Persian/RTL text or emoji:
 
 For Telegram customer-facing text, reply keyboards, inline buttons, payment receipt flows, card-to-card messages, Sales Assistant messages, support messages, and admin/partner panels, verify the final labels exactly when they exist in the touched file. Examples include `💳 خرید اکانت`, `📋 تعرفه‌ها`, `اکانت‌های من`, `تمدید اکانت`, `جستجوی اکانت`, `راهنما نصب`, and `💬 پشتیبانی`.
 
-`dotnet build` is not an encoding-safety check. The project can compile while Persian UI text is corrupted. Build success is required, but Codex must also verify the human-readable text diff for every touched file that contains Persian/RTL text or emoji.
+`dotnet build` is not an encoding-safety check. The project can compile while Persian UI text is corrupted. Build success is required, but agents must also verify the human-readable text diff for every touched file that contains Persian/RTL text or emoji.
 
 ---
 
 ## Required C# XML documentation coverage
 
-Codex MUST add or update XML documentation comments for every new or materially changed:
+Agents MUST add or update XML documentation comments for every new or materially changed:
 
 - Class, record, struct, interface, and enum.
 - Method, constructor, extension method, handler, controller action, service method, repository method, store method, background job method, and helper method.
@@ -111,7 +133,7 @@ Codex MUST add or update XML documentation comments for every new or materially 
 
 This applies to public, protected, internal, and non-trivial private members.
 
-If Codex edits a method signature, parameter, return type, side effect, business rule, or exception behavior, it MUST update the XML docs in the same patch.
+If an agent edits a method signature, parameter, return type, side effect, business rule, or exception behavior, it MUST update the XML docs in the same patch.
 
 ---
 
@@ -423,7 +445,7 @@ Example:
 
 ## Refactoring documentation requirements
 
-When refactoring code, Codex MUST:
+When refactoring code, agents MUST:
 
 - Preserve correct existing XML docs.
 - Remove or update comments that became false.
@@ -437,7 +459,7 @@ A refactor is not complete until the documentation still matches the behavior.
 
 ## Build and warning expectations
 
-When the project is configured to generate XML documentation files or report missing XML comments, Codex must not suppress documentation warnings to finish faster.
+When the project is configured to generate XML documentation files or report missing XML comments, agents must not suppress documentation warnings to finish faster.
 
 If a new public or internal member causes documentation warnings, add accurate XML documentation instead of disabling the warning.
 
@@ -447,7 +469,7 @@ Do not use placeholder text such as `TODO`, `TBD`, `method`, `parameter`, or cop
 
 ## Definition of done
 
-Before completing any task, Codex MUST review the diff and verify:
+Before completing any task, agents MUST review the diff and verify:
 
 1. Every added or materially changed C# type/member/method has IntelliSense-visible XML documentation.
 2. Every method parameter has a meaningful `<param>` description.
@@ -470,18 +492,18 @@ Use `git diff` before finalizing the patch.
 
 ## Final response requirement
 
-After coding, Codex must always include a concise `Suggested commit name` or `Suggested commit message` that the user can use for the Git/GitHub commit related to the completed change.
+After coding, agents must always include a concise `Suggested commit name` or `Suggested commit message` that the user can use for the Git/GitHub commit related to the completed change.
 
-After coding, Codex must include a short section named `Documentation added` and mention:
+After coding, agents must include a short section named `Documentation added` and mention:
 
 - Which files received new or updated XML documentation comments.
 - Which important methods, classes, or properties were documented.
 - Which inline comments were added for complex implementation logic.
 - Any area that still needs human review because exact business behavior was ambiguous.
 
-Codex must also mention whether `CODE_MAP.md` was created, updated, or intentionally left unchanged because the task did not affect future-agent project context.
+Agents must also mention whether `CODE_MAP.md` was created, updated, or intentionally left unchanged because the task did not affect future-agent project context.
 
-When the patch touches any file containing Persian/RTL text or emoji, Codex must also include a short section named `Source text safety checked` and mention:
+When the patch touches any file containing Persian/RTL text or emoji, agents must also include a short section named `Source text safety checked` and mention:
 
 - Which files with Persian/RTL text or emoji were touched.
 - How the readable Persian text, emoji, and casing were verified.

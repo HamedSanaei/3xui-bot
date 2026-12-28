@@ -7,6 +7,13 @@ using System.Reflection;
 /// </remarks>
 public static class BuildInfo
 {
+    /// <summary>Stable three-part product version, independent of CI retries and the machine running the bot.</summary>
+    public static string ProductVersion { get; } = typeof(BuildInfo).Assembly.GetName().Version.ToString(3);
+
+    /// <summary>Diagnostic workflow run number and attempt, or a UTC timestamp for a local build. Never a notice key.</summary>
+    public static string Number { get; } = typeof(BuildInfo).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
+        .Single(x => x.Key == "ProductBuild").Value;
+
     /// <summary>Gets the source commit SHA embedded by the SDK, or <c>unknown</c> when provenance was not supplied.</summary>
     public static string Commit { get; } = ReadCommit();
 

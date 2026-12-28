@@ -109,10 +109,10 @@ public sealed class TenantWeeklyDeliveryTests
         using var fixture = new Fixture();
         const string key = "weekly:20261017";
         var end = DateTime.UtcNow;
-        Assert.True(await fixture.Store.TryClaimAsync(key, end.AddDays(-7), end, default));
-        await fixture.Store.MarkFailedAsync(key, "telegram_recipient_chat_unavailable", default);
+        var lease = Assert.IsType<DateTime>(await fixture.Store.TryClaimAsync(key, end.AddDays(-7), end, default));
+        await fixture.Store.MarkFailedAsync(key, lease, "telegram_recipient_chat_unavailable", default);
         Assert.Empty(await fixture.Store.GetNonRetryableKeysAsync(new[] { key }, default));
-        Assert.True(await fixture.Store.TryClaimAsync(key, end.AddDays(-7), end, default));
+        Assert.NotNull(await fixture.Store.TryClaimAsync(key, end.AddDays(-7), end, default));
     }
 
     /// <summary>A generic historical rejection and an ambiguous/started photo cannot be revived by new pre-send deferral writes.</summary>
@@ -318,18 +318,22 @@ public sealed class TenantWeeklyDeliveryTests
         Assert.DoesNotContain("fixture-secret", row.LastError);
     }
 
-    /// <summary>A definite rate limit permits a later single retry, whereas a blocked owner cannot prevent another store's delivery.</summary>
+    /// <summary>A definite rate limit requires its actual cooldown, whereas a blocked owner cannot prevent another store's delivery.</summary>
     /// <returns>A task after retry/permanent-rejection state transitions and independent destinations have been checked.</returns>
     [Fact]
     public async Task Definite_429_retries_but_403_is_terminal_and_does_not_block_other_owners()
     {
-        using var rateLimited = new Fixture();
+        var clock = new BackgroundTestClock();
+        using var rateLimited = new Fixture(clock: clock);
         await rateLimited.SeedAsync(Store("limited", 711, 20001));
         rateLimited.Http.Respond = (send, number) => Task.FromResult(number == 1 ? Failure(429) : Success(send.ChatId));
         var end = new DateTime(2026, 10, 10);
         Assert.Equal(0, await rateLimited.Worker().ProcessOnceAsync(end));
         await using (var db = rateLimited.Users.CreateDbContext())
             Assert.Equal(UsageReportDispatchStatuses.Failed, (await db.UsageReportDispatches.SingleAsync()).Status);
+        Assert.Equal(0, await rateLimited.Worker().ProcessOnceAsync(end));
+        Assert.Single(rateLimited.Http.Sends);
+        clock.Advance(TimeSpan.FromMinutes(1));
         Assert.Equal(1, await rateLimited.Worker().ProcessOnceAsync(end.AddMinutes(1)));
         Assert.Equal(0, await rateLimited.Worker().ProcessOnceAsync(end.AddMinutes(2)));
         Assert.Equal(2, rateLimited.Http.Sends.Count);
@@ -558,7 +562,9 @@ public sealed class TenantWeeklyDeliveryTests
         public Action? BeforeAssistantResolve { get; set; }
         /// <summary>Creates isolated persisted state and real SDK transports without a credentials database.</summary>
         /// <param name="routed">Whether actual SDK requests use the endpoint admission facade.</param>
-        public Fixture(bool routed = false)
+        /// <param name="clock">Optional controlled UTC time for real delivery leases across multiple worker instances.</param>
+        /// <remarks>Fixture traffic never leaves the fake HTTP handler or synthetic store.</remarks>
+        public Fixture(bool routed = false, TimeProvider? clock = null)
         {
             Directory.CreateDirectory(_directory);
             var connection = new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder { DataSource = Path.Combine(_directory, "users.db"), Pooling = false }.ToString();
@@ -576,7 +582,7 @@ public sealed class TenantWeeklyDeliveryTests
                 : new BotClientProvider(Registry, bot => new TelegramBotClient(
                     new TelegramBotClientOptions(bot.Token) { RetryCount = 0 }, new HttpClient(Http, disposeHandler: false)));
             Analytics = new UsageAnalyticsService(configuration, Users, NullLogger<UsageAnalyticsService>.Instance);
-            Store = new UsageReportDispatchStore(Users);
+            Store = new UsageReportDispatchStore(Users, clock);
             var services = new ServiceCollection();
             services.AddScoped(provider =>
             {

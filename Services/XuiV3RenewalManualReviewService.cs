@@ -363,7 +363,7 @@ public sealed class XuiV3RenewalManualReviewService
             return Result(ManualReviewOutcome.NotUnderManualReview, operationId, operation);
 
         var comparison = await RunReadOnlyComparisonAsync(operation, cancellationToken);
-        if (comparison.Outcome != XuiV3RenewalOperationStore.RecoveryOutcome.Applied)
+        if (comparison.Outcome != Adminbot.Domain.Renewals.RecoveryOutcome.Applied)
         {
             await _operationStore.RecordManualReviewReprobeAsync(operation, comparison, cancellationToken);
             return new ManualReviewActionResult
@@ -441,7 +441,7 @@ public sealed class XuiV3RenewalManualReviewService
     /// <b>Preconditions, all mandatory.</b> The operation must still be <c>manual_review</c> with <c>pending</c>
     /// settlement, no wallet ledger row and no durable bot-wallet or website receipt may exist under the operation's
     /// settlement key, and the mutation must be proven not applied. For a recovery-eligible operation that proof is a
-    /// fresh <see cref="XuiV3RenewalOperationStore.RecoveryOutcome.DefinitelyPreMutation" /> comparison. For a
+    /// fresh <see cref="Adminbot.Domain.Renewals.RecoveryOutcome.DefinitelyPreMutation" /> comparison. For a
     /// recovery-ineligible historical operation no such proof is possible, so an explicit
     /// <paramref name="legacyOverrideConfirmed" /> override is required instead and is recorded as such.
     /// </para>
@@ -499,7 +499,7 @@ public sealed class XuiV3RenewalManualReviewService
         if (operation.RecoveryEligible)
         {
             var comparison = await RunReadOnlyComparisonAsync(operation, cancellationToken);
-            if (comparison.Outcome != XuiV3RenewalOperationStore.RecoveryOutcome.DefinitelyPreMutation)
+            if (comparison.Outcome != Adminbot.Domain.Renewals.RecoveryOutcome.DefinitelyPreMutation)
             {
                 await _operationStore.RecordManualReviewReprobeAsync(operation, comparison, cancellationToken);
                 return new ManualReviewActionResult
@@ -566,7 +566,7 @@ public sealed class XuiV3RenewalManualReviewService
     /// re-check reads exactly the panel and credentials the background worker uses. No request other than a read is ever
     /// issued from this path.
     /// </remarks>
-    private async Task<XuiV3RenewalOperationStore.RenewalComparisonResult> RunReadOnlyComparisonAsync(
+    private async Task<Adminbot.Domain.Renewals.RenewalComparisonResult> RunReadOnlyComparisonAsync(
         XuiV3RenewalOperation operation,
         CancellationToken cancellationToken)
     {

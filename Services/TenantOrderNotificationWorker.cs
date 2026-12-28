@@ -1,12 +1,12 @@
 using System.Diagnostics;
-using System.Globalization;
+using Adminbot.Workers;
+using Adminbot.Services.Renewals;
 using System.Net;
 using Adminbot.Domain;
 using Adminbot.Services;
 using Microsoft.Extensions.Configuration;
 using Adminbot.Utils;
 using Microsoft.EntityFrameworkCore;
-using Newtonsoft.Json;
 using Telegram.Bot;
 using Telegram.Bot.Exceptions;
 using Telegram.Bot.Types;
@@ -89,7 +89,8 @@ public sealed class TenantOrderNotificationDeliveryService
     /// <param name="order">Fulfilled order with the exact tenant bot, buyer's Telegram destination and serialized account snapshot.</param>
     /// <param name="cancellationToken">Cancellation of Telegram delivery. The worker manages notification retries.</param>
     /// <returns>The delivered Telegram message id, or null if the order's own bot is unavailable.</returns>
-    /// <remarks>New purchases include a guide on the QR or text message. Renewals use their own success text.
+    /// <remarks>Purchases include a guide. Renewal links require an original customer and storefront attestation;
+    /// payment alone or an old unscoped link can deliver only the non-sensitive receipt.
     /// No release, payment or panel call occurs, and existing outbox retry and deduplication behavior applies.</remarks>
     /// <exception cref="TenantOrderNotificationPermanentException">The order has no stored account details to deliver.</exception>
     private async Task<int?> SendCustomerAccountAsync(TenantBotOrder order, CancellationToken cancellationToken)
@@ -99,15 +100,15 @@ public sealed class TenantOrderNotificationDeliveryService
             !bot.Enabled || string.IsNullOrWhiteSpace(bot.Token))
             return null;
 
-        var created = BuildCreatedAccount(order);
+        var created = RenewalDelivery.Read(order);
         if (created == null)
             throw new TenantOrderNotificationPermanentException("stored_account_details_missing");
 
         var client = _botClientProvider.GetClient(order.TenantBotId);
         var chatId = order.CustomerChatId == 0 ? order.CustomerTelegramUserId : order.CustomerChatId;
-        if (string.Equals(order.OrderKind, TenantBotOrderKinds.Renew, StringComparison.OrdinalIgnoreCase))
+        if (RenewalDelivery.IsRenewal(order))
         {
-            var renewalText = BuildRenewalSuccessText(order, created);
+            var renewalText = RenewalDelivery.Receipt(order, created, customer: true);
             var sent = await client.SendMessage(chatId, renewalText, parseMode: ParseMode.Html,
                 cancellationToken: cancellationToken);
             return sent.MessageId;
@@ -159,16 +160,24 @@ public sealed class TenantOrderNotificationDeliveryService
             chatId, text, parseMode: ParseMode.Html, cancellationToken: cancellationToken)).MessageId;
     }
 
+    /// <summary>Sends purchase details or a link-free renewal receipt to the store owner via the sales assistant.</summary>
+    /// <param name="order">Fulfilled order owned by the receiving store, not a grant of customer account access.</param>
+    /// <param name="cancellationToken">Cancellation for this outbox delivery attempt.</param>
+    /// <returns>Telegram message id, or null if the assistant is unavailable.</returns>
+    /// <remarks>No panel, order or financial write. The worker owns retry and delivery markers.</remarks>
+    /// <exception cref="TenantOrderNotificationPermanentException">The stored order lacks an account identity.</exception>
     private async Task<int?> SendOwnerAccountDetailsAsync(TenantBotOrder order, CancellationToken cancellationToken)
     {
         var assistant = _botRegistry.Bots.FirstOrDefault(x =>
             string.Equals(x.Type, BotInstanceTypes.SalesAssistant, StringComparison.OrdinalIgnoreCase));
         if (assistant == null || !assistant.Enabled || string.IsNullOrWhiteSpace(assistant.Token))
             return null;
-        var created = BuildCreatedAccount(order);
+        var created = RenewalDelivery.Read(order);
         if (created == null)
             throw new TenantOrderNotificationPermanentException("stored_account_details_missing");
-        var text = "مشخصات اکانت ساخته‌شده:\n\n" + _purchaseService.BuildCreatedAccountText(created);
+        var text = RenewalDelivery.IsRenewal(order)
+            ? RenewalDelivery.Receipt(order, created, customer: false)
+            : "مشخصات اکانت ساخته‌شده:\n\n" + _purchaseService.BuildCreatedAccountText(created);
         return (await _botClientProvider.GetClient(assistant.Id).SendMessage(
             order.OwnerTelegramUserId, text, parseMode: ParseMode.Html, cancellationToken: cancellationToken)).MessageId;
     }
@@ -273,33 +282,6 @@ public sealed class TenantOrderNotificationDeliveryService
             new[] { InlineKeyboardButton.WithCallbackData("🧾 ارسال مجدد رسید", "TN:receipt:" + orderDbId) }
         });
 
-    private static XuiV3AccountCreationResult BuildCreatedAccount(TenantBotOrder order)
-    {
-        XuiV3AccountCreationResult created = null;
-        if (!string.IsNullOrWhiteSpace(order?.CreatedAccountJson))
-        {
-            try { created = JsonConvert.DeserializeObject<XuiV3AccountCreationResult>(order.CreatedAccountJson); }
-            catch { created = null; }
-        }
-        created ??= new XuiV3AccountCreationResult();
-        created.Success = true;
-        created.Email ??= order?.CreatedAccountEmail;
-        created.SubLink ??= order?.CreatedSubLink;
-        return string.IsNullOrWhiteSpace(created.Email) && string.IsNullOrWhiteSpace(created.SubLink) ? null : created;
-    }
-
-    private static string BuildRenewalSuccessText(TenantBotOrder order, XuiV3AccountCreationResult created)
-    {
-        var duration = created.DurationDays <= 0 ? "نامحدود" : created.DurationDays + " روز";
-        return "✅ <b>اکانت شما با موفقیت تمدید شد.</b>\n\n" +
-               $"اکانت: <code>{Html(created.Email)}</code>\n" +
-               $"شماره سفارش: <code>{Html(order.OrderId)}</code>\n" +
-               $"مبلغ پرداختی: <code>{Html(order.SalePriceToman.FormatCurrency())}</code>\n" +
-               (created.TrafficGb > 0 ? $"حجم تمدید: <code>{created.TrafficGb.ToString(CultureInfo.InvariantCulture)} GB</code>\n" : string.Empty) +
-               $"مدت نهایی: <code>{Html(duration)}</code>\n" +
-               $"ساب‌لینک: <code>{Html(created.SubLink)}</code>";
-    }
-
     private static string Html(string value) => WebUtility.HtmlEncode(value ?? string.Empty);
 }
 
@@ -347,6 +329,14 @@ public sealed class TenantOrderNotificationWorker : BackgroundService
     private readonly ILogger<TenantOrderNotificationWorker> _logger;
     private readonly int _retentionDays;
 
+    /// <summary>Wires durable, tenant-scoped order notifications to per-attempt Telegram scopes.</summary>
+    /// <param name="contextFactory">Required users.db factory shared across stores, never a credentials writer.</param>
+    /// <param name="scopeFactory">Host scope factory used to resolve the authorized tenant sender per attempt.</param>
+    /// <param name="configuration">Host settings containing the retention period for completed payloads in days.</param>
+    /// <param name="logger">Required diagnostic sink for sanitized outcomes, never customer content.</param>
+    /// <remarks>No dispatch runs in the constructor. Delivery failure cannot change the payment or fulfillment status.</remarks>
+    /// <exception cref="ArgumentNullException">A required factory or logger was not supplied.</exception>
+    /// <example><code>var worker = new TenantOrderNotificationWorker(db, scopes, settings, logger);</code></example>
     public TenantOrderNotificationWorker(
         UserDbContextFactory contextFactory,
         IServiceScopeFactory scopeFactory,
@@ -358,6 +348,14 @@ public sealed class TenantOrderNotificationWorker : BackgroundService
             logger,
             (configuration.Get<AppConfig>() ?? new AppConfig()).TenantOrderNotificationRetentionDays) { }
 
+    /// <summary>Creates the same notification scanner with an explicit delivery port and compaction period.</summary>
+    /// <param name="contextFactory">Required factory for isolated users.db claim and completion contexts.</param>
+    /// <param name="sender">Required sender that respects the tenant identity on each claimed row.</param>
+    /// <param name="logger">Required diagnostic sink for safe error categories and counts.</param>
+    /// <param name="retentionDays">Age of delivered payloads in days, capped at 36500; non-positive disables compaction.</param>
+    /// <remarks>Construction does not start a scan, create an order, or retry a financial effect.</remarks>
+    /// <exception cref="ArgumentNullException">A required dependency is missing.</exception>
+    /// <example><code>using var worker = new TenantOrderNotificationWorker(db, sender, logger, 30);</code></example>
     internal TenantOrderNotificationWorker(
         UserDbContextFactory contextFactory,
         ITenantOrderNotificationSender sender,
@@ -369,29 +367,37 @@ public sealed class TenantOrderNotificationWorker : BackgroundService
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _retentionDays = retentionDays;
     }
+
+    /// <summary>Runs serial scans of tenant delivery receipts outside the payment and fulfillment handlers.</summary>
+    /// <param name="stoppingToken">Host stop signal passed through to each tenant-scoped claim and send.</param>
+    /// <returns>Completes after the last scan and shutdown, without attempting settlement or recreating orders.</returns>
+    /// <remarks>A scan failure delays the next scan by the normal interval. The store, not the scheduler, owns retry eligibility.</remarks>
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        while (!stoppingToken.IsCancellationRequested)
+        await WorkerLoop.RunAsync(async ct =>
         {
-            try { await ProcessOnceAsync(stoppingToken); }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
-            catch (Exception ex)
-            {
-                _logger.LogError("Tenant order notification scan failed. ErrorType={ErrorType}", ex.GetType().Name);
-            }
-
-            try { await Task.Delay(ScanInterval, stoppingToken); }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
-        }
+            await ProcessOnceAsync(ct);
+            return ScanInterval;
+        }, error =>
+        {
+            _logger.LogError("Tenant order notification scan failed. ErrorType={ErrorType}", error.GetType().Name);
+            return ScanInterval;
+        }, stoppingToken);
     }
 
+    /// <summary>Recovers expired claims, attempts one bounded batch and compacts already delivered rows.</summary>
+    /// <param name="cancellationToken">Optional scan cancellation signal; an interrupted send keeps its durable fence.</param>
+    /// <returns>Number of assigned rows, including unsuccessful and uncertain deliveries. Zero for an idle scan.</returns>
+    /// <remarks>Only untouched claims can be recycled. One bot's failed delivery never resubmits its order or stops the batch.</remarks>
+    /// <exception cref="OperationCanceledException">The host stops the scan or the active transport.</exception>
+    /// <example><code>var assigned = await worker.ProcessOnceAsync(token);</code></example>
     internal async Task<int> ProcessOnceAsync(CancellationToken cancellationToken = default)
     {
         await RecoverExpiredClaimsBeforeSendAsync(cancellationToken);
         await MarkExpiredClaimsUncertainAsync(cancellationToken);
         var rows = await ClaimDueBatchAsync(cancellationToken);
-        foreach (var row in rows)
-            await DeliverAsync(row, cancellationToken);
+        await WorkerLoop.VisitAsync(rows, DeliverAsync,
+            (_, error) => _logger.LogError("Tenant order delivery interrupted. ErrorType={ErrorType}", error.GetType().Name), cancellationToken);
         await CompactDeliveredAsync(cancellationToken);
         return rows.Count;
     }

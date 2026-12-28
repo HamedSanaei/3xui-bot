@@ -1,4 +1,5 @@
 using Adminbot.Domain;
+using Adminbot.Domain.Discounts;
 using Adminbot.Utils;
 using Microsoft.Extensions.DependencyInjection;
 using Newtonsoft.Json;
@@ -42,7 +43,8 @@ public partial class TenantBotService
     /// <param name="gross">Fresh undiscounted sale amount in whole toman.</param>
     /// <param name="baseCost">Fresh colleague cost in whole toman; not customer-visible.</param>
     /// <returns>A successful null when no code was selected; the exact displayed selection when all fields agree; otherwise an explicit ChangedQuote failure, never a full-price fallback.</returns>
-    /// <remarks>The caller must recheck the live code revision, scope, capacity and price when admitting an order. A malformed or stale nonempty state is always a failure, not a missing selection.</remarks>
+    /// <remarks>Checks the arithmetic against the live gross and cost. Admission must also check revision, scope and capacity.
+    /// A malformed or stale nonempty state is always a failure, not a missing selection.</remarks>
     /// <example><code>var saved = ReadTenantRenewDiscountSelection(user, tenant, selection, price.SalePriceToman, price.BaseCostToman);
     /// if (!saved.Success) { /* Ask the customer to re-enter the code. */ }</code></example>
     private static TenantDiscountResult<TenantDiscountSelection> ReadTenantRenewDiscountSelection(
@@ -68,10 +70,8 @@ public partial class TenantBotService
             preview.CustomerTelegramUserId <= 0 || preview.CustomerTelegramUserId != user.Id ||
             preview.CodeId <= 0 || preview.CodeUpdatedAtUtc == default ||
             !string.Equals(preview.SelectionKey, BUILDPAYACTION(selection), StringComparison.Ordinal) ||
-            gross <= 0 || baseCost < 0 || gross <= baseCost ||
             preview.DisplayedGrossToman != gross || preview.DisplayedBaseCostToman != baseCost ||
-            preview.DisplayedDiscountToman <= 0 || preview.DisplayedDiscountToman > gross - baseCost ||
-            preview.DisplayedNetToman != gross - preview.DisplayedDiscountToman)
+            !DiscountTerms.Matches(gross, baseCost, preview.DisplayedDiscountToman, preview.DisplayedNetToman))
             return TenantDiscountResult<TenantDiscountSelection>.Fail(TenantDiscountFailure.ChangedQuote);
 
         return TenantDiscountResult<TenantDiscountSelection>.Ok(new TenantDiscountSelection(

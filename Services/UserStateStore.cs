@@ -1,9 +1,11 @@
+using Adminbot.Application.Conversations;
 using Adminbot.Domain;
+using Adminbot.Domain.Conversations;
 using Microsoft.EntityFrameworkCore;
 
 /// <summary>Reads and writes detached conversation snapshots using a fresh users.db context per operation.</summary>
 /// <remarks>State belongs to BotId plus TelegramUserId; one Telegram user can hold independent state in every bot.</remarks>
-public sealed class UserStateStore
+public sealed class UserStateStore : IConversationTransientResetPort
 {
     private readonly UserDbContextFactory _factory;
     /// <summary>Creates a singleton-safe conversation store.</summary>
@@ -43,6 +45,21 @@ public sealed class UserStateStore
     /// <remarks>Never removes wallets, payments, orders, accounts, or another bot's state.</remarks>
     public Task ClearUserStatus(User user) => WriteAsync(user, clear: true, replace: false);
 
+    /// <summary>
+    /// Clears transient conversation fields for an explicitly addressed <see cref="ConversationKey"/> without relying
+    /// on ambient bot context.
+    /// </summary>
+    /// <param name="key">Exact internal bot id and Telegram user id whose transient conversation should be cleared.</param>
+    /// <param name="cancellationToken">Cancellation token for the short local SQLite write transaction.</param>
+    /// <returns>A task completing after the scoped clear commits.</returns>
+    /// <remarks>
+    /// Implements <see cref="IConversationTransientResetPort"/> for <see cref="ConversationResetCoordinator"/>.
+    /// Long-lived counters, trial cooldowns, <c>PendingReceiptOrderDbId</c>, wallets, orders, receipts, and sibling
+    /// bots' rows remain untouched.
+    /// </remarks>
+    public Task ClearTransientAsync(ConversationKey key, CancellationToken cancellationToken) =>
+        WriteForBotAsync(key.BotId, new User { Id = key.TelegramUserId }, clear: true, replace: false, cancellationToken);
+
     /// <summary>Atomically clears stale transient fields and installs an explicit replacement state.</summary>
     /// <param name="user">Required replacement snapshot keyed by the Telegram sender id.</param>
     /// <returns>A task completing after clear and replacement commit together.</returns>
@@ -56,9 +73,7 @@ public sealed class UserStateStore
     public async Task<bool> IsUserReadyToCreate(long teluserid)
     {
         var row = await GetUserStatus(teluserid);
-        return !string.IsNullOrEmpty(row.LastStep) && !string.IsNullOrEmpty(row.SelectedCountry)
-            && !string.IsNullOrEmpty(row.SelectedPeriod) && !string.IsNullOrEmpty(row.Type)
-            && (row.Type == "realityv6" || !string.IsNullOrEmpty(row.TotoalGB));
+        return ConversationStateTransition.IsReadyToCreate(ToSnapshot(row));
     }
 
     /// <summary>Evaluates the legacy renewal prerequisites without changing conversation state.</summary>
@@ -68,9 +83,22 @@ public sealed class UserStateStore
     public async Task<bool> IsUserReadyToUpdate(long teluserid)
     {
         var row = await GetUserStatus(teluserid);
-        return !string.IsNullOrEmpty(row.LastStep) && !string.IsNullOrEmpty(row.SelectedPeriod)
-            && (row.Type == "realityv6" || !string.IsNullOrEmpty(row.TotoalGB));
+        return ConversationStateTransition.IsReadyToUpdate(ToSnapshot(row));
     }
+
+    /// <summary>Projects the selection fields required for conversation routing.</summary>
+    /// <param name="row">Required user view of the already resolved bot and Telegram sender.</param>
+    /// <returns>Detached routing values only; not a quote, authorization or writable state row.</returns>
+    /// <remarks>The snapshot contains no recipient identifier. Keep it within the same conversation.</remarks>
+    /// <example><code>var selection = ToSnapshot(user);</code></example>
+    private static ConversationStateSnapshot ToSnapshot(User row) => new()
+    {
+        LastStep = row.LastStep,
+        SelectedCountry = row.SelectedCountry,
+        SelectedPeriod = row.SelectedPeriod,
+        Type = row.Type,
+        TotalGb = row.TotoalGB
+    };
 
     /// <summary>
     /// Durably records the exact tenant card-to-card order whose receipt image the customer is about to send.
@@ -167,18 +195,32 @@ public sealed class UserStateStore
     /// <param name="replace">Whether to apply supplied partial fields after clearing.</param>
     /// <returns>A task completing after the transaction commits; failures never hold a live context.</returns>
     /// <remarks>The writer transaction serializes only local SQLite work. No external call is permitted in this delegate.</remarks>
-    private async Task WriteAsync(User user, bool clear, bool replace)
+    private Task WriteAsync(User user, bool clear, bool replace) =>
+        WriteForBotAsync(BotContextAccessor.CurrentBotId, user, clear, replace, CancellationToken.None);
+
+    /// <summary>Commits a reset, partial update or reset followed by an update for one conversation.</summary>
+    /// <param name="botId">Logical bot ID resolved by the host. Empty uses the legacy default bot.</param>
+    /// <param name="user">Required state input whose Id is the Telegram sender ID, not a tenant or chat ID.</param>
+    /// <param name="clear">Clear transient state before applying any supplied fields when true.</param>
+    /// <param name="replace">When true, apply supplied fields; null values preserve the state left by the clear step.</param>
+    /// <param name="cancellationToken">Cancellation from the owning update, including SQLite admission and commit.</param>
+    /// <returns>Completion after the transaction commits. No caller save is required.</returns>
+    /// <remarks>Both keys participate in the lookup. A missing row starts empty. SQLite retry encloses the entire local transaction, never a provider call.</remarks>
+    /// <exception cref="ArgumentNullException">The user input was null.</exception>
+    /// <exception cref="OperationCanceledException">Cancellation was observed during the database operation.</exception>
+    /// <example><code>await WriteForBotAsync(botId, user, clear: true, replace: false, cancellationToken: token);</code></example>
+    private async Task WriteForBotAsync(string botId, User user, bool clear, bool replace, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(user);
-        var botId = BotContextAccessor.CurrentBotId;
+        var resolvedBotId = string.IsNullOrWhiteSpace(botId) ? BotContextAccessor.DefaultBotId : botId;
         await SqliteOperation.RunAsync(async token =>
         {
             await using var db = _factory.CreateDbContext();
             await using var transaction = await db.Database.BeginTransactionAsync(token);
-            var row = await db.BotUserStates.SingleOrDefaultAsync(x => x.BotId == botId && x.TelegramUserId == user.Id, token);
+            var row = await db.BotUserStates.SingleOrDefaultAsync(x => x.BotId == resolvedBotId && x.TelegramUserId == user.Id, token);
             if (row == null)
             {
-                row = BotUserState.FromUser(botId, new User { Id = user.Id });
+                row = BotUserState.FromUser(resolvedBotId, new User { Id = user.Id });
                 db.BotUserStates.Add(row);
             }
             if (clear) row.Clear();
@@ -186,6 +228,6 @@ public sealed class UserStateStore
             await db.SaveChangesAsync(token);
             await transaction.CommitAsync(token);
             return true;
-        });
+        }, cancellationToken);
     }
 }

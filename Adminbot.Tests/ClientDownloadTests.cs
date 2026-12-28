@@ -2,9 +2,11 @@ using System.Net;
 using System.Net.Http;
 using System.Reflection;
 using System.Text;
+using Adminbot.Application.ClientDownloads;
 using Adminbot.Domain;
 using Adminbot.Services;
 using Adminbot.Services.AppleMobileConfig;
+using Adminbot.Telegram.Downloads;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Telegram.Bot;
@@ -65,7 +67,7 @@ public sealed partial class ConcurrencyTests
 
     /// <summary>Both storefront families send identical six-link Happ menus without invoking the existing release resolver or uploading files.</summary>
     /// <param name="tenant">True exercises the tenant handler; false exercises the owned handler.</param>
-    /// <returns>A task after exact URLs, labels, acknowledgement and parent navigation are verified.</returns>
+    /// <returns>A task after exact text, URLs, labels, acknowledgement and parent navigation are verified.</returns>
     /// <remarks>All Telegram requests are captured in memory; no vendor HTTP or real customer state is touched.</remarks>
     [Theory]
     [InlineData(false)]
@@ -80,7 +82,7 @@ public sealed partial class ConcurrencyTests
             : BuildClientDownloadTelegramService(databases, flag, releases, client);
         await InvokeDownloadNavigationAsync(service, client, "APPDL:happ");
         var message = Assert.Single(client.Sends);
-        Assert.Contains("Happ", message.Text);
+        Assert.Equal("📲 دریافت Happ\nنسخه مناسب دستگاه خود را انتخاب کنید:", message.Text);
         var buttons = ((InlineKeyboardMarkup)message.ReplyMarkup!).InlineKeyboard.SelectMany(row => row).ToArray();
         Assert.Equal(new[]
         {
@@ -105,6 +107,32 @@ public sealed partial class ConcurrencyTests
         Assert.Equal(0, releases.Calls);
         Assert.Empty(client.Documents);
         Assert.Empty(client.EditAttempts);
+    }
+
+    /// <summary>Proves a switch change during acknowledgement suppresses both kinds of newly requested menu.</summary>
+    /// <param name="tenant">True for an isolated tenant, false for the owned bot with the same global switch.</param>
+    /// <param name="payload">A previously issued, valid Happ or parent navigation callback.</param>
+    /// <returns>A task checking exactly one acknowledgement, no menu and zero provider lookups.</returns>
+    /// <remarks>The fake changes the flag inside the Telegram request, without timers or concurrent writes.</remarks>
+    [Theory]
+    [InlineData(false, "APPDL:happ")]
+    [InlineData(true, "APPDL:happ")]
+    [InlineData(false, "APPDL:menu")]
+    [InlineData(true, "APPDL:menu")]
+    public async Task Download_navigation_rechecks_after_acknowledgement(bool tenant, string payload)
+    {
+        using var databases = new Databases();
+        var flag = new ClientDownloadAvailabilityProbe(enabled: true);
+        var releases = new CountingReleaseService();
+        var client = new GatewayTelegramClient { OnAnswer = () => flag.SetEnabled(false) };
+        object service = tenant ? BuildClientDownloadTenantService(databases, flag, releases)
+            : BuildClientDownloadTelegramService(databases, flag, releases, client);
+
+        await InvokeDownloadNavigationAsync(service, client, payload);
+
+        Assert.False(Assert.Single(client.Answers).ShowAlert);
+        Assert.Empty(client.Sends);
+        Assert.Equal(0, releases.Calls);
     }
 
     /// <summary>Old Happ/back buttons fail closed in both bot families after the live global feature is disabled.</summary>
@@ -165,6 +193,7 @@ public sealed partial class ConcurrencyTests
     /// Guards against a future refactor that routes iOS through GitHub discovery, which would make the App Store link
     /// depend on a release payload that has nothing to do with it.
     /// </remarks>
+    /// <returns>Completes after the built-in iOS URL is returned with no outgoing request.</returns>
     [Fact]
     public async Task Ios_target_is_built_in_and_performs_no_provider_call()
     {
@@ -174,6 +203,7 @@ public sealed partial class ConcurrencyTests
         var result = await service.GetLatestAsync(ClientDownloadPlatform.Ios, CancellationToken.None);
 
         Assert.True(result.Success);
+        Assert.NotNull(result.Link);
         Assert.Equal("https://apps.apple.com/us/app/v2box-v2ray-client/id6446814690", result.Link.DownloadUrl);
         Assert.False(result.Link.IsStale);
         Assert.Equal(0, handler.CallCount);
@@ -186,6 +216,7 @@ public sealed partial class ConcurrencyTests
     /// The desktop, ARM64, 32-bit, and signature assets are deliberately present in the payload: selecting any of them
     /// would ship a client the customer cannot run.
     /// </remarks>
+    /// <returns>Completes after only the named x64 archive survives Windows asset selection.</returns>
     [Fact]
     public async Task Windows_selects_only_the_exact_x64_archive()
     {
@@ -212,6 +243,7 @@ public sealed partial class ConcurrencyTests
         var result = await service.GetLatestAsync(ClientDownloadPlatform.Windows, CancellationToken.None);
 
         Assert.True(result.Success);
+        Assert.NotNull(result.Link);
         Assert.Equal("v2rayN-windows-64.zip", result.Link.FileName);
         Assert.Equal("7.24.9", result.Link.Version);
         Assert.Equal("https://github.com/2dust/v2rayN/releases/download/7.24.9/v2rayN-windows-64.zip", result.Link.DownloadUrl);
@@ -250,6 +282,7 @@ public sealed partial class ConcurrencyTests
     /// This is the highest-risk selection in the feature: the F-Droid APK sits in the same release with a nearly identical
     /// name, so a prefix-only match would silently ship the wrong package.
     /// </remarks>
+    /// <returns>Completes after the matching ARM64 release is selected over F-Droid variants.</returns>
     [Fact]
     public async Task Android_selects_the_exact_arm64_apk_and_never_the_fdroid_build()
     {
@@ -274,6 +307,7 @@ public sealed partial class ConcurrencyTests
         var result = await service.GetLatestAsync(ClientDownloadPlatform.Android, CancellationToken.None);
 
         Assert.True(result.Success);
+        Assert.NotNull(result.Link);
         Assert.Equal("v2rayNG_2.2.6_arm64-v8a.apk", result.Link.FileName);
         Assert.DoesNotContain("-fdroid", result.Link.FileName, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("v7a", result.Link.FileName, StringComparison.OrdinalIgnoreCase);
@@ -284,6 +318,7 @@ public sealed partial class ConcurrencyTests
     /// A tag such as <c>v2.2.6</c> must be normalized for the exact-name match without leaking the <c>v</c> into the file
     /// name or the displayed version.
     /// </summary>
+    /// <returns>Completes after a version-prefixed release resolves to the expected APK.</returns>
     [Fact]
     public async Task Android_normalizes_a_leading_v_in_the_release_tag()
     {
@@ -303,12 +338,14 @@ public sealed partial class ConcurrencyTests
         var result = await service.GetLatestAsync(ClientDownloadPlatform.Android, CancellationToken.None);
 
         Assert.True(result.Success);
+        Assert.NotNull(result.Link);
         Assert.Equal("2.2.6", result.Link.Version);
     }
 
     /// <summary>
     /// When the vendor renames the exact asset, the fallback may still succeed if exactly one safe ARM64 candidate exists.
     /// </summary>
+    /// <returns>Completes after the unique safe ARM64 fallback wins without an exact filename match.</returns>
     [Fact]
     public async Task Android_fallback_accepts_a_single_safe_arm64_candidate()
     {
@@ -329,6 +366,7 @@ public sealed partial class ConcurrencyTests
         var result = await service.GetLatestAsync(ClientDownloadPlatform.Android, CancellationToken.None);
 
         Assert.True(result.Success);
+        Assert.NotNull(result.Link);
         Assert.Equal("v2rayNG_arm64-v8a.apk", result.Link.FileName);
     }
 
@@ -451,6 +489,7 @@ public sealed partial class ConcurrencyTests
     /// The invariant is one upstream request per repository per freshness window, asserted both for sequential reuse and
     /// for several callers that race the very first refresh.
     /// </remarks>
+    /// <returns>Completes after concurrent requests share one fetch and subsequent hits use the cache.</returns>
     [Fact]
     public async Task Release_lookups_are_cached_and_single_flight()
     {
@@ -472,6 +511,7 @@ public sealed partial class ConcurrencyTests
         // A later caller inside the freshness window reuses the cached entry without another request.
         var cached = await service.GetLatestAsync(ClientDownloadPlatform.Windows, CancellationToken.None);
         Assert.True(cached.Success);
+        Assert.NotNull(cached.Link);
         Assert.False(cached.Link.IsStale);
         Assert.Equal(1, handler.CallCount);
 
@@ -511,6 +551,7 @@ public sealed partial class ConcurrencyTests
     /// Customers must not be told a cached version was freshly verified, and they must not lose the feature during a short
     /// provider outage.
     /// </remarks>
+    /// <returns>Completes after stale data is clearly identified and expires at the configured limit.</returns>
     [Fact]
     public async Task Failed_refresh_serves_a_clearly_labelled_stale_link_within_the_ceiling()
     {
@@ -533,6 +574,7 @@ public sealed partial class ConcurrencyTests
         var stale = await service.GetLatestAsync(ClientDownloadPlatform.Windows, CancellationToken.None);
 
         Assert.True(stale.Success);
+        Assert.NotNull(stale.Link);
         Assert.True(stale.Link.IsStale);
         Assert.Equal("7.24.9", stale.Link.Version);
 
@@ -729,8 +771,8 @@ public sealed partial class ConcurrencyTests
         Assert.Contains(AppleMobileConfigText.MenuCommand, OwnedAccountManagementLabels(service, new CredUser()));
     }
 
-    /// <summary>The owned home keeps paired rows and puts the new connection guide on the final row.</summary>
-    /// <remarks>The trial and home buttons stay in their existing pairs. The connection guide is the only unpaired action.</remarks>
+    /// <summary>The owned home pairs the guide with product history in its last row.</summary>
+    /// <remarks>Six two-column rows keep existing trial and home actions in place.</remarks>
     [Fact]
     public void Owned_customer_keyboard_packs_all_actions_in_two_columns()
     {
@@ -743,8 +785,8 @@ public sealed partial class ConcurrencyTests
 
         var rows = OwnedKeyboardRows(service);
         Assert.Equal(6, rows.Count);
-        Assert.All(rows.Take(5), row => Assert.Equal(2, row.Length));
-        Assert.Equal(ConnectionGuideFlow.MenuCommand, Assert.Single(rows[^1]));
+        Assert.All(rows, row => Assert.Equal(2, row.Length));
+        Assert.Equal(new[] { ConnectionGuideFlow.MenuCommand, "🆕 تغییرات ربات" }, rows[^1]);
     }
 
     /// <summary>Account-management rows remain paired after role-specific and optional actions are selected.</summary>
@@ -880,7 +922,8 @@ public sealed partial class ConcurrencyTests
     /// With the feature enabled both bot families answer a genuine menu request with the existing platforms and Happ in stable order.
     /// </summary>
     /// <param name="tenant">Whether to exercise the tenant menu instead of the owned menu.</param>
-    /// <returns>A task proving the shared parent menu preserves existing callbacks and appends only Happ.</returns>
+    /// <returns>A task proving the shared parent menu preserves text, labels, row order and callback bytes.</returns>
+    /// <remarks>No release provider may be queried when listing software choices.</remarks>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -896,7 +939,11 @@ public sealed partial class ConcurrencyTests
 
         Assert.True(handled);
         var sent = Assert.Single(client.Sends);
-        var callbacks = ((InlineKeyboardMarkup)sent.ReplyMarkup!).InlineKeyboard
+        Assert.Equal("📲 دریافت آخرین نسخه نرم‌افزار\nنرم‌افزار یا سیستم‌عامل موردنظر را انتخاب کنید:", sent.Text);
+        var rows = Assert.IsType<InlineKeyboardMarkup>(sent.ReplyMarkup).InlineKeyboard;
+        Assert.Equal(new[] { "🤖 Android - v2rayNG", "🍎 iOS - V2Box", "🪟 Windows - v2rayN", "📲 Happ" },
+            rows.Select(row => Assert.Single(row).Text));
+        var callbacks = rows
             .SelectMany(row => row)
             .Select(button => button.CallbackData)
             .ToList();

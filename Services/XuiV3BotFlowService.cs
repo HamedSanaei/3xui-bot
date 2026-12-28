@@ -1,4 +1,11 @@
+using Adminbot.Application.Renewals;
+using Adminbot.Domain.Renewals;
+using Adminbot.Services.Renewals;
+using Adminbot.Application.Orders;
+using Adminbot.Domain.Orders;
+using Adminbot.Services.Orders;
 using Adminbot.Domain;
+using Adminbot.Domain.Identity;
 using Adminbot.Services;
 using Adminbot.Utils;
 using Telegram.Bot;
@@ -11,6 +18,7 @@ using Microsoft.Extensions.Logging;
 using System.Text;
 using System.Globalization;
 using Adminbot.Domain.Logging;
+using Adminbot.Domain.Pricing;
 
 /// <summary>
 /// Coordinates shared XUI v3 customer purchase, renewal, search, and owned-account management flows for Telegram bots.
@@ -91,7 +99,10 @@ public partial class XuiV3BotFlowService
     private readonly AppConfig _appConfig;
     private readonly ILogger<XuiV3BotFlowService> _logger;
     private readonly UserActivityLogService _activityLog;
+    /// <summary>Trial delivery audit journal; monetary renewal projections use their own funding port.</summary>
     private readonly WalletLedgerService _walletLedgerService;
+    /// <summary>Shared owned debit use case; no plan or balance is recomputed during recovery.</summary>
+    private readonly SettleOwnedRenewal _renewalSettlement;
     private readonly GozargahSiteSyncService _gozargahSiteSyncService;
     private readonly BotContextAccessor _botContextAccessor;
     private readonly XuiV3LinkChangeOperationStore _linkChangeOperationStore;
@@ -101,6 +112,14 @@ public partial class XuiV3BotFlowService
     private readonly ColleagueTrialQuotaStore _colleagueTrialQuotaStore;
     /// <summary>Immutable panel creation evidence for paid-test recovery and already-started owned sale-batch admission.</summary>
     private readonly XuiV3CreationOperationStore _trialCreationOperations;
+    /// <summary>Serializes private owned confirmations; durable order and item keys, not this local gate, guard effects.</summary>
+    private static readonly AsyncKeyedGate PurchaseConfirmations = new();
+    /// <summary>Bot/user/session-scoped accepted order and per-position Telegram claims.</summary>
+    private readonly OwnedPurchaseJournal _purchaseJournal;
+    /// <summary>Single-pass provisioning and GET-only recovery for owned purchases.</summary>
+    private readonly OwnedPurchaseExecution _purchaseExecution;
+    /// <summary>Application use case for funding and ledger repair before any ownership-bearing message.</summary>
+    private readonly SettleOwnedPurchase _purchaseSettlement;
     /// <summary>Startup-validated allowance from the singleton application options; the daily count is not rebound per execution.</summary>
     private readonly int _colleagueDailyFreeTrialLimit;
 
@@ -162,6 +181,10 @@ public partial class XuiV3BotFlowService
     /// </param>
     /// <param name="colleagueTrialQuotaStore">Required durable global-per-colleague Tehran-day quota and paid-test receipt store.</param>
     /// <param name="trialCreationOperations">Required shared panel creation evidence store; preserves funded paid-test recovery and started owned-batch settlement across later global sales closure.</param>
+    /// <param name="purchaseJournal">Persistent owned sale and Telegram claim store. Required for payment actions, optional in read-only test compositions.</param>
+    /// <param name="purchaseExecution">Owned order creation and recovery adapter, required to execute a sale.</param>
+    /// <param name="purchaseSettlement">Receipt-driven settlement use case, required to fund and release a purchase.</param>
+    /// <param name="renewalSettlement">Required for owned renewals; optional only in isolated non-financial menu fixtures.</param>
     /// <param name="appConfig">Required singleton startup options supplying the nonnegative colleague daily free-test count; not rebound per Telegram execution.</param>
     /// <param name="phoneVerification">Optional live phone policy for owned sales bots. Without it, existing phone checks require a verified number.</param>
     /// <param name="clientDownloadAvailability">Optional live global switch for purchase delivery. Null shows the guide without downloads.</param>
@@ -194,7 +217,11 @@ public partial class XuiV3BotFlowService
         AppConfig appConfig,
         TelegramInteractionTimeouts interactionTimeouts = null,
         PhoneVerificationSettings phoneVerification = null,
-        IClientDownloadAvailability clientDownloadAvailability = null)
+        IClientDownloadAvailability clientDownloadAvailability = null,
+        OwnedPurchaseJournal purchaseJournal = null,
+        OwnedPurchaseExecution purchaseExecution = null,
+        SettleOwnedPurchase purchaseSettlement = null,
+        SettleOwnedRenewal renewalSettlement = null)
     {
         _purchaseService = purchaseService;
         _sessionStore = sessionStore;
@@ -205,6 +232,7 @@ public partial class XuiV3BotFlowService
         _logger = logger;
         _activityLog = activityLog;
         _walletLedgerService = walletLedgerService;
+        _renewalSettlement = renewalSettlement;
         _gozargahSiteSyncService = gozargahSiteSyncService;
         _botContextAccessor = botContextAccessor;
         _linkChangeOperationStore = linkChangeOperationStore;
@@ -216,6 +244,9 @@ public partial class XuiV3BotFlowService
         _interactionTimeouts = interactionTimeouts ?? TelegramInteractionTimeouts.Production;
         _phoneVerification = phoneVerification;
         _clientDownloadAvailability = clientDownloadAvailability;
+        _purchaseJournal = purchaseJournal;
+        _purchaseExecution = purchaseExecution;
+        _purchaseSettlement = purchaseSettlement;
     }
 
     public bool IsEnabledForPurchaseFlow()
@@ -340,7 +371,7 @@ public partial class XuiV3BotFlowService
                 return true;
             }
 
-            await RenderV3AccountListPageAsync(botClient, message.Chat.Id, 0, accounts, cancellationToken);
+            await RenderV3AccountListPageAsync(botClient, message.Chat.Id, credUser.TelegramUserId, 0, accounts, cancellationToken);
 
 
             return true;
@@ -394,8 +425,7 @@ public partial class XuiV3BotFlowService
     /// otherwise <c>false</c> so later text handlers may process it.
     /// </returns>
     /// <remarks>
-    /// The panel result is filtered by the sender's Telegram ownership metadata before the card is shown. A successful
-    /// result uses the same complete menu as list and search cards, including read-only configuration retrieval.
+    /// List and full detail ownership must agree before showing the signed account menu shared with search.
     /// The lookup uses the foreground panel-read budget and performs no account or financial mutation on expiry.
     /// </remarks>
     /// <example>
@@ -443,6 +473,7 @@ public partial class XuiV3BotFlowService
             .Where(item => ClientBelongsToUser(item, credUser.TelegramUserId))
             .FirstOrDefault(item => ClientHasAccountCounter(item, accountCounter));
 
+        client = await ReadAccountDetailAsync(serverInfo, client, credUser.TelegramUserId, cancellationToken);
         if (client == null)
         {
             await botClient.SendMessage(
@@ -458,7 +489,7 @@ public partial class XuiV3BotFlowService
             chatId: message.Chat.Id,
             text: BuildV3ClientInfo(client, serverInfo, credUser.IsColleague, IsClientRenewable(client)),
             parseMode: ParseMode.Html,
-            replyMarkup: BuildAccountDetailsKeyboard(client, 0, IsClientRenewable(client)),
+            replyMarkup: BuildAccountDetailsKeyboard(client, credUser.TelegramUserId, 0, IsClientRenewable(client)),
             cancellationToken: cancellationToken);
 
         return true;
@@ -547,7 +578,8 @@ public partial class XuiV3BotFlowService
     /// <param name="mainReplyMarkup">Reply markup selected for the current bot and user role, or null when no keyboard is required.</param>
     /// <param name="cancellationToken">Cancellation of state persistence, panel lookups or mutations, and Telegram delivery for this execution.</param>
     /// <returns>True when this flow consumed the input, including handled validation or cancellation; false lets another route try it.</returns>
-    /// <remarks>The caller must establish the active bot context and authorize the actor before entry. Conversation writes use BotId plus TelegramUserId, preserving independent state for the same person in other bots. Network work is outside state-store transactions.</remarks>
+    /// <remarks>The bot-scoped pending step must carry its original signed comment command. A stale step clears
+    /// only this conversation, never granting a write to a newly created client with a recycled number.</remarks>
     public async Task<bool> TryHandleAccountCommentTextAsync(
         ITelegramBotClient botClient,
         Message message,
@@ -585,7 +617,9 @@ public partial class XuiV3BotFlowService
             return true;
         }
 
-        if (!int.TryParse(user.ConfigLink, out var clientId) || clientId <= 0)
+        if (!XuiV3PurchaseCallbacks.TryParse(user.ConfigLink, out var pending) ||
+            pending.Action is not ("acom" or "ascom") || pending.ClientId is not > 0 ||
+            message.From?.Id != credUser.TelegramUserId || message.Chat.Id != credUser.TelegramUserId)
         {
             await _state.ClearUserStatus(user);
             await botClient.SendMessage(
@@ -596,16 +630,15 @@ public partial class XuiV3BotFlowService
             return true;
         }
 
-        var fromSearch = string.Equals(user.SelectedCountry, AccountCommentSourceSearch, StringComparison.OrdinalIgnoreCase);
-        var page = int.TryParse(user.SubLink, out var parsedPage) ? parsedPage : 0;
         await ApplyAccountCommentAsync(
             botClient,
             message.Chat.Id,
             0,
             credUser,
-            clientId,
-            page,
-            fromSearch,
+            pending.ClientId.Value,
+            user.ConfigLink,
+            pending.Page ?? 0,
+            pending.Action == "ascom",
             text,
             mainReplyMarkup,
             cancellationToken);
@@ -624,7 +657,7 @@ public partial class XuiV3BotFlowService
     /// <param name="cancellationToken">Token that cancels panel, audit, activity-log, and Telegram work.</param>
     /// <returns><c>true</c> when an account-state command was recognized; otherwise <c>false</c>.</returns>
     /// <remarks>
-    /// Authorization is revalidated before mutation. Every terminal panel outcome is written to the central logger
+    /// A fresh owner-checked detail is passed directly to the panel update. Every terminal panel outcome is written to the central logger
     /// with accumulated XUI API time and end-to-end operation time; wallet, order, and renewal state are unchanged.
     /// </remarks>
     public async Task<bool> TryHandleAccountActionAsync(
@@ -661,7 +694,8 @@ public partial class XuiV3BotFlowService
         {
             var serverInfo = BuildConfiguredPanelServerInfo();
             var client = await FindClientByEmailAsync(serverInfo, email, credUser.TelegramUserId, cancellationToken);
-            if (client == null || !ClientBelongsToUser(client, credUser.TelegramUserId))
+            client = await ReadAccountDetailAsync(serverInfo, client, credUser.TelegramUserId, cancellationToken);
+            if (client == null)
             {
                 LogXuiOperationOutcome(
                     enable ? "فعال‌سازی اکانت نسخه ۳" : "غیرفعال‌سازی اکانت نسخه ۳",
@@ -678,10 +712,10 @@ public partial class XuiV3BotFlowService
                 return true;
             }
 
-            var updateResponse = await ApiServicev3.SetClientEnabledAsync(
+            var updateResponse = await ApiServicev3.SetVerifiedClientEnabledAsync(
                 serverInfo,
                 _configuration,
-                client.Email ?? email,
+                client,
                 enable,
                 credUser.TelegramUserId,
                 cancellationToken);
@@ -1236,7 +1270,8 @@ public partial class XuiV3BotFlowService
     /// <param name="cancellationToken">Token that cancels panel, database, audit, and Telegram operations.</param>
     /// <returns><c>true</c> when the message belongs to this flow; otherwise <c>false</c>.</returns>
     /// <remarks>
-    /// The final pass revalidates ownership and expiry before mutation. Its success, partial success, and terminal
+    /// Each signed preview target must still match this bot, customer and panel incarnation and remain expired.
+    /// The final pass ignores old email-only snapshots. Its success, partial success, and terminal
     /// failure audits contain accumulated panel API time and total operation time. No wallet is modified.
     /// </remarks>
     public async Task<bool> TryHandleDeleteExpiredAccountsAsync(
@@ -1284,8 +1319,8 @@ public partial class XuiV3BotFlowService
             using var operationTiming = XuiOperationTiming.Start();
             try
             {
-                var emails = DeserializeEmailList(user.SubLink);
-                if (emails.Count == 0)
+                var selection = ReadExpiredAccountSelection(user.SubLink);
+                if (selection.Count == 0)
                 {
                     await _state.ClearUserStatus(user);
                     await botClient.SendMessage(
@@ -1316,9 +1351,9 @@ public partial class XuiV3BotFlowService
                 }
 
                 var eligibleClients = clientsResponse.Obj?
-                    .Where(client => emails.Contains(client.Email, StringComparer.OrdinalIgnoreCase))
                     .Where(client => ClientBelongsToUser(client, credUser.TelegramUserId))
                     .Where(IsExpiredOrDepleted)
+                    .Where(client => selection.Contains(AccountProof(client, credUser.TelegramUserId).Bind($"expired:{client.Id}")))
                     .OrderBy(client => client.Email)
                     .ToList() ?? new List<XuiV3Client>();
 
@@ -1462,7 +1497,10 @@ public partial class XuiV3BotFlowService
                 Id = message.From.Id,
                 Flow = DeleteExpiredFlowName,
                 LastStep = DeleteExpiredStepConfirm,
-                SubLink = JsonConvert.SerializeObject(expiredClients.Select(client => client.Email).ToList())
+                // Do not authorize a replacement account just because it reuses an expired account's name.
+                SubLink = JsonConvert.SerializeObject(expiredClients
+                    .Select(client => AccountProof(client, credUser.TelegramUserId).Bind($"expired:{client.Id}"))
+                    .Where(value => value != null))
             });
 
             await botClient.SendMessage(
@@ -1852,15 +1890,14 @@ public partial class XuiV3BotFlowService
     /// </param>
     /// <param name="mainReplyMarkup">Owned-bot main keyboard restored after the renewal flow finishes.</param>
     /// <param name="cancellationToken">
-    /// Token that cancels Telegram, XUI, website, ledger, and state operations. If it is already cancelled after a
-    /// successful XUI update and failed website debit, the compensating local debit and ledger use a non-cancelled token
-    /// so cancellation cannot leave the renewal unpaid.
+    /// Cancels Telegram, XUI and financial work. Recovery observes the persisted mutation and settlement markers;
+    /// cancellation after an uncertain website debit never authorizes local compensation.
     /// </param>
     /// <returns>A task that completes after renewal, financial settlement, audit logging, and customer notification.</returns>
     /// <remarks>
     /// XUI is updated before a website-wallet debit because the website must not be charged for a failed renewal.
-    /// To prevent a successful XUI renewal from becoming free, any unavailable, insufficient, failed, or exceptional
-    /// website debit falls back to the bot wallet and may make it negative. Explicit bot/site bans do not use fallback.
+    /// Only an unavailable website wallet before dispatch permits a fallback to the bot wallet, which may become
+    /// negative. An uncertain site send stays locked. Duplicate callbacks settle only from the original payer's terms.
     /// The bot-wallet mutation and users.db ledger append are separate database operations; the ledger records the
     /// actual before/after balance and provider so administrators can audit the compensation path. When the selected
     /// bot wallet is insufficient, the customer receives an inline shortcut to the owned-wallet charge flow. After
@@ -1879,7 +1916,9 @@ public partial class XuiV3BotFlowService
     /// Existing operation lookup precedes unfunded balance/site-wallet prechecks, since an already-applied renewal
     /// is a settlement obligation and must not be rejected as a new purchase using the payer's current balance.
     /// A fresh operation revalidates the selected service family against the exact panel target before mutation or settlement.
+    /// Recovery is read-only against XUI, even for activation and traffic reset.
     /// </remarks>
+    /// <example><code>await CompleteRenewAsync(botClient, message, buyer, state, menu, token);</code></example>
     private async Task CompleteRenewAsync(
         ITelegramBotClient botClient,
         Message message,
@@ -1908,7 +1947,7 @@ public partial class XuiV3BotFlowService
         {
             using var recoveryTiming = XuiOperationTiming.Start();
             await HandleExistingOwnedRenewalOperationAsync(
-                botClient, message, credUser, user, mainReplyMarkup, service, resolved, useSiteWallet,
+                botClient, message, credUser, user,
                 existingOperation, recoveryTiming, cancellationToken);
             return;
         }
@@ -1944,10 +1983,9 @@ public partial class XuiV3BotFlowService
             return;
         }
 
-        GozargahSiteWalletEligibility siteWalletEligibility = null;
         if (useSiteWallet)
         {
-            siteWalletEligibility = await _gozargahSiteSyncService.CheckSiteWalletEligibilityAsync(
+            var siteWalletEligibility = await _gozargahSiteSyncService.CheckSiteWalletEligibilityAsync(
                 credUser.TelegramUserId,
                 resolved.PriceToman,
                 cancellationToken);
@@ -2080,10 +2118,6 @@ public partial class XuiV3BotFlowService
                     message,
                     credUser,
                     user,
-                    mainReplyMarkup,
-                    service,
-                    resolved,
-                    useSiteWallet,
                     racedOperation,
                     operationTiming,
                     cancellationToken);
@@ -2099,10 +2133,6 @@ public partial class XuiV3BotFlowService
                 message,
                 credUser,
                 user,
-                mainReplyMarkup,
-                service,
-                resolved,
-                useSiteWallet,
                 renewalOperation,
                 operationTiming,
                 cancellationToken);
@@ -2126,152 +2156,48 @@ public partial class XuiV3BotFlowService
             return;
         }
 
-        if (!await _renewalOperationStore.MarkMutationStartedAsync(renewalOperation, cancellationToken))
+        var write = await RenewalDispatch.SendOnceAsync(_renewalOperationStore, serverInfo, _configuration,
+            renewalOperation, cancellationToken);
+        if (write == RenewalWrite.ClaimLost)
         {
-            await HandleExistingOwnedRenewalOperationAsync(
-                botClient, message, credUser, user, mainReplyMarkup, service, resolved, useSiteWallet,
+            var current = await _renewalOperationStore.GetByKeyAsync(renewalOperationKey, cancellationToken);
+            await HandleExistingOwnedRenewalOperationAsync(botClient, message, credUser, user,
+                current ?? renewalOperation, operationTiming, cancellationToken);
+            return;
+        }
+
+        if (write is RenewalWrite.Rejected or RenewalWrite.Uncertain)
+        {
+            var rejected = write == RenewalWrite.Rejected;
+            await _activityLog.LogWarningAsync(
+                rejected ? "xui_v3_account_renew_failed" : "xui_v3_renew_ambiguous", credUser, false,
+                new Dictionary<string, object>
+                {
+                    ["renewalOperationId"] = renewalOperation.OperationId,
+                    ["serviceKey"] = service.Key, ["clientId"] = client.Id,
+                    ["result"] = rejected ? "panel-update-rejected" : "panel-update-uncertain"
+                }, cancellationToken);
+            LogXuiOperationOutcome("تمدید اکانت نسخه ۳",
+                rejected ? "پنل تمدید را رد کرد" : "نتیجه پنل مبهم؛ تمدید تکراری اجرا نشد",
+                credUser, operationTiming, source: "renew");
+            await SendOwnedRenewTerminalAsync(botClient, message.Chat.Id, user,
+                rejected
+                    ? "تمدید در پنل انجام نشد. لطفاً دوباره تلاش کنید."
+                    : XuiV3RenewalBlockingNoticeBuilder.Build(renewalOperation).Text,
+                cancellationToken);
+            return;
+        }
+
+        if (write == RenewalWrite.Observed)
+        {
+            // A GET proves only the admitted update. Never reset counters or re-enable a client on recovery.
+            await HandleExistingOwnedRenewalOperationAsync(botClient, message, credUser, user,
                 renewalOperation, operationTiming, cancellationToken);
             return;
         }
 
-        var mutationSucceeded = false;
-        try
-        {
-            // The renewal mutation is sent exactly once with the absolute target; it is never blindly retried.
-            var updateResponse = await ApiServicev3.UpdateClientAsync(
-                serverInfo,
-                _configuration,
-                client.Email,
-                payload,
-                cancellationToken,
-                XuiV3RequestRetryMode.NoAutomaticRetry);
-            mutationSucceeded = updateResponse.Success;
-            if (!mutationSucceeded)
-            {
-                await _renewalOperationStore.MarkFailedAsync(
-                    renewalOperation,
-                    SanitizeRenewalFailure(updateResponse.Msg),
-                    cancellationToken);
-
-                await _activityLog.LogWarningAsync(
-                    "xui_v3_account_renew_failed",
-                    credUser,
-                    false,
-                    new Dictionary<string, object>
-                    {
-                        ["renewalOperationId"] = renewalOperation.OperationId,
-                        ["serviceKey"] = service.Key,
-                        ["clientId"] = client.Id,
-                        ["result"] = "panel-update-rejected"
-                    },
-                    cancellationToken);
-
-                LogXuiOperationOutcome(
-                    "تمدید اکانت نسخه ۳",
-                    "پنل تمدید را رد کرد",
-                    credUser,
-                    operationTiming,
-                    accountEmail: client.Email,
-                    source: "renew");
-
-                await SendOwnedRenewTerminalAsync(
-                    botClient,
-                    message.Chat.Id,
-                    user,
-                    "تمدید در پنل انجام نشد. لطفاً دوباره تلاش کنید.",
-                    cancellationToken);
-                return;
-            }
-        }
-        catch (Exception ex) when (ApiServicev3.IsTransientXuiTransportException(ex, cancellationToken))
-        {
-            // Ambiguous timeout/network failure: never send another update. Read the panel back and compare its
-            // state with the stored absolute target; only then decide applied versus ambiguous.
-            var (comparison, _) = await _renewalOperationStore.RecoverByReadBackAsync(
-                renewalOperation,
-                serverInfo,
-                _configuration,
-                cancellationToken);
-            if (comparison.Outcome == XuiV3RenewalOperationStore.RecoveryOutcome.Applied)
-            {
-                mutationSucceeded = true;
-                _logger.LogInformation(
-                    "XUI v3 renewal recovered after an ambiguous timeout; the panel already holds the target. renewalOperationId={RenewalOperationId}, accountEmail={AccountEmail}",
-                    renewalOperation.OperationId,
-                    client.Email);
-            }
-            else
-            {
-                var ambiguousReason = comparison.Outcome == XuiV3RenewalOperationStore.RecoveryOutcome.Unavailable
-                    ? "XUI update timed out and the read-back could not determine whether the renewal was applied."
-                    : "XUI update timed out and the read-back showed the target was not applied; the panel may still commit it later.";
-                await _renewalOperationStore.MarkAmbiguousAsync(
-                    renewalOperation,
-                    ambiguousReason,
-                    cancellationToken,
-                    comparison);
-
-                await _activityLog.LogWarningAsync(
-                    "xui_v3_renew_ambiguous",
-                    credUser,
-                    false,
-                    new Dictionary<string, object>
-                    {
-                        ["renewalOperationId"] = renewalOperation.OperationId,
-                        ["accountEmail"] = client.Email,
-                        ["serviceKey"] = service.Key,
-                        ["error"] = ex.Message ?? string.Empty
-                    },
-                    cancellationToken);
-
-                _logger.LogWarning(
-                    ex,
-                    "XUI v3 renewal outcome is ambiguous; the mutation will not be replayed. renewalOperationId={RenewalOperationId}, accountEmail={AccountEmail}",
-                    renewalOperation.OperationId,
-                    client.Email);
-
-                LogXuiOperationOutcome(
-                    "تمدید اکانت نسخه ۳",
-                    "نتیجه پنل مبهم؛ تمدید تکراری اجرا نشد",
-                    credUser,
-                    operationTiming,
-                    accountEmail: client.Email,
-                    source: "renew");
-
-                await SendOwnedRenewTerminalAsync(
-                    botClient,
-                    message.Chat.Id,
-                    user,
-                    "نتیجه تمدید در پنل هنوز قطعی نیست. درخواست به‌صورت خودکار بررسی می‌شود و برای جلوگیری از تمدید تکراری، تمدید جدید این اکانت موقتاً قفل است.",
-                    cancellationToken);
-                return;
-            }
-        }
-
-        if (!await _renewalOperationStore.MarkAppliedAsync(renewalOperation, cancellationToken))
-        {
-            // Another executor already applied this operation (concurrent duplicate or crash take-over).
-            await ReconcileAppliedOwnedRenewalAsync(
-                botClient,
-                message,
-                credUser,
-                user,
-                mainReplyMarkup,
-                service,
-                resolved,
-                useSiteWallet,
-                renewalOperation,
-                operationTiming,
-                cancellationToken);
-            return;
-        }
-
-        _logger.LogInformation(
-            "XUI v3 renewal applied exactly once. renewalOperationId={RenewalOperationId}, accountEmail={AccountEmail}, targetTotalBytes={TargetTotalBytes}, targetExpiryTime={TargetExpiryTime}",
-            renewalOperation.OperationId,
-            client.Email,
-            payload.TotalGB,
-            payload.ExpiryTime);
+        _logger.LogInformation("XUI v3 renewal applied exactly once. renewalOperationId={RenewalOperationId}",
+            renewalOperation.OperationId);
 
         await CompleteAppliedOwnedRenewalAsync(
             botClient,
@@ -2286,7 +2212,6 @@ public partial class XuiV3BotFlowService
             client,
             renewal,
             payload,
-            siteWalletEligibility,
             operationTiming,
             cancellationToken);
     }
@@ -2297,7 +2222,7 @@ public partial class XuiV3BotFlowService
     /// <param name="user">Bot-scoped renewal state containing the target email, UUID lock, and renewal session.</param>
     /// <param name="service">Resolved service definition that priced the renewal.</param>
     /// <param name="resolved">Resolved purchase containing traffic, duration, and price.</param>
-    /// <param name="credUser">Payer profile used only for the legacy intent fallback hash.</param>
+    /// <param name="credUser">Authenticated payer. The legacy hash shape is preserved; reuse is verified against the stored payer.</param>
     /// <returns>
     /// The session-based key when the confirm step has a renewal session, otherwise an intent-hash key so legacy
     /// in-flight confirmations still deduplicate.
@@ -2399,191 +2324,56 @@ public partial class XuiV3BotFlowService
         return created ? operation : null;
     }
 
-    /// <summary>
-    /// Resolves an already-existing renewal operation without sending any new XUI mutation.
-    /// </summary>
-    /// <param name="botClient">Telegram client of the active owned bot.</param>
-    /// <param name="message">Duplicate confirmation message.</param>
-    /// <param name="credUser">Payer profile.</param>
-    /// <param name="user">Bot-scoped renewal state.</param>
-    /// <param name="mainReplyMarkup">Owned-bot main keyboard.</param>
-    /// <param name="service">Resolved service definition.</param>
-    /// <param name="resolved">Resolved purchase containing price and plan.</param>
-    /// <param name="useSiteWallet">Whether the site wallet was selected.</param>
-    /// <param name="operation">Existing operation row returned by the deduplication lookup.</param>
-    /// <param name="operationTiming">Active operation timer used for audits.</param>
-    /// <param name="cancellationToken">Token that cancels Telegram, users.db, and panel operations.</param>
-    /// <returns>A task that completes after the duplicate confirmation is resolved without a second mutation.</returns>
-    /// <remarks>
-    /// Applied operations are reconciled (settlement and single log finish exactly once); ambiguous operations are
-    /// reconciled by a read-only read-back; failed operations are terminal; pending/processing operations with a
-    /// live or expired lease are reported as locked. Once a mutation may have started, reconciliation is GET-only and
-    /// no stored payload is ever replayed.
-    /// </remarks>
-    private async Task HandleExistingOwnedRenewalOperationAsync(
-        ITelegramBotClient botClient,
-        Message message,
-        CredUser credUser,
-        User user,
-        ReplyMarkup mainReplyMarkup,
-        XuiV3ServiceDefinition service,
-        XuiV3ResolvedPurchase resolved,
-        bool useSiteWallet,
-        XuiV3RenewalOperation operation,
-        XuiOperationTiming operationTiming,
+    /// <summary>Handles an existing owned renewal without repricing, changing payer or issuing a panel write.</summary>
+    /// <param name="botClient">Active owned Telegram client, never a tenant storefront.</param>
+    /// <param name="message">Original private confirmation supplying the reply chat.</param>
+    /// <param name="credUser">Authenticated Telegram payer, not necessarily the panel owner.</param>
+    /// <param name="user">Conversation isolated to this bot and payer; cleared only by terminal responses.</param>
+    /// <param name="operation">Persisted renewal bound to its immutable buyer, target, bot and price in toman.</param>
+    /// <param name="operationTiming">Elapsed time for this confirmation, excluding prior recovery delays.</param>
+    /// <param name="cancellationToken">Lifetime for read-only evidence, receipt settlement and Telegram delivery.</param>
+    /// <returns>Completion after one status response; no new mutation is scheduled.</returns>
+    /// <remarks>Legacy operation keys did not include the payer. A collision must never charge a different buyer.
+    /// Only a proven operation can settle. A concurrent worker owns its claim exclusively; duplicate responses do
+    /// not spend the customer's current wallet selection or perform activation or reset.</remarks>
+    /// <example><code>await HandleExistingOwnedRenewalOperationAsync(bot, message, buyer, user, row, timing, token);</code></example>
+    private async Task HandleExistingOwnedRenewalOperationAsync(ITelegramBotClient botClient, Message message,
+        CredUser credUser, User user, XuiV3RenewalOperation operation, XuiOperationTiming operationTiming,
         CancellationToken cancellationToken)
     {
-        switch (operation.Status)
+        if (operation.TelegramUserId != credUser.TelegramUserId || operation.BotId != BotContextAccessor.CurrentBotId ||
+            !string.IsNullOrEmpty(operation.TenantBotOrderId) ||
+            RenewalIdentity.NormalizeEmail(operation.TargetEmail) != RenewalIdentity.NormalizeEmail(user.ConfigLink) ||
+            (!string.IsNullOrWhiteSpace(user.RenewTargetUuid) &&
+             !RenewalIdentity.Matches(operation, user.RenewTargetUuid, user.ConfigLink)))
         {
-            case XuiV3RenewalOperationStatuses.Applied:
-                await ReconcileAppliedOwnedRenewalAsync(
-                    botClient, message, credUser, user, mainReplyMarkup, service, resolved, useSiteWallet,
-                    operation, operationTiming, cancellationToken);
-                return;
-
-            case XuiV3RenewalOperationStatuses.Ambiguous:
-                await ReconcileAmbiguousOwnedRenewalAsync(
-                    botClient, message, credUser, user, mainReplyMarkup, service, resolved, useSiteWallet,
-                    operation, operationTiming, cancellationToken);
-                return;
-
-            case XuiV3RenewalOperationStatuses.ManualReview:
-                // Manual review is a human decision, so the customer is told that support review is required instead of
-                // being told to wait for an automatic process that will never resolve this lock.
-                await SendOwnedRenewTerminalAsync(
-                    botClient,
-                    message.Chat.Id,
-                    user,
-                    XuiV3RenewalBlockingNoticeBuilder.Build(operation).Text,
-                    cancellationToken);
-                return;
-
-            case XuiV3RenewalOperationStatuses.Failed:
-                await SendOwnedRenewTerminalAsync(
-                    botClient,
-                    message.Chat.Id,
-                    user,
-                    "تمدید قبلی در پنل رد شد و انجام نشد. برای تلاش دوباره، فرایند تمدید را از ابتدا شروع کنید.",
-                    cancellationToken);
-                return;
-
-            default:
-                await SendOwnedRenewTerminalAsync(
-                    botClient,
-                    message.Chat.Id,
-                    user,
-                    "تمدید قبلی این اکانت در حال انجام یا بررسی خودکار است. برای جلوگیری از تمدید تکراری، تمدید جدید موقتاً قفل شده است.",
-                    cancellationToken);
-                return;
-        }
-    }
-
-    /// <summary>
-    /// Reconciles an ambiguous renewal operation with a read-only panel read-back.
-    /// </summary>
-    /// <param name="botClient">Telegram client of the active owned bot.</param>
-    /// <param name="message">Duplicate confirmation message.</param>
-    /// <param name="credUser">Payer profile.</param>
-    /// <param name="user">Bot-scoped renewal state.</param>
-    /// <param name="mainReplyMarkup">Owned-bot main keyboard.</param>
-    /// <param name="service">Resolved service definition.</param>
-    /// <param name="resolved">Resolved purchase containing price and plan.</param>
-    /// <param name="useSiteWallet">Whether the site wallet was selected.</param>
-    /// <param name="operation">Ambiguous operation row.</param>
-    /// <param name="operationTiming">Active operation timer used for audits.</param>
-    /// <param name="cancellationToken">Token that cancels Telegram, users.db, and panel operations.</param>
-    /// <returns>A task that completes after the read-only reconciliation.</returns>
-    /// <remarks>
-    /// This path never sends a mutation. If the panel now holds the target, the operation is marked applied and the
-    /// normal settlement/success flow runs; otherwise it stays ambiguous for operator reconciliation.
-    /// </remarks>
-    private async Task ReconcileAmbiguousOwnedRenewalAsync(
-        ITelegramBotClient botClient,
-        Message message,
-        CredUser credUser,
-        User user,
-        ReplyMarkup mainReplyMarkup,
-        XuiV3ServiceDefinition service,
-        XuiV3ResolvedPurchase resolved,
-        bool useSiteWallet,
-        XuiV3RenewalOperation operation,
-        XuiOperationTiming operationTiming,
-        CancellationToken cancellationToken)
-    {
-        var serverInfo = BuildConfiguredPanelServerInfo();
-        var (comparison, client) = await _renewalOperationStore.RecoverByReadBackAsync(
-            operation, serverInfo, _configuration, cancellationToken);
-        if (comparison.Outcome == XuiV3RenewalOperationStore.RecoveryOutcome.Applied)
-        {
-            var applied = await _renewalOperationStore.ResolveAmbiguousToAppliedAsync(operation, comparison, cancellationToken);
-            if (applied && client != null)
-            {
-                await CompleteAppliedOwnedRenewalAsync(
-                    botClient, message, credUser, user, mainReplyMarkup, service, resolved, useSiteWallet,
-                    operation, client, RebuildRenewalForOperation(operation), RebuildPayloadForOperation(operation),
-                    null, operationTiming, cancellationToken);
-                return;
-            }
-
-            if (applied)
-            {
-                await SendOwnedRenewTerminalAsync(
-                    botClient, message.Chat.Id, user,
-                    "تمدید قبلاً در پنل اعمال شده است. لطفاً فرایند تمدید را دوباره شروع کنید.", cancellationToken);
-                return;
-            }
+            await SendOwnedRenewTerminalAsync(botClient, message.Chat.Id, user,
+                "اطلاعات درخواست تمدید با اکانت انتخاب‌شده هم‌خوانی ندارد. لطفاً دوباره شروع کنید.", cancellationToken);
+            return;
         }
 
-        await SendOwnedRenewTerminalAsync(
-            botClient,
-            message.Chat.Id,
-            user,
-            "نتیجه تمدید هنوز قطعی نیست. درخواست به‌صورت خودکار بررسی می‌شود و تمدید جدید این اکانت تا مشخص‌شدن نتیجه موقتاً قفل است.",
-            cancellationToken);
-    }
+        if (operation.Status == XuiV3RenewalOperationStatuses.Failed)
+        {
+            await SendOwnedRenewTerminalAsync(
+                botClient,
+                message.Chat.Id,
+                user,
+                "تمدید قبلی در پنل رد شد و انجام نشد. برای تلاش دوباره، فرایند تمدید را از ابتدا شروع کنید.",
+                cancellationToken);
+            return;
+        }
 
-    /// <summary>
-    /// Reconciles an operation that is already applied, finishing settlement and the single success log exactly once.
-    /// </summary>
-    /// <param name="botClient">Telegram client of the active owned bot.</param>
-    /// <param name="message">Duplicate confirmation message.</param>
-    /// <param name="credUser">Payer profile.</param>
-    /// <param name="user">Bot-scoped renewal state.</param>
-    /// <param name="mainReplyMarkup">Owned-bot main keyboard.</param>
-    /// <param name="service">Resolved service definition.</param>
-    /// <param name="resolved">Resolved purchase containing price and plan.</param>
-    /// <param name="useSiteWallet">Whether the site wallet was selected.</param>
-    /// <param name="operation">Applied operation row.</param>
-    /// <param name="operationTiming">Active operation timer used for audits.</param>
-    /// <param name="cancellationToken">Token that cancels Telegram, users.db, and panel operations.</param>
-    /// <returns>A task that completes after settlement/log reconciliation and the duplicate notification.</returns>
-    /// <remarks>
-    /// No XUI mutation is sent. The operation row is the exactly-once anchor: settlement runs only while its
-    /// settlement status is pending and the success log is emitted only once via the operation flag.
-    /// </remarks>
-    private async Task ReconcileAppliedOwnedRenewalAsync(
-        ITelegramBotClient botClient,
-        Message message,
-        CredUser credUser,
-        User user,
-        ReplyMarkup mainReplyMarkup,
-        XuiV3ServiceDefinition service,
-        XuiV3ResolvedPurchase resolved,
-        bool useSiteWallet,
-        XuiV3RenewalOperation operation,
-        XuiOperationTiming operationTiming,
-        CancellationToken cancellationToken)
-    {
-        // A duplicate executor or crash take-over reaches this reconciliation with the renewal already applied, so the
-        // account is re-proven active before the one-time settlement is allowed to move money.
-        await EnsureRenewedClientEnabledAsync(
-            BuildConfiguredPanelServerInfo(),
-            operation,
-            credUser.TelegramUserId,
-            cancellationToken);
+        // Only the journal's worker collects evidence for unresolved operations. Repeated taps cannot
+        // accelerate backoff or manufacture extra unchanged observations inside the grace period.
+        if (operation.Status != XuiV3RenewalOperationStatuses.Applied)
+        {
+            await SendOwnedRenewTerminalAsync(botClient, message.Chat.Id, user,
+                XuiV3RenewalBlockingNoticeBuilder.Build(operation).Text, cancellationToken);
+            return;
+        }
 
-        var settlement = await SettleOwnedRenewalAsync(
-            operation, credUser, resolved, useSiteWallet, null, operation.TargetEmail, cancellationToken);
+        var settlement = await _renewalSettlement.ExecuteAsync(operation.OperationKey, BotContextAccessor.CurrentBotId,
+            credUser.TelegramUserId, cancellationToken);
         if (settlement.InProgress)
         {
             await SendOwnedRenewTerminalAsync(
@@ -2600,15 +2390,15 @@ public partial class XuiV3BotFlowService
             return;
         }
 
-        if (await _renewalOperationStore.MarkSuccessLogSentAsync(operation, cancellationToken))
+        if (settlement.Receipt is { } debit && await _renewalOperationStore.MarkSuccessLogSentAsync(operation, cancellationToken))
         {
             LogV3Purchase(
                 title: "تمدید اکانت نسخه ۳",
                 credUser: credUser,
-                priceToman: resolved.PriceToman,
-                beforeBalance: settlement.BeforeBalance,
-                afterBalance: settlement.AfterBalance,
-                paymentWalletSource: "کیف پول ربات",
+                priceToman: operation.PriceToman,
+                beforeBalance: debit.BeforeBalance,
+                afterBalance: debit.AfterBalance,
+                paymentWalletSource: debit.Site ? "کیف پول سایت گذرگاه" : "کیف پول ربات",
                 details: new[]
                 {
                     $"نام اکانت `{operation.TargetEmail}`",
@@ -2627,122 +2417,16 @@ public partial class XuiV3BotFlowService
     }
 
     /// <summary>
-    /// Completes financial settlement for an applied owned-bot renewal discovered by durable background recovery.
-    /// </summary>
-    /// <param name="botClient">Telegram client for the operation's originating owned bot.</param>
-    /// <param name="operation">Applied, non-tenant operation containing the immutable payer, price, and target.</param>
-    /// <param name="cancellationToken">Host shutdown token for credentials, ledger, users.db, and notification work.</param>
-    /// <returns>
-    /// <c>true</c> when settlement is already complete or this call completed it; <c>false</c> when payer state is
-    /// unavailable, another executor is settling, or manual financial review is required.
-    /// </returns>
-    /// <remarks>
-    /// This entry point exists outside the Telegram callback state machine so a delayed panel commit can be charged
-    /// after restart. It never re-sends the renewal update; the only panel write it may issue is the idempotent
-    /// post-renewal activation that clears a remaining disable flag through <c>XuiV3RenewalClientActivation</c>. The
-    /// same atomic settlement claim and wallet-ledger idempotency key
-    /// used by callbacks protect the debit. Telegram delivery failure does not undo a completed settlement.
-    /// </remarks>
-    /// <example><code>await flow.SettleRecoveredOwnedRenewalAsync(botClient, operation, stoppingToken)</code></example>
-    public async Task<bool> SettleRecoveredOwnedRenewalAsync(
-        ITelegramBotClient botClient,
-        XuiV3RenewalOperation operation,
-        CancellationToken cancellationToken)
-    {
-        using var recoveryTiming = XuiOperationTiming.Start();
-        if (operation == null ||
-            !string.IsNullOrWhiteSpace(operation.TenantBotOrderId) ||
-            operation.Status != XuiV3RenewalOperationStatuses.Applied)
-        {
-            return false;
-        }
-
-        var credUser = await _credentialsDbContext.GetUserStatusWithId(operation.TelegramUserId);
-        if (credUser == null)
-            return false;
-
-        var resolved = new XuiV3ResolvedPurchase
-        {
-            Service = new XuiV3ServiceDefinition { Key = operation.ServiceKey },
-            TrafficGb = operation.AddedTrafficGb,
-            TrafficBytes = operation.AddedTrafficBytes,
-            DurationDays = operation.AddedDurationDays,
-            PriceToman = operation.PriceToman,
-            IsUnlimited = operation.IsUnlimited
-        };
-        var useSiteWallet = string.Equals(
-            operation.PaymentMethod,
-            "gozargah_site_wallet",
-            StringComparison.OrdinalIgnoreCase);
-        // Crash recovery settles an already-applied renewal, and the crash window can sit between the panel update and
-        // the activation step. Repair and verify the enable state before the one-time settlement, because a settled
-        // operation is never revisited: leaving it disabled here would leave a paid customer switched off for good.
-        await EnsureRenewedClientEnabledAsync(
-            BuildConfiguredPanelServerInfo(),
-            operation,
-            actorTelegramUserId: 0,
-            cancellationToken);
-
-        var settlement = await SettleOwnedRenewalAsync(
-            operation,
-            credUser,
-            resolved,
-            useSiteWallet,
-            siteWalletEligibility: null,
-            operation.TargetEmail,
-            cancellationToken);
-        if (settlement.InProgress || settlement.ManualReview)
-            return false;
-
-        if (await _renewalOperationStore.MarkSuccessLogSentAsync(operation, cancellationToken))
-        {
-            LogV3Purchase(
-                title: "تمدید اکانت نسخه ۳ (بازیابی خودکار)",
-                credUser: credUser,
-                priceToman: operation.PriceToman,
-                beforeBalance: settlement.BeforeBalance,
-                afterBalance: settlement.AfterBalance,
-                paymentWalletSource: useSiteWallet ? "کیف پول انتخاب‌شده در عملیات اصلی" : "کیف پول ربات",
-                details: new[]
-                {
-                    $"نام اکانت `{operation.TargetEmail}`",
-                    $"حجم اضافه `{operation.AddedTrafficGb} GB`",
-                    $"زمان اضافه `{(operation.AddedDurationDays <= 0 ? "نامحدود" : $"{operation.AddedDurationDays} روز")}`"
-                },
-                timing: recoveryTiming.Snapshot());
-        }
-
-        try
-        {
-            await botClient.SendMessage(
-                operation.TelegramUserId,
-                "✅ نتیجه تمدید بررسی شد؛ تمدید در پنل اعمال شده بود و تسویه آن با موفقیت تکمیل شد.",
-                cancellationToken: cancellationToken);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(
-                ex,
-                "Recovered renewal was settled but its customer notification failed. renewalOperationId={RenewalOperationId}",
-                operation.OperationId);
-        }
-
-        return true;
-    }
-
-    /// <summary>
     /// Runs the shared post-renewal activation step for one owned-bot renewal so a renewed account is never left
     /// disabled in the panel that already holds the new expiry and quota.
     /// </summary>
     /// <param name="serverInfo">Configured XUI v3 panel descriptor used for the renewal that just applied.</param>
     /// <param name="operation">
-    /// Durable renewal operation whose immutable target email identifies the panel client and whose status is the
-    /// authoritative "the panel accepted this renewal" signal. A non-applied operation makes the step a no-op so a
-    /// rejected renewal can never switch an account on.
+    /// Durable operation whose pinned email, UUID, quota and expiry must still match the foreground write.
+    /// A non-applied operation makes the step a no-op.
     /// </param>
     /// <param name="actorTelegramUserId">
-    /// Numeric Telegram id of the renewing customer, or <c>0</c> for a background recovery path. It is recorded for
-    /// audit only and never replaces the account owner.
+    /// Numeric Telegram id of the renewing customer, for foreground audit only. It never replaces the owner.
     /// </param>
     /// <param name="cancellationToken">Token that cancels the panel reads and the enable update.</param>
     /// <returns>
@@ -2753,7 +2437,7 @@ public partial class XuiV3BotFlowService
     /// <remarks>
     /// Ownership is preserved rather than invented: the underlying enable update keeps whatever owner and metadata the
     /// panel client already carries, so paying for a renewal cannot transfer the account to the payer. The step is
-    /// idempotent, so a duplicate renewal confirmation or a crash take-over re-runs it without issuing a second enable.
+    /// restricted to the directly acknowledged foreground path. Duplicate confirmations and recovery skip it.
     /// </remarks>
     private Task<XuiV3RenewalActivationResult> EnsureRenewedClientEnabledAsync(
         ServerInfo serverInfo,
@@ -2765,13 +2449,16 @@ public partial class XuiV3BotFlowService
                 serverInfo,
                 _configuration,
                 operation.TargetEmail,
+                operation.TargetUuid,
+                operation.TargetTotalBytes,
+                operation.TargetExpiryTime,
                 RenewalApplied: string.Equals(
                     operation.Status,
                     XuiV3RenewalOperationStatuses.Applied,
                     StringComparison.Ordinal),
                 RenewalKind: "user-renew",
                 ActorTelegramUserId: actorTelegramUserId,
-                Logger: _logger));
+                Logger: _logger), cancellationToken);
 
     /// <summary>
     /// Runs the post-apply renewal flow exactly once: traffic reset, volume cycle, guarded settlement, success
@@ -2789,15 +2476,14 @@ public partial class XuiV3BotFlowService
     /// <param name="client">Fresh panel client whose fields mirror the applied payload.</param>
     /// <param name="renewal">Renewal calculation used for reset and display values.</param>
     /// <param name="payload">Absolute replacement payload that was applied to the panel.</param>
-    /// <param name="siteWalletEligibility">
-    /// Optional preview eligibility retained for call-site compatibility; settlement checks the durable receipt first and reads fresh eligibility.
-    /// </param>
     /// <param name="operationTiming">Active operation timer used for audits.</param>
     /// <param name="cancellationToken">Token that cancels Telegram, users.db, ledger, and panel operations.</param>
     /// <returns>A task that completes after the applied renewal is settled, logged, and notified.</returns>
     /// <remarks>
-    /// This method is invoked only by the executor that atomically transitioned the operation to applied, so the
-    /// traffic reset, wallet settlement, and central log run once even when duplicates arrive concurrently.
+    /// Only the directly acknowledged foreground writer reaches this reset path. The separate financial claim
+    /// and immutable receipt allow another executor to finish the ledger if the original executor is interrupted.
+    /// Receipt and success log share one durable send guard with recovery. A third-party payer never receives
+    /// the owner's comment or subscription URL and cannot mirror the account into a different site profile.
     /// Optional website mirroring persists a local outbox draft only; owner lookup and remote send run in the existing
     /// sync worker. Receipt-backed website-wallet settlement remains synchronous and is not moved to that outbox.
     /// </remarks>
@@ -2806,7 +2492,7 @@ public partial class XuiV3BotFlowService
     /// <code>
     /// // Only the executor that won the durable Applied transition enters this completion path.
     /// await CompleteAppliedOwnedRenewalAsync(botClient, message, credUser, user, mainReplyMarkup, service,
-    ///     resolved, useSiteWallet, renewalOperation, client, renewal, payload, siteWalletEligibility,
+    ///     resolved, useSiteWallet, renewalOperation, client, renewal, payload,
     ///     operationTiming, cancellationToken);
     /// </code>
     /// </example>
@@ -2823,17 +2509,15 @@ public partial class XuiV3BotFlowService
         XuiV3Client client,
         XuiV3RenewalCalculation renewal,
         XuiV3ClientPayload payload,
-        GozargahSiteWalletEligibility siteWalletEligibility,
         XuiOperationTiming operationTiming,
         CancellationToken cancellationToken)
     {
         var serverInfo = BuildConfiguredPanelServerInfo();
 
-        var trafficResetApplied = await ResetRenewedTrafficIfNeededAsync(serverInfo, client.Email, renewal, cancellationToken);
+        var trafficResetApplied = await RenewalFollowUp.ResetAsync(
+            serverInfo, _configuration, renewal, _logger, cancellationToken);
 
-        // The reset above is the last panel write of this renewal, so the activation step now proves the state the
-        // customer will actually connect with. It runs before settlement so a renewed, paid account is never left
-        // disabled while the money moves; an unproven result is an operator warning, never a renewal failure.
+        // Only a verified foreground write can repair the enable flag; it never decides how much to debit.
         var clientActivation = await EnsureRenewedClientEnabledAsync(
             serverInfo,
             renewalOperation,
@@ -2849,21 +2533,8 @@ public partial class XuiV3BotFlowService
             trafficResetApplied,
             cancellationToken);
 
-        // Settlement is guarded by the operation row: only the executor that applied the renewal may debit the
-        // wallet, and a stale settlement claim is parked for manual review so a wallet is never debited twice.
-        var settlement = await SettleOwnedRenewalAsync(
-            renewalOperation,
-            credUser,
-            resolved,
-            useSiteWallet,
-            siteWalletEligibility,
-            client.Email,
-            cancellationToken);
-        var beforeBalance = settlement.BeforeBalance;
-        var afterBalance = settlement.AfterBalance;
-        var siteWalletDebitResult = settlement.SiteWalletDebitResult;
-        var siteWalletFallbackToBot = settlement.SiteWalletFallbackToBot;
-        var siteWalletFallbackReason = settlement.SiteWalletFallbackReason;
+        var settlement = await _renewalSettlement.ExecuteAsync(renewalOperation.OperationKey,
+            BotContextAccessor.CurrentBotId, credUser.TelegramUserId, cancellationToken);
 
         if (settlement.InProgress)
         {
@@ -2887,8 +2558,24 @@ public partial class XuiV3BotFlowService
             return;
         }
 
+        if (settlement.Receipt is not { } receipt)
+        {
+            await SendOwnedRenewTerminalAsync(botClient, message.Chat.Id, user,
+                "تمدید این اکانت قبلاً با موفقیت انجام شده است. برای تمدید مجدد، فرایند تمدید را از ابتدا شروع کنید.",
+                cancellationToken);
+            return;
+        }
+
+        var beforeBalance = receipt.BeforeBalance;
+        var afterBalance = receipt.AfterBalance;
+        var siteWalletDebitResult = receipt.Site ? GozargahSiteWalletDebitResult.Applied(beforeBalance, afterBalance) : null;
+        var siteWalletFallbackToBot = useSiteWallet && !receipt.Site;
+        var siteWalletFallbackReason = siteWalletFallbackToBot ? "site-wallet-ineligible-before-dispatch" : null;
+        if (!receipt.Site)
+            credUser.AccountBalance = afterBalance;
         await _state.ClearUserStatus(user);
 
+        var ownsAccount = ClientBelongsToUser(client, credUser.TelegramUserId);
         client.TotalGB = payload.TotalGB;
         client.ExpiryTime = payload.ExpiryTime;
         client.Comment = payload.Comment;
@@ -2902,23 +2589,7 @@ public partial class XuiV3BotFlowService
             traffic.Down = 0;
         }
 
-        await botClient.SendMessage(
-            chatId: message.Chat.Id,
-            text: "✅ تمدید با موفقیت انجام شد.\n\n" +
-                  BuildSelectedWalletBalanceText(
-                      useSiteWallet,
-                      beforeBalance,
-                      resolved.PriceToman,
-                      afterBalance,
-                      siteWalletDebitResult,
-                      siteWalletFallbackToBot) +
-                  "\n\n" +
-                  BuildV3ClientInfo(client, serverInfo, credUser.IsColleague),
-            parseMode: ParseMode.Html,
-            replyMarkup: mainReplyMarkup,
-            cancellationToken: cancellationToken);
-        // Exactly one central Telegram success log per renewal operation, even when a crash take-over resolves the
-        // operation later. If the logger itself fails, the renewal correctness is unaffected.
+        // Recovery and foreground compete for a single receipt/log. A Telegram failure never reopens the debit.
         if (await _renewalOperationStore.MarkSuccessLogSentAsync(renewalOperation, cancellationToken))
         {
             LogV3Purchase(
@@ -2943,10 +2614,33 @@ public partial class XuiV3BotFlowService
                     $"زمان اضافه `{(resolved.DurationDays <= 0 ? "نامحدود" : $"{resolved.DurationDays} روز")}`",
                     $"روش کسر `{(siteWalletDebitResult?.Success == true ? "کیف پول سایت گذرگاه" : siteWalletFallbackToBot ? "کیف پول ربات - جایگزین خطای سایت" : "کیف پول ربات")}`",
                     $"ریست مصرف `{(renewal.ShouldResetTraffic ? (trafficResetApplied ? "انجام شد" : "ناموفق") : "نیاز نبود")}`",
-                    $"سابلینک `{ApiServicev3.BuildSubscriptionLink(serverInfo, client.SubId ?? client.Email)}`",
-                    $"کامنت `{client.Comment}`"
                 },
                 timing: operationTiming.Snapshot());
+            try
+            {
+                await botClient.SendMessage(
+                    chatId: message.Chat.Id,
+                    text: "✅ تمدید با موفقیت انجام شد.\n\n" +
+                          BuildSelectedWalletBalanceText(
+                              useSiteWallet,
+                              beforeBalance,
+                              resolved.PriceToman,
+                              afterBalance,
+                              siteWalletDebitResult,
+                              siteWalletFallbackToBot) +
+                          "\n\n" +
+                          RenewalDelivery.OwnedDetails(ownsAccount && message.Chat.Id == credUser.TelegramUserId,
+                              client.Email, () => BuildV3ClientInfo(client, serverInfo, credUser.IsColleague)),
+                    parseMode: ParseMode.Html,
+                    replyMarkup: mainReplyMarkup,
+                    cancellationToken: cancellationToken);
+            }
+            catch (Exception failure) when (!cancellationToken.IsCancellationRequested)
+            {
+                // The financial receipt is final. Preserve the activity log and authorized mirror independently.
+                _logger.LogWarning("Settled renewal message not confirmed. OperationId={OperationId}, ErrorType={ErrorType}",
+                    renewalOperation.OperationId, failure.GetType().Name);
+            }
         }
 
         var renewTiming = operationTiming.Snapshot();
@@ -2984,15 +2678,14 @@ public partial class XuiV3BotFlowService
                 ["totalGbAfterRenew"] = client.TotalGB.ConvertBytesToGB(),
                 ["usedGb"] = GetUsedBytes(client).ConvertBytesToGB(),
                 ["expiryShamsi"] = FormatExpiry(client.ExpiryTime),
-                ["subLink"] = ApiServicev3.BuildSubscriptionLink(serverInfo, client.SubId ?? client.Email),
-                ["panelUrl"] = serverInfo.Url,
-                ["rootPath"] = serverInfo.RootPath,
                 ["panelApiElapsedMs"] = (long)renewTiming.PanelApiElapsed.TotalMilliseconds,
                 ["totalElapsedMs"] = (long)renewTiming.TotalElapsed.TotalMilliseconds
             },
             cancellationToken);
 
-        // Optional mirroring must not wait for website ownership lookup after the renewal has already settled.
+        // A renewal payment does not transfer this account to the payer's website profile.
+        if (!ownsAccount)
+            return;
         await QueueGozargahSyncBestEffortAsync(
             "renew",
             () => _gozargahSiteSyncService.QueueUpdateAsync(
@@ -3004,319 +2697,6 @@ public partial class XuiV3BotFlowService
                 ResolveGozargahTenantBotId(),
                 cancellationToken: cancellationToken,
                 deferSend: true));
-    }
-
-    /// <summary>
-    /// Rebuilds a display-only renewal calculation from a stored operation after a crash take-over.
-    /// </summary>
-    /// <param name="operation">Operation whose stored target values feed the reconstruction.</param>
-    /// <returns>A detached renewal calculation used by reset and display code; it is never sent to XUI again.</returns>
-    private static XuiV3RenewalCalculation RebuildRenewalForOperation(XuiV3RenewalOperation operation)
-    {
-        return new XuiV3RenewalCalculation
-        {
-            Payload = RebuildPayloadForOperation(operation),
-            IsUnlimited = operation.IsUnlimited,
-            ShouldResetTraffic = operation.ShouldResetTraffic,
-            CurrentTotalBytes = operation.ExpectedTotalBytesBefore,
-            CurrentExpiryTime = operation.ExpectedExpiryTimeBefore,
-            RenewedTrafficGb = operation.AddedTrafficGb,
-            RenewedTrafficBytes = operation.AddedTrafficBytes,
-            TotalBytesAfterRenew = operation.TargetTotalBytes,
-            UpdatedExpiryTime = operation.TargetExpiryTime,
-            AddedDurationDays = operation.AddedDurationDays,
-            FinalDurationDays = operation.AddedDurationDays,
-            TargetAvailableTrafficGb = operation.AddedTrafficGb,
-            TargetAvailableTrafficBytes = operation.AddedTrafficBytes
-        };
-    }
-
-    /// <summary>
-    /// Deserializes the exact mutation payload persisted before the original renewal attempt.
-    /// </summary>
-    /// <param name="operation">Operation whose stored payload JSON is loaded.</param>
-    /// <returns>The exact payload, or <c>null</c> when it is missing or corrupt.</returns>
-    private static XuiV3ClientPayload RebuildPayloadForOperation(XuiV3RenewalOperation operation)
-    {
-        if (string.IsNullOrWhiteSpace(operation.MutationPayloadJson))
-            return null;
-
-        try
-        {
-            return JsonConvert.DeserializeObject<XuiV3ClientPayload>(operation.MutationPayloadJson);
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    /// <summary>
-    /// Builds a minimal client view from the stored payload for success-message rendering after a take-over.
-    /// </summary>
-    /// <param name="payload">Stored absolute payload that was applied to the panel.</param>
-    /// <returns>A detached client mirroring the payload fields; counters are unknown and treated as zero.</returns>
-    private static XuiV3Client BuildMirroredClientForPayload(XuiV3ClientPayload payload)
-    {
-        return new XuiV3Client
-        {
-            Email = payload.Email,
-            SubId = payload.SubId,
-            TotalGB = payload.TotalGB,
-            ExpiryTime = payload.ExpiryTime,
-            Comment = payload.Comment,
-            Enable = payload.Enable,
-            TgId = payload.TgId,
-            Uuid = payload.Uuid,
-            Traffic = new XuiV3ClientTraffic { Email = payload.Email, TotalGB = payload.TotalGB, ExpiryTime = payload.ExpiryTime, Enable = payload.Enable }
-        };
-    }
-
-    /// <summary>
-    /// Bounds a panel rejection message for storage on the renewal operation row.
-    /// </summary>
-    /// <param name="panelMessage">Raw panel message that must not contain secrets beyond a bounded length.</param>
-    /// <returns>A bounded sanitized message safe for the private diagnostics column.</returns>
-    private static string SanitizeRenewalFailure(string panelMessage)
-    {
-        var value = string.IsNullOrWhiteSpace(panelMessage)
-            ? "panel rejected the renewal"
-            : panelMessage.Trim();
-        return value.Length <= 500 ? value : value[..500];
-    }
-
-    /// <summary>
-    /// Settlement outcome of one guarded renewal payment.
-    /// </summary>
-    private sealed class OwnedRenewalSettlementResult
-    {
-        /// <summary>Settlement was already completed by a previous executor; nothing was debited again.</summary>
-        public bool AlreadySettled { get; set; }
-
-        /// <summary>Another executor is currently settling; this executor must not debit.</summary>
-        public bool InProgress { get; set; }
-
-        /// <summary>The previous settlement executor crashed; the operation is parked for manual review.</summary>
-        public bool ManualReview { get; set; }
-
-        /// <summary>Wallet balance in toman immediately before the debit.</summary>
-        public long BeforeBalance { get; set; }
-
-        /// <summary>Wallet balance in toman immediately after the debit.</summary>
-        public long AfterBalance { get; set; }
-
-        /// <summary>Gozargah site wallet debit result when the site wallet was selected.</summary>
-        public GozargahSiteWalletDebitResult SiteWalletDebitResult { get; set; }
-
-        /// <summary>Whether the bot wallet compensated a failed site-wallet debit.</summary>
-        public bool SiteWalletFallbackToBot { get; set; }
-
-        /// <summary>Reason for the bot-wallet fallback, kept for audit.</summary>
-        public string SiteWalletFallbackReason { get; set; }
-    }
-
-    /// <summary>
-    /// Settles a completed renewal exactly once under the operation's settlement claim.
-    /// </summary>
-    /// <param name="renewalOperation">Applied renewal operation whose settlement status guards the debit.</param>
-    /// <param name="credUser">Payer whose bot wallet may be debited (or compensated after a site-wallet failure).</param>
-    /// <param name="resolved">Resolved purchase containing the exact price in toman.</param>
-    /// <param name="useSiteWallet">Whether the Gozargah site wallet was selected.</param>
-    /// <param name="siteWalletEligibility">
-    /// Optional preview eligibility retained for compatibility; settlement reads its durable receipt before a fresh eligibility check.
-    /// </param>
-    /// <param name="clientEmail">XUI client email used as the ledger reference.</param>
-    /// <param name="cancellationToken">Token that cancels the wallet, ledger, and users.db operations.</param>
-    /// <returns>
-    /// The settlement outcome. <see cref="OwnedRenewalSettlementResult.AlreadySettled"/>, InProgress, and ManualReview
-    /// indicate that this executor must not debit; otherwise the wallet was debited and the ledger written once.
-    /// </returns>
-    /// <remarks>
-    /// The settlement claim (<c>pending -> settling</c>) is atomic, and a stale claim is parked in manual review
-    /// instead of being resumed, so the wallet is never debited twice for one renewal operation. The bot-wallet
-    /// financial receipt is keyed by the renewal operation, not the reusable account email. Website admission is shared by owner
-    /// with tenant stores. Unknown debit outcomes remain operation-level review and never authorize local-wallet compensation.
-    /// </remarks>
-    /// <exception cref="SiteWalletDebitUncertainException">The website request may have succeeded; reconcile its persisted receipt before settlement.</exception>
-    private async Task<OwnedRenewalSettlementResult> SettleOwnedRenewalAsync(
-        XuiV3RenewalOperation renewalOperation,
-        CredUser credUser,
-        XuiV3ResolvedPurchase resolved,
-        bool useSiteWallet,
-        GozargahSiteWalletEligibility siteWalletEligibility,
-        string clientEmail,
-        CancellationToken cancellationToken)
-    {
-        if (renewalOperation.SettlementStatus == XuiV3RenewalSettlementStatuses.Settled)
-        {
-            var current = await _credentialsDbContext.GetAccountBalance(credUser.TelegramUserId);
-            return new OwnedRenewalSettlementResult { AlreadySettled = true, BeforeBalance = current, AfterBalance = current };
-        }
-
-        if (!await _renewalOperationStore.TryClaimSettlementAsync(renewalOperation, cancellationToken))
-        {
-            var state = await _renewalOperationStore.ResolveSettlementStateAsync(renewalOperation, cancellationToken);
-            if (state == XuiV3RenewalSettlementStatuses.Settled)
-            {
-                var current = await _credentialsDbContext.GetAccountBalance(credUser.TelegramUserId);
-                return new OwnedRenewalSettlementResult { AlreadySettled = true, BeforeBalance = current, AfterBalance = current };
-            }
-
-            if (state == XuiV3RenewalSettlementStatuses.ManualReview)
-                return new OwnedRenewalSettlementResult { ManualReview = true };
-
-            return new OwnedRenewalSettlementResult { InProgress = true };
-        }
-
-        var beforeBalance = await _credentialsDbContext.GetAccountBalance(credUser.TelegramUserId);
-        var afterBalance = beforeBalance;
-        GozargahSiteWalletDebitResult siteWalletDebitResult = null;
-        var siteWalletFallbackToBot = false;
-        string siteWalletFallbackReason = null;
-
-        if (useSiteWallet)
-        {
-            // Read the durable receipt before current eligibility: restart may follow an already applied debit.
-            // An uncertain or conflicting receipt propagates to operation recovery and never permits compensation.
-            var debitResult = await _gozargahSiteSyncService.DeductSiteWalletAfterPanelSuccessAsync(
-                credUser.TelegramUserId, resolved.PriceToman, "xui-v3-client", renewalOperation.OperationId,
-                $"XuiV3 renewal via Gozargah site wallet: {clientEmail}", cancellationToken);
-
-            siteWalletDebitResult = debitResult;
-            if (!debitResult.Success)
-            {
-                // The panel renewal already succeeded. Apply a compensating local debit even when the bot-wallet
-                // balance is insufficient so this external failure cannot turn the renewal into a free operation.
-                siteWalletFallbackToBot = true;
-                siteWalletFallbackReason = debitResult.ErrorMessage;
-                afterBalance = await DebitBotWalletExactlyOnceAsync(
-                    renewalOperation,
-                    credUser,
-                    resolved.PriceToman,
-                    beforeBalance,
-                    clientEmail,
-                    provider: "gozargah_site_wallet_fallback_bot_wallet",
-                    description: $"XuiV3 renewal bot-wallet fallback after Gozargah site debit failure: {clientEmail}",
-                    cancellationToken: CancellationToken.None);
-
-                await _activityLog.LogWarningAsync(
-                    "gozargah_site_wallet_debit_failed_after_renew",
-                    credUser,
-                    false,
-                    new Dictionary<string, object>
-                    {
-                        ["renewalOperationId"] = renewalOperation.OperationId,
-                        ["accountEmail"] = clientEmail,
-                        ["priceToman"] = resolved.PriceToman,
-                        ["error"] = debitResult.ErrorMessage ?? string.Empty,
-                        ["fallbackWallet"] = "bot_wallet",
-                        ["botBalanceBeforeToman"] = beforeBalance,
-                        ["botBalanceAfterToman"] = afterBalance
-                    },
-                    CancellationToken.None);
-            }
-        }
-        else
-        {
-            afterBalance = await DebitBotWalletExactlyOnceAsync(
-                renewalOperation,
-                credUser,
-                resolved.PriceToman,
-                beforeBalance,
-                clientEmail,
-                provider: "wallet",
-                description: $"XuiV3 renewal {clientEmail}",
-                cancellationToken);
-        }
-
-        await _renewalOperationStore.MarkSettledAsync(renewalOperation, cancellationToken);
-        return new OwnedRenewalSettlementResult
-        {
-            BeforeBalance = beforeBalance,
-            AfterBalance = afterBalance,
-            SiteWalletDebitResult = siteWalletDebitResult,
-            SiteWalletFallbackToBot = siteWalletFallbackToBot,
-            SiteWalletFallbackReason = siteWalletFallbackReason
-        };
-    }
-
-    /// <summary>
-    /// Debits the bot wallet exactly once for a renewal using an atomic durable wallet receipt.
-    /// </summary>
-    /// <param name="renewalOperation">Renewal operation whose operation id keys the ledger idempotency.</param>
-    /// <param name="credUser">Payer whose bot wallet is debited; negative balances are allowed by business rules.</param>
-    /// <param name="amountToman">Positive debit amount in Iranian toman.</param>
-    /// <param name="beforeBalance">Legacy caller's display snapshot in toman; deliberately ignored because only the committed receipt proves the balance.</param>
-    /// <param name="clientEmail">XUI client email used as the ledger reference.</param>
-    /// <param name="provider">Ledger provider such as <c>wallet</c> or the site-wallet fallback key.</param>
-    /// <param name="description">Human-readable ledger description.</param>
-    /// <param name="cancellationToken">Token that cancels the users.db ledger operations.</param>
-    /// <returns>The persisted wallet balance after the single debit.</returns>
-    /// <remarks>
-    /// The credentials.db receipt and balance commit together before the users.db ledger is appended. Retries
-    /// recover the original receipt even if other bots changed this wallet afterward. A historical ledger without
-    /// a receipt requires manual review; current balance comparisons never authorize a second debit.
-    /// </remarks>
-    private async Task<long> DebitBotWalletExactlyOnceAsync(
-        XuiV3RenewalOperation renewalOperation,
-        CredUser credUser,
-        long amountToman,
-        long beforeBalance,
-        string clientEmail,
-        string provider,
-        string description,
-        CancellationToken cancellationToken)
-    {
-        var key = XuiV3RenewalOperationStore.BuildSettlementLedgerKey(renewalOperation);
-        var receipt = await _credentialsDbContext.GetWalletOperationAsync(key, cancellationToken);
-        var ledgerKey = XuiV3RenewalOperationStore.BuildSettlementLedgerKey(renewalOperation);
-        if (receipt == null && await _walletLedgerService.GetByKeyAsync(ledgerKey, cancellationToken) != null)
-            throw new InvalidOperationException("Historical renewal debit requires manual review; no durable wallet receipt exists.");
-        receipt ??= await _credentialsDbContext.MutateWalletAsync(credUser.TelegramUserId, -amountToman, key, cancellationToken);
-        if (receipt == null) throw new InvalidOperationException("Renewal wallet owner does not exist.");
-        credUser.AccountBalance = receipt.AfterBalance;
-        await _walletLedgerService.RecordAsync(credUser.TelegramUserId, WalletLedgerDirections.Debit,
-            amountToman, receipt.BeforeBalance, receipt.AfterBalance, WalletLedgerReasons.AccountRenew,
-            provider: provider, referenceType: "xui-v3-client", referenceId: clientEmail,
-            description: description, idempotencyKey: ledgerKey, cancellationToken: cancellationToken);
-        return receipt.AfterBalance;
-    }
-
-    /// <summary>
-    /// Resets panel traffic counters only when the central renewal policy marks the previous cycle expired.
-    /// </summary>
-    /// <param name="serverInfo">Configured XUI v3 panel descriptor used for the authenticated reset calls.</param>
-    /// <param name="email">Exact account email used only as the panel API target; it is never written to diagnostics.</param>
-    /// <param name="renewal">Calculated renewal whose reset flag controls whether any panel call is made.</param>
-    /// <param name="cancellationToken">Token that cancels primary and fallback panel calls.</param>
-    /// <returns>
-    /// <c>true</c> when reset was required and either reset endpoint succeeded; <c>false</c> when no reset was required
-    /// or both safe attempts failed.
-    /// </returns>
-    /// <remarks>
-    /// The fallback writes zero counters. Raw panel responses and identifier-bearing request details are deliberately
-    /// omitted from logs; callers use the boolean only for reminder-cycle reconciliation.
-    /// </remarks>
-    private async Task<bool> ResetRenewedTrafficIfNeededAsync(
-        ServerInfo serverInfo,
-        string email,
-        XuiV3RenewalCalculation renewal,
-        CancellationToken cancellationToken)
-    {
-        if (renewal?.ShouldResetTraffic != true)
-            return false;
-
-        var resetResponse = await ApiServicev3.ResetClientTrafficAsync(serverInfo, _configuration, email, cancellationToken);
-        if (resetResponse.Success)
-            return true;
-
-        Console.WriteLine("[XUIv3] renew traffic reset failed; trying updateTraffic fallback.");
-        var fallbackResponse = await ApiServicev3.UpdateClientTrafficAsync(serverInfo, _configuration, email, 0, 0, cancellationToken);
-        if (fallbackResponse.Success)
-            return true;
-
-        Console.WriteLine("[XUIv3] renew traffic reset fallback failed.");
-        return false;
     }
 
     /// <summary>
@@ -3427,11 +2807,15 @@ public partial class XuiV3BotFlowService
     /// or confirmation text is consumed. Invalid state is lazily reset in the current bot only and the triggering text
     /// is not saved as an order value. A valid comment preview resolves pricing once and reuses that snapshot for the
     /// summary, total amount, and site-wallet eligibility; confirmation resolves the live catalog again before effects.
+    /// New owned previews persist a fresh bot/user-scoped quote binding before the Telegram send. Older previews
+    /// cannot authorize a different price, quota or quantity, even after a restart.
     /// Restored and typed selections also require live sale permission; denial retains state so reopening can resume.
     /// </remarks>
     /// <exception cref="OperationCanceledException">
     /// Propagated when <paramref name="cancellationToken"/> is cancelled during Telegram, database, or payment-precheck work.
     /// </exception>
+    /// <exception cref="OverflowException">The requested purchase total exceeds signed 64-bit toman during preview.</exception>
+    /// <example><code>var handled = await flow.TryHandlePurchaseTextAsync(bot, message, buyer, state, menu, token);</code></example>
     public async Task<bool> TryHandlePurchaseTextAsync(
         ITelegramBotClient botClient,
         Message message,
@@ -3588,7 +2972,7 @@ public partial class XuiV3BotFlowService
             selection.ServiceKey = service.Key;
             selection.AccountCount = XuiV3PurchaseService.NormalizeAccountCount(user.PendingAccountCount);
             var resolved = _purchaseService.ResolveOwnedPurchase(selection, credUser.IsColleague);
-            var totalPrice = resolved.PriceToman * selection.AccountCount;
+            var totalPrice = PricePolicy.ForAccounts(resolved.PriceToman, selection.AccountCount);
             var canUseSiteWallet = await CanUseGozargahSiteWalletAsync(
                 credUser.TelegramUserId,
                 totalPrice,
@@ -3601,11 +2985,13 @@ public partial class XuiV3BotFlowService
             selection.UserComment = userComment;
             _sessionStore.Set(credUser.TelegramUserId, selection);
 
+            var quoteId = OwnedPurchaseExecution.Quote(resolved, selection, credUser.IsColleague).Issue();
             await _state.SaveUserStatus(new User
             {
                 Id = message.From.Id,
                 Flow = PurchaseFlowName,
                 LastStep = PurchaseStepConfirm,
+                PurchaseSessionId = quoteId,
                 PendingUserComment = userComment
             });
 
@@ -3613,7 +2999,7 @@ public partial class XuiV3BotFlowService
                 chatId: message.Chat.Id,
                 text: _purchaseService.BuildSummaryText(selection, resolved),
                 parseMode: ParseMode.Html,
-                replyMarkup: BuildPurchaseConfirmKeyboard(selection, canUseSiteWallet),
+                replyMarkup: BuildPurchaseConfirmKeyboard(selection, quoteId, canUseSiteWallet),
                 cancellationToken: cancellationToken);
             return true;
         }
@@ -4041,7 +3427,7 @@ public partial class XuiV3BotFlowService
     /// <param name="cancellationToken">Token that cancels Telegram, database, and XUI work.</param>
     /// <returns><c>true</c> when the callback belongs to the XUI flow; otherwise <c>false</c>.</returns>
     /// <remarks>
-    /// Link-change callbacks carry only a durable operation key. Duplicate confirmations can display persisted state
+    /// Link-change confirmation binds the durable operation key to the account. Duplicates may display persisted state
     /// but cannot replay a panel mutation because users.db owns the atomic confirmation transition. Owned purchase
     /// confirmations with insufficient bot-wallet balance expose a separate callback handled by TelegramBotService;
     /// it is deliberately not parsed here because it abandons the XUI selection and starts wallet charging. Purchase
@@ -4057,7 +3443,7 @@ public partial class XuiV3BotFlowService
     /// and sends the applicable main menu after the safe error, while the exact durable operation remains recoverable.
     /// Service, traffic, duration, unlimited-plan, account-count, and back callbacks replace durable transient state
     /// explicitly, so values cleared in memory cannot survive through partial-update null semantics.
-    /// The read-only <c>acfg</c> route carries only a numeric client id; it reloads panel data and verifies Telegram
+    /// The read-only <c>acfg</c> route carries a client id and proof; it reloads panel data and verifies Telegram
     /// ownership before any SubId or configuration URL is requested, then sends the result in a separate message/file.
     /// The external <c>auren</c> route additionally requires current bot-scoped direct-search state matching the same
     /// client. TenantBotService intercepts all renewal callback variants before this owned-wallet dispatcher.
@@ -4068,7 +3454,10 @@ public partial class XuiV3BotFlowService
     /// after closure, while new and merely Reserved work is rejected before provisioning.
     /// Successful creates enqueue their website mirror locally with deferred send; website outages cannot delay
     /// customer account delivery or make a completed creation depend on a remote ownership lookup.
+    /// Confirmation checks the persisted preview and pinning of a single route. A started order resumes from
+    /// creation, wallet and delivery proofs without recomputing prices or reissuing mutations.
     /// Each newly purchased account's QR or text message includes a connection guide action, with no release lookup during settlement or delivery.
+    /// Management routes require a signed selection and live owner check; renewal-only routes cannot mint account buttons.
     /// </remarks>
     /// <exception cref="OperationCanceledException">
     /// Propagated when <paramref name="cancellationToken"/> is cancelled during Telegram, database, or panel work.
@@ -4145,16 +3534,10 @@ public partial class XuiV3BotFlowService
             return true;
         }
 
-        if (callback.Action == "asv")
+        if (callback.Action is "aview" or "asv" or "acfg" or "ach" or "asch" or "acom" or "ascom" or
+            "adelask" or "asdelask" or "adel" or "asdel" or "acct" or "asacct")
         {
-            await HandleAccountSearchViewCallbackAsync(
-                botClient,
-                chatId,
-                messageId,
-                credUser,
-                callback.ClientId,
-                callback.Page ?? 0,
-                cancellationToken);
+            await DispatchAccountActionAsync(botClient, callbackQuery, callback, credUser, cancellationToken);
             return true;
         }
 
@@ -4194,46 +3577,6 @@ public partial class XuiV3BotFlowService
             return true;
         }
 
-        if (callback.Action == "asdelask")
-        {
-            await HandleAccountSearchDeleteAskCallbackAsync(
-                botClient,
-                chatId,
-                messageId,
-                credUser,
-                callback.ClientId,
-                callback.Page ?? 0,
-                cancellationToken);
-            return true;
-        }
-
-        if (callback.Action == "asdel")
-        {
-            await HandleAccountSearchDeleteConfirmCallbackAsync(
-                botClient,
-                chatId,
-                messageId,
-                credUser,
-                callback.ClientId,
-                callback.Page ?? 0,
-                cancellationToken);
-            return true;
-        }
-
-        if (callback.Action == "asacct")
-        {
-            await HandleAccountSearchStateCallbackAsync(
-                botClient,
-                chatId,
-                messageId,
-                credUser,
-                callback.ClientId,
-                callback.Page ?? 0,
-                string.Equals(callback.AccountOperation, "en", StringComparison.OrdinalIgnoreCase),
-                cancellationToken);
-            return true;
-        }
-
         if (callback.Action == "rgo")
         {
             if (!await EnsurePhoneVerifiedAsync(botClient, chatId, credUser, cancellationToken))
@@ -4250,6 +3593,14 @@ public partial class XuiV3BotFlowService
             return true;
         }
 
+        if (callback.Action is "chok" or "chcancel" or "chstatus")
+        {
+            if (callbackQuery.From?.Id != credUser.TelegramUserId || chatId != credUser.TelegramUserId ||
+                !Guid.TryParseExact(callback.OperationKey, "N", out _) ||
+                (callback.Action != "chok" && callbackQuery.Data != $"x3:{callback.Action}:{callback.OperationKey}"))
+                return true;
+        }
+
         if (callback.Action == "chok")
         {
             await HandleAccountChangeLinkConfirmCallbackAsync(
@@ -4258,6 +3609,7 @@ public partial class XuiV3BotFlowService
                 messageId,
                 credUser,
                 callback.OperationKey,
+                callbackQuery.Data,
                 cancellationToken);
             return true;
         }
@@ -4286,59 +3638,6 @@ public partial class XuiV3BotFlowService
             return true;
         }
 
-        if (callback.Action == "asch")
-        {
-            await HandleAccountChangeLinkCallbackAsync(
-                botClient,
-                chatId,
-                messageId,
-                credUser,
-                callback.ClientId,
-                callback.Page ?? 0,
-                true,
-                cancellationToken);
-            return true;
-        }
-
-        if (callback.Action == "ascom")
-        {
-            await HandleAccountCommentStartCallbackAsync(
-                botClient,
-                chatId,
-                messageId,
-                credUser,
-                callback.ClientId,
-                callback.Page ?? 0,
-                true,
-                cancellationToken);
-            return true;
-        }
-
-        if (callback.Action == "acfg")
-        {
-            await HandleAccountConfigsCallbackAsync(
-                botClient,
-                chatId,
-                credUser,
-                callback.ClientId,
-                cancellationToken);
-            return true;
-        }
-
-        if (callback.Action == "acct")
-        {
-            await HandleAccountStateCallbackAsync(
-                botClient,
-                chatId,
-                messageId,
-                credUser,
-                callback.ClientId,
-                callback.Page ?? 0,
-                string.Equals(callback.AccountOperation, "en", StringComparison.OrdinalIgnoreCase),
-                cancellationToken);
-            return true;
-        }
-
         if (callback.Action == "alist")
         {
             await SendV3AccountListPageAsync(
@@ -4348,47 +3647,6 @@ public partial class XuiV3BotFlowService
                 credUser,
                 cancellationToken,
                 messageId);
-            return true;
-        }
-
-        if (callback.Action == "aview")
-        {
-            await HandleAccountViewCallbackAsync(
-                botClient,
-                chatId,
-                messageId,
-                credUser,
-                callback.ClientId,
-                callback.Page ?? 0,
-                cancellationToken);
-            return true;
-        }
-
-        if (callback.Action == "ach")
-        {
-            await HandleAccountChangeLinkCallbackAsync(
-                botClient,
-                chatId,
-                messageId,
-                credUser,
-                callback.ClientId,
-                callback.Page ?? 0,
-                false,
-                cancellationToken);
-            return true;
-        }
-
-        if (callback.Action == "acom")
-        {
-            await HandleAccountCommentStartCallbackAsync(
-                botClient,
-                chatId,
-                messageId,
-                credUser,
-                callback.ClientId,
-                callback.Page ?? 0,
-                false,
-                cancellationToken);
             return true;
         }
 
@@ -4403,32 +3661,6 @@ public partial class XuiV3BotFlowService
                 messageId,
                 credUser,
                 user,
-                callback.ClientId,
-                callback.Page ?? 0,
-                cancellationToken);
-            return true;
-        }
-
-        if (callback.Action == "adelask")
-        {
-            await HandleAccountDeleteAskCallbackAsync(
-                botClient,
-                chatId,
-                messageId,
-                credUser,
-                callback.ClientId,
-                callback.Page ?? 0,
-                cancellationToken);
-            return true;
-        }
-
-        if (callback.Action == "adel")
-        {
-            await HandleAccountDeleteConfirmCallbackAsync(
-                botClient,
-                chatId,
-                messageId,
-                credUser,
                 callback.ClientId,
                 callback.Page ?? 0,
                 cancellationToken);
@@ -4847,474 +4079,9 @@ public partial class XuiV3BotFlowService
             return true;
         }
 
-        if (callback.Action == "ok" || callback.Action == "sitepay")
-        {
-            if (!string.Equals(user.Flow, PurchaseFlowName, StringComparison.Ordinal) ||
-                !string.Equals(user.LastStep, PurchaseStepConfirm, StringComparison.Ordinal))
-            {
-                // Confirmation data contains enough plan detail to recover from a process restart. The persisted
-                // confirmation state is therefore the authority that distinguishes a recoverable callback from one
-                // abandoned through wallet charging, cancellation, or another bot-scoped flow.
-                _sessionStore.Clear(credUser.TelegramUserId);
-                if (messageId != 0)
-                {
-                    await SafeEditMessageTextAsync(
-                        botClient,
-                        chatId: chatId,
-                        messageId: messageId,
-                        text: "این درخواست خرید منقضی شده است. لطفاً خرید را از ابتدا آغاز کنید.",
-                        cancellationToken: cancellationToken);
-                }
-
-                return true;
-            }
-
-            var hasSession = _sessionStore.TryGet(credUser.TelegramUserId, out var selection);
-            if (!hasSession || selection == null || string.IsNullOrWhiteSpace(selection.ServiceKey))
-            {
-                // Callback payloads are presentation data and can outlive another purchase. Rebuild from the active
-                // bot-scoped confirmation row so an older button cannot replace the service, duration, plan, or count.
-                selection = new XuiV3PurchaseSelection
-                {
-                    ServiceKey = user.SelectedCountry,
-                    AccountCount = XuiV3PurchaseService.NormalizeAccountCount(user.PendingAccountCount),
-                    UserComment = user.PendingUserComment
-                };
-                Console.WriteLine($"[XUIv3] confirm fallback from bot-scoped state for user {credUser.TelegramUserId}");
-            }
-
-            if (selection == null || string.IsNullOrWhiteSpace(selection.ServiceKey))
-            {
-                Console.WriteLine($"[XUIv3] confirm failed: selection is still empty for user {credUser.TelegramUserId}");
-                return true;
-            }
-
-            var confirmationService = FindService(selection.ServiceKey);
-            if (confirmationService != null)
-                RehydratePurchaseSelectionFromState(selection, confirmationService, user);
-
-            if (confirmationService != null && !await AdmitOwnedSaleExecutionAsync(
-                    botClient, chatId, credUser, user, confirmationService, cancellationToken))
-                return true;
-
-            var confirmationRecoveryTarget = DeterminePurchaseRecoveryTarget(
-                confirmationService,
-                selection,
-                PurchaseStepConfirm,
-                credUser.IsColleague);
-            if (confirmationRecoveryTarget != PurchaseRecoveryTarget.None)
-            {
-                await RecoverPurchaseStateAsync(
-                    botClient,
-                    chatId,
-                    messageId,
-                    credUser,
-                    user,
-                    selection,
-                    confirmationService,
-                    confirmationRecoveryTarget,
-                    cancellationToken);
-                return true;
-            }
-
-            XuiOperationTiming operationTiming = null;
-            try
-            {
-                if (selection.AccountCount <= 0)
-                    selection.AccountCount = XuiV3PurchaseService.NormalizeAccountCount(user.PendingAccountCount);
-                if (selection.UserComment == null)
-                    selection.UserComment = user.PendingUserComment;
-
-                var resolved = _purchaseService.ResolveOwnedPurchase(selection, credUser.IsColleague);
-                var accountCount = XuiV3PurchaseService.NormalizeAccountCount(selection.AccountCount);
-                var totalPrice = resolved.PriceToman * accountCount;
-                var useSiteWallet = callback.Action == "sitepay";
-                Console.WriteLine($"[XUIv3] confirm start user={credUser.TelegramUserId} service={resolved.Service.Key} trafficGb={resolved.TrafficGb} durationDays={resolved.DurationDays} count={accountCount} unitPrice={resolved.PriceToman} totalPrice={totalPrice}");
-
-                if (!useSiteWallet && credUser.AccountBalance < totalPrice)
-                {
-                    Console.WriteLine($"[XUIv3] insufficient balance user={credUser.TelegramUserId} balance={credUser.AccountBalance} price={totalPrice}");
-                    await _activityLog.LogWarningAsync(
-                        "xui_v3_create_insufficient_balance",
-                        credUser,
-                        false,
-                        new Dictionary<string, object>
-                        {
-                            ["serviceKey"] = resolved.Service.Key,
-                            ["trafficGb"] = resolved.TrafficGb,
-                            ["durationDays"] = resolved.DurationDays,
-                            ["accountCount"] = accountCount,
-                            ["priceToman"] = totalPrice,
-                            ["balanceToman"] = credUser.AccountBalance
-                        },
-                        cancellationToken);
-
-                    if (messageId != 0)
-                    {
-                        await SafeEditMessageTextAsync(
-                            botClient,
-                            chatId: chatId,
-                            messageId: messageId,
-                            text: "⛔️ موجودی کیف پول شما برای خرید کافی نیست.\n" +
-                                  $"💳 موجودی فعلی: {credUser.AccountBalance.FormatCurrency()}\n" +
-                                  $"💰 مبلغ مورد نیاز: {totalPrice.FormatCurrency()}\n\n" +
-                                  "برای ادامه، کیف پول خود را شارژ کنید.",
-                            replyMarkup: BuildPurchaseInsufficientBalanceKeyboard(),
-                            cancellationToken: cancellationToken);
-                    }
-                    return true;
-                }
-
-                if (useSiteWallet)
-                {
-                    var eligibility = await _gozargahSiteSyncService.CheckSiteWalletEligibilityAsync(
-                        credUser.TelegramUserId,
-                        totalPrice,
-                        cancellationToken);
-                    if (!eligibility.CanUse)
-                    {
-                        if (messageId != 0)
-                        {
-                            await SafeEditMessageTextAsync(
-                                botClient,
-                                chatId: chatId,
-                                messageId: messageId,
-                                text: $"پرداخت با کیف پول سایت گذرگاه ممکن نیست.\n{eligibility.Message}",
-                                replyMarkup: BuildPurchaseConfirmKeyboard(selection),
-                                cancellationToken: cancellationToken);
-                        }
-                        return true;
-                    }
-                }
-
-                // Begin actual execution only after plan and wallet eligibility are valid. This deliberately excludes
-                // the time the customer spent reviewing or confirming the purchase.
-                operationTiming = XuiOperationTiming.Start();
-
-                if (messageId != 0)
-                {
-                    await SafeEditMessageTextAsync(
-                        botClient,
-                        chatId: chatId,
-                        messageId: messageId,
-                        text: "در حال ساخت اکانت، لطفاً چند لحظه صبر کنید...",
-                        cancellationToken: cancellationToken);
-                }
-
-                var serverInfo = BuildConfiguredPanelServerInfo();
-                Console.WriteLine($"[XUIv3] using configured panel url={serverInfo.Url}, rootPath={serverInfo.RootPath}, token={(string.IsNullOrWhiteSpace(serverInfo.ApiToken) ? "missing" : "set")}");
-
-                if (string.IsNullOrWhiteSpace(user.PurchaseSessionId))
-                {
-                    user.PurchaseSessionId = Guid.NewGuid().ToString("N");
-                    await _state.SaveUserStatus(user);
-                }
-
-                // This is the last admission boundary before provisioning. Once the durable batch starts, both
-                // bot-wallet and site-wallet settlement must finish even if the global switch closes afterwards.
-                if (!await AdmitOwnedSaleExecutionAsync(
-                        botClient, chatId, credUser, user, resolved.Service, cancellationToken))
-                    return true;
-
-                var bulkResult = await _purchaseService.CreateBulkAccountsAsync(
-                    credUser,
-                    serverInfo,
-                    selection,
-                    serverInfo.Url,
-                    new XuiV3BulkCreateOptions
-                    {
-                        BulkOrderId = $"purchase:{BotContextAccessor.CurrentBotId}:{user.PurchaseSessionId}",
-                        AccountCount = accountCount,
-                        UserComment = selection.UserComment,
-                        CreatedByTelegramUserId = credUser.TelegramUserId,
-                        LastUpdatedByTelegramUserId = credUser.TelegramUserId,
-                        LastAction = "customer-create",
-                        NextAccountCounter = user.AccountCounter + 1,
-                        SaveUserStatus = true
-                    },
-                    cancellationToken);
-
-                Console.WriteLine($"[XUIv3] bulk create result user={credUser.TelegramUserId} success={bulkResult.Success} requested={bulkResult.RequestedCount} created={bulkResult.SuccessfulCount} failures={bulkResult.Failures.Count} serverUrl={serverInfo.Url} rootPath={serverInfo.RootPath}");
-
-                if (bulkResult.SuccessfulCount == 0)
-                {
-                    var failureMessage = XuiV3UserSafeError.ForAccountCreation(
-                        bulkResult.Failures.FirstOrDefault()?.Message);
-                    await _activityLog.LogWarningAsync(
-                        "xui_v3_bulk_account_create_failed",
-                        credUser,
-                        false,
-                        new Dictionary<string, object>
-                        {
-                            ["serviceKey"] = resolved.Service.Key,
-                            ["trafficGb"] = resolved.TrafficGb,
-                            ["durationDays"] = resolved.DurationDays,
-                            ["accountCount"] = accountCount,
-                            ["priceToman"] = totalPrice,
-                            ["message"] = failureMessage,
-                            ["panelUrl"] = serverInfo.Url,
-                            ["rootPath"] = serverInfo.RootPath
-                        },
-                        cancellationToken);
-
-                    LogXuiOperationOutcome(
-                        accountCount > 1 ? "ساخت انبوه اکانت نسخه ۳" : "ساخت اکانت نسخه ۳",
-                        "ناموفق",
-                        credUser,
-                        operationTiming,
-                        source: "purchase",
-                        requestedCount: bulkResult.RequestedCount,
-                        successfulCount: 0);
-
-                    if (messageId != 0)
-                    {
-                        await SafeEditMessageTextAsync(
-                            botClient,
-                            chatId: chatId,
-                            messageId: messageId,
-                            text: $"ساخت اکانت ناموفق بود.\n{failureMessage}",
-                            cancellationToken: cancellationToken);
-                    }
-                    await ReturnToMainMenuAsync(
-                        botClient, chatId, 0, credUser, user, mainReplyMarkup, cancellationToken);
-                    return true;
-                }
-
-                GozargahSiteWalletDebitResult siteWalletDebitResult = null;
-                if (useSiteWallet)
-                {
-                    var debitResult = await _gozargahSiteSyncService.DeductSiteWalletAfterPanelSuccessAsync(
-                        credUser.TelegramUserId,
-                        bulkResult.TotalSuccessfulPriceToman,
-                        "xui-v3-bulk",
-                        bulkResult.BulkOrderId,
-                        $"XuiV3 purchase via Gozargah site wallet: {string.Join(", ", bulkResult.CreatedAccounts.Select(x => x.Email).Take(10))}",
-                        cancellationToken);
-                    if (!debitResult.Success)
-                    {
-                        await TryRollbackCreatedAccountsAsync(serverInfo, bulkResult.CreatedAccounts, cancellationToken);
-                        await _activityLog.LogWarningAsync(
-                            "gozargah_site_wallet_debit_failed_after_create",
-                            credUser,
-                            false,
-                            new Dictionary<string, object>
-                            {
-                                ["bulkOrderId"] = bulkResult.BulkOrderId,
-                                ["priceToman"] = bulkResult.TotalSuccessfulPriceToman,
-                                ["createdAccounts"] = string.Join(",", bulkResult.CreatedAccounts.Select(x => x.Email)),
-                                ["error"] = debitResult.ErrorMessage ?? string.Empty
-                            },
-                            cancellationToken);
-
-                        LogXuiOperationOutcome(
-                            accountCount > 1 ? "ساخت انبوه اکانت نسخه ۳" : "ساخت اکانت نسخه ۳",
-                            "ساخته شد و پس از خطای تسویه برگشت خورد",
-                            credUser,
-                            operationTiming,
-                            source: "purchase-site-wallet",
-                            requestedCount: bulkResult.RequestedCount,
-                            successfulCount: bulkResult.SuccessfulCount);
-
-                        if (messageId != 0)
-                        {
-                            await SafeEditMessageTextAsync(
-                                botClient,
-                                chatId: chatId,
-                                messageId: messageId,
-                                text: "ساخت اکانت روی پنل انجام شد، اما کسر کیف پول سایت گذرگاه ناموفق بود. اکانت‌های ساخته‌شده برای جلوگیری از تحویل بدون پرداخت حذف شدند و موضوع برای بررسی ثبت شد.",
-                                cancellationToken: cancellationToken);
-                        }
-                        await ReturnToMainMenuAsync(
-                            botClient, chatId, 0, credUser, user, mainReplyMarkup, cancellationToken);
-                        return true;
-                    }
-
-                    siteWalletDebitResult = debitResult;
-                }
-
-                var bulkBeforeBalance = useSiteWallet && siteWalletDebitResult?.Success == true
-                    ? siteWalletDebitResult.BeforeWallet
-                    : credUser.AccountBalance;
-                var bulkAfterBalance = useSiteWallet && siteWalletDebitResult?.Success == true
-                    ? siteWalletDebitResult.AfterWallet
-                    : bulkBeforeBalance;
-                if (!useSiteWallet)
-                {
-                    if (bulkResult.TotalSuccessfulPriceToman > 0)
-                        await _credentialsDbContext.Pay(credUser, bulkResult.TotalSuccessfulPriceToman, $"purchase:{bulkResult.BulkOrderId}:debit");
-                    bulkAfterBalance = await _credentialsDbContext.GetAccountBalance(credUser.TelegramUserId);
-                    // One ledger row represents the whole successful bulk purchase so the order can be
-                    // audited without creating a noisy transaction per generated account.
-                    await _walletLedgerService.RecordAsync(
-                        credUser.TelegramUserId,
-                        WalletLedgerDirections.Debit,
-                        bulkResult.TotalSuccessfulPriceToman,
-                        bulkBeforeBalance,
-                        bulkAfterBalance,
-                        WalletLedgerReasons.AccountPurchase,
-                        provider: "wallet",
-                        referenceType: "xui-v3-bulk",
-                        referenceId: bulkResult.BulkOrderId,
-                        orderId: bulkResult.BulkOrderId,
-                        description: string.Join(", ", bulkResult.CreatedAccounts.Select(x => x.Email).Take(10)),
-                        idempotencyKey: $"purchase:{bulkResult.BulkOrderId}:debit",
-                        cancellationToken: cancellationToken);
-                }
-
-                if (messageId != 0)
-                {
-                    await SafeEditMessageTextAsync(
-                        botClient,
-                        chatId: chatId,
-                        messageId: messageId,
-                        text: bulkResult.Success
-                            ? $"✅ {bulkResult.SuccessfulCount} اکانت ساخته شد. مشخصات و QR Code در پیام‌های بعدی ارسال می‌شود."
-                            : $"⚠️ {bulkResult.SuccessfulCount} اکانت ساخته شد، اما ادامه ساخت متوقف شد. مشخصات اکانت‌های موفق ارسال می‌شود.",
-                        parseMode: ParseMode.Html,
-                        cancellationToken: cancellationToken);
-                }
-
-                foreach (var createdAccount in bulkResult.CreatedAccounts)
-                {
-                    // Queue the committed account snapshot before delivery, without any foreground website HTTP.
-                    await QueueGozargahSyncBestEffortAsync(
-                        "create",
-                        () => _gozargahSiteSyncService.QueueCreateAsync(
-                            ResolveGozargahSiteOwnerTelegramUserId(credUser),
-                            credUser.TelegramUserId,
-                            createdAccount,
-                            bulkResult.BulkOrderId,
-                            ResolveGozargahTenantBotId(),
-                            cancellationToken: cancellationToken,
-                            deferSend: true));
-
-                    var createdAccountText = _purchaseService.BuildCreatedAccountText(createdAccount);
-                    var connectionGuide = ConnectionGuideFlow.BuildPurchaseMarkup(ConnectionGuideFlow.OwnedPrefix,
-                        _clientDownloadAvailability?.Snapshot.Enabled == true);
-                    if (!string.IsNullOrWhiteSpace(createdAccount.SubLink))
-                    {
-                        using var qrStream = new MemoryStream(QrCodeGen.GenerateQRCodeWithMargin(createdAccount.SubLink, 200));
-                        await botClient.SendPhoto(
-                            chatId: chatId,
-                            photo: InputFile.FromStream(qrStream, "subscription-qr.png"),
-                            caption: createdAccountText,
-                            parseMode: ParseMode.Html,
-                            replyMarkup: connectionGuide,
-                            cancellationToken: cancellationToken);
-                    }
-                    else
-                    {
-                        await botClient.SendMessage(
-                            chatId: chatId,
-                            text: createdAccountText,
-                            parseMode: ParseMode.Html,
-                            replyMarkup: connectionGuide,
-                            cancellationToken: cancellationToken);
-                    }
-
-                    await Task.Delay(250, cancellationToken);
-                }
-
-                if (bulkResult.Failures.Count > 0)
-                {
-                    await botClient.SendMessage(
-                        chatId: chatId,
-                        text: BuildBulkFailureText(bulkResult),
-                        parseMode: ParseMode.Html,
-                        cancellationToken: cancellationToken);
-                }
-
-                LogV3Purchase(
-                    title: accountCount > 1 ? "ساخت انبوه اکانت نسخه ۳" : "ساخت اکانت نسخه ۳",
-                    credUser: credUser,
-                    priceToman: bulkResult.TotalSuccessfulPriceToman,
-                    beforeBalance: bulkBeforeBalance,
-                    afterBalance: bulkAfterBalance,
-                    paymentWalletSource: useSiteWallet && siteWalletDebitResult?.Success == true
-                        ? "کیف پول سایت گذرگاه"
-                        : "کیف پول ربات",
-                    details: BuildBulkPurchaseLogDetails(bulkResult, selection.UserComment),
-                    timing: operationTiming.Snapshot());
-
-                var purchaseTiming = operationTiming.Snapshot();
-
-                await _activityLog.LogBotActionAsync(
-                    accountCount > 1 ? "xui_v3_bulk_accounts_created" : "xui_v3_account_created",
-                    credUser,
-                    false,
-                    new Dictionary<string, object>
-                    {
-                        ["bulkOrderId"] = bulkResult.BulkOrderId,
-                        ["requestedCount"] = bulkResult.RequestedCount,
-                        ["successfulCount"] = bulkResult.SuccessfulCount,
-                        ["accountEmails"] = bulkResult.CreatedAccounts.Select(item => item.Email).ToList(),
-                        ["serviceKey"] = resolved.Service.Key,
-                        ["serviceName"] = resolved.Service.DisplayName,
-                        ["trafficGb"] = resolved.TrafficGb,
-                        ["trafficBytes"] = bulkResult.TrafficBytes,
-                        ["durationDays"] = resolved.DurationDays,
-                        ["unitPriceToman"] = bulkResult.UnitPriceToman,
-                        ["priceToman"] = bulkResult.TotalSuccessfulPriceToman,
-                        ["balanceBeforeToman"] = bulkBeforeBalance,
-                        ["balanceAfterToman"] = bulkAfterBalance,
-                        ["paymentSource"] = useSiteWallet && siteWalletDebitResult?.Success == true
-                            ? "gozargah_site_wallet"
-                            : "bot_wallet",
-                        ["panelUrl"] = serverInfo.Url,
-                        ["rootPath"] = serverInfo.RootPath,
-                        ["userComment"] = selection.UserComment ?? string.Empty,
-                        ["panelApiElapsedMs"] = (long)purchaseTiming.PanelApiElapsed.TotalMilliseconds,
-                        ["totalElapsedMs"] = (long)purchaseTiming.TotalElapsed.TotalMilliseconds
-                    },
-                    cancellationToken);
-
-                _sessionStore.Clear(credUser.TelegramUserId);
-                await _state.ClearUserStatus(user);
-                await botClient.SendMessage(
-                    chatId: chatId,
-                    text: "✅ خرید با موفقیت انجام شد.\n\n" +
-                          BuildSelectedWalletBalanceText(useSiteWallet, bulkBeforeBalance, bulkResult.TotalSuccessfulPriceToman, bulkAfterBalance, siteWalletDebitResult) +
-                          "\n\nمنوی اصلی",
-                    parseMode: ParseMode.Html,
-                    replyMarkup: mainReplyMarkup,
-                    cancellationToken: cancellationToken);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[XUIv3] confirm exception user={credUser.TelegramUserId}: {ex}");
-                await _activityLog.LogErrorAsync(
-                    "xui_v3_confirm_failed",
-                    ex,
-                    credUser,
-                    false,
-                    new Dictionary<string, object>
-                    {
-                        ["callbackData"] = callbackQuery.Data ?? string.Empty
-                    },
-                    cancellationToken);
-                LogXuiOperationOutcome(
-                    "ساخت اکانت نسخه ۳",
-                    $"خطا ({ex.GetType().Name})",
-                    credUser,
-                    operationTiming,
-                    source: "purchase");
-                if (messageId != 0)
-                {
-                    await SafeEditMessageTextAsync(
-                        botClient,
-                        chatId: chatId,
-                        messageId: messageId,
-                        text: "در ساخت اکانت خطا رخ داد. جزئیات در ترمینال ثبت شد.",
-                        cancellationToken: cancellationToken);
-                }
-            }
-            finally
-            {
-                operationTiming?.Dispose();
-            }
-            return true;
-        }
+        if (callback.Action is "ok" or "sitepay")
+            return await ConfirmOwnedPurchaseAsync(botClient, callbackQuery, credUser, chatId, messageId,
+                callback.Action == "sitepay", mainReplyMarkup, cancellationToken);
 
         return false;
     }
@@ -5424,6 +4191,7 @@ public partial class XuiV3BotFlowService
     /// Normal fuzzy results are restricted to accounts owned by the requester. Any of the four exact renewal
     /// identifiers may produce a non-owner renewal-only card, but only owner matches receive private usage details and
     /// the complete management/configuration menu. Sensitive direct identifiers are never echoed or placed in callbacks.
+    /// Full ownership metadata is checked before exposing a card, even for an exact list match.
     /// </remarks>
     private async Task SendAccountSearchResultsAsync(
         ITelegramBotClient botClient,
@@ -5475,14 +4243,16 @@ public partial class XuiV3BotFlowService
         if (directResolution.Success || directOwnedWithoutUuid)
         {
             var directClient = directResolution.Client;
-            var isOwner = ClientBelongsToUser(directClient, credUser.TelegramUserId);
+            var verified = await ReadAccountDetailAsync(serverInfo, directClient, credUser.TelegramUserId, cancellationToken);
+            var isOwner = verified != null;
+            directClient = verified ?? directClient;
             var text = BuildDirectSearchResultText(
                 directClient,
                 serverInfo,
                 isOwner,
                 BuildRenewInputKindLabel(directResolution.InputKind));
             var keyboard = isOwner
-                ? BuildAccountDetailsKeyboard(directClient, page, IsClientRenewable(directClient), fromSearch: true)
+                ? BuildAccountDetailsKeyboard(directClient, credUser.TelegramUserId, page, IsClientRenewable(directClient), fromSearch: true)
                 : BuildExternalSearchResultKeyboard(
                     directClient,
                     IsClientRenewable(directClient) && SearchQueryAuthorizesExternalRenew(query, directClient));
@@ -5565,7 +4335,7 @@ public partial class XuiV3BotFlowService
             .ToList();
 
         var resultText = BuildAccountSearchListText(query, results.Count, page, totalPages);
-        var resultKeyboard = BuildAccountSearchListKeyboard(pageAccounts, page, totalPages);
+        var resultKeyboard = BuildAccountListKeyboard(pageAccounts, credUser.TelegramUserId, page, totalPages, fromSearch: true);
 
         await SendOrEditTextAsync(
             botClient,
@@ -5613,7 +4383,7 @@ public partial class XuiV3BotFlowService
             .ThenBy(client => client.Email)
             .ToList() ?? new List<XuiV3Client>();
 
-        await RenderV3AccountListPageAsync(botClient, chatId, page, accounts, cancellationToken, messageId);
+        await RenderV3AccountListPageAsync(botClient, chatId, credUser.TelegramUserId, page, accounts, cancellationToken, messageId);
     }
 
     /// <summary>Renders one already-authorized owned-account page without issuing another panel request.</summary>
@@ -5622,13 +4392,15 @@ public partial class XuiV3BotFlowService
     /// <param name="page">Zero-based page clamped to the supplied snapshot.</param>
     /// <param name="accounts">Required detached rows filtered by the current sender's Telegram ownership and sorted depleted-first, then by email; may be empty.</param>
     /// <param name="cancellationToken">Update token cancelling only Telegram delivery.</param>
+    /// <param name="actor">Numeric Telegram sender whose bot scope signs the view buttons.</param>
     /// <param name="messageId">Existing menu message id to edit, or zero to send a new page.</param>
     /// <returns>A task completing after the empty-list notice or page text and keyboard are delivered.</returns>
     /// <remarks>The snapshot belongs to this update only; rendering does not cache it, read XUI, or change state, accounts, or balances.</remarks>
-    /// <example><code>await RenderV3AccountListPageAsync(botClient, chatId, 0, ownedAccounts, token);</code></example>
+    /// <example><code>await RenderV3AccountListPageAsync(botClient, chatId, sender.Id, 0, ownedAccounts, token);</code></example>
     private async Task RenderV3AccountListPageAsync(
         ITelegramBotClient botClient,
         ChatId chatId,
+        long actor,
         int page,
         IReadOnlyList<XuiV3Client> accounts,
         CancellationToken cancellationToken,
@@ -5665,68 +4437,7 @@ public partial class XuiV3BotFlowService
             .ToList();
 
         var text = BuildAccountListText(accounts.Count, page, totalPages);
-        var keyboard = BuildAccountListKeyboard(pageAccounts, page, totalPages);
-
-        if (messageId != 0)
-        {
-            await SafeEditMessageTextAsync(
-                botClient,
-                chatId: chatId,
-                messageId: messageId,
-                text: text,
-                parseMode: ParseMode.Html,
-                replyMarkup: keyboard,
-                cancellationToken: cancellationToken);
-        }
-        else
-        {
-            await botClient.SendMessage(
-                chatId: chatId,
-                text: text,
-                parseMode: ParseMode.Html,
-                replyMarkup: keyboard,
-                cancellationToken: cancellationToken);
-        }
-    }
-
-    /// <summary>
-    /// Reloads one list-selected account, verifies ownership, and renders its complete source-aware action card.
-    /// </summary>
-    /// <param name="botClient">Telegram client for the bot that received the list callback.</param>
-    /// <param name="chatId">Telegram chat containing the selected account list.</param>
-    /// <param name="messageId">List message id to edit, or zero to send a new account card.</param>
-    /// <param name="credUser">Current bot user whose Telegram id must own the panel client.</param>
-    /// <param name="clientId">Numeric panel client id selected from the account list.</param>
-    /// <param name="page">Zero-based account-list page restored by later actions.</param>
-    /// <param name="cancellationToken">Token that cancels panel lookup and Telegram delivery.</param>
-    /// <returns>A task that completes after ownership rejection or account-card delivery.</returns>
-    /// <remarks>
-    /// Ownership is rechecked after the callback is received. The resulting menu is shared with search cards but uses
-    /// list-specific renewal, mutation, state, and navigation callbacks.
-    /// </remarks>
-    private async Task HandleAccountViewCallbackAsync(
-        ITelegramBotClient botClient,
-        ChatId chatId,
-        int messageId,
-        CredUser credUser,
-        int? clientId,
-        int page,
-        CancellationToken cancellationToken)
-    {
-        var client = await GetOwnedClientByIdAsync(credUser.TelegramUserId, clientId, cancellationToken);
-        if (client == null)
-        {
-            await botClient.SendMessage(
-                chatId: chatId,
-                text: "اکانت مورد نظر پیدا نشد یا متعلق به حساب شما نیست.",
-                cancellationToken: cancellationToken);
-            return;
-        }
-
-        var serverInfo = BuildConfiguredPanelServerInfo();
-        var canRenew = IsClientRenewable(client);
-        var text = BuildV3ClientInfo(client, serverInfo, credUser.IsColleague, canRenew);
-        var keyboard = BuildAccountDetailsKeyboard(client, page, canRenew);
+        var keyboard = BuildAccountListKeyboard(pageAccounts, actor, page, totalPages);
 
         if (messageId != 0)
         {
@@ -5816,147 +4527,6 @@ public partial class XuiV3BotFlowService
             cancellationToken, navigationKeyboard);
     }
 
-    private async Task HandleAccountDeleteAskCallbackAsync(
-        ITelegramBotClient botClient,
-        ChatId chatId,
-        int messageId,
-        CredUser credUser,
-        int? clientId,
-        int page,
-        CancellationToken cancellationToken)
-    {
-        var client = await GetOwnedClientByIdAsync(credUser.TelegramUserId, clientId, cancellationToken);
-        if (client == null)
-        {
-            await botClient.SendMessage(
-                chatId: chatId,
-                text: "اکانت مورد نظر برای حذف پیدا نشد یا متعلق به حساب شما نیست.",
-                cancellationToken: cancellationToken);
-            return;
-        }
-
-        var text = $"آیا از حذف این اکانت مطمئن هستید؟\n\nاکانت: <code>{Html(client.Email)}</code>\n\nاین عملیات فقط همین اکانت را حذف می‌کند.";
-        var keyboard = new InlineKeyboardMarkup(new[]
-        {
-            new[] { InlineKeyboardButton.WithCallbackData("تایید حذف", XuiV3PurchaseCallbacks.AccountDeleteConfirm(client.Id, page)) },
-            new[] { InlineKeyboardButton.WithCallbackData("بازگشت", XuiV3PurchaseCallbacks.AccountView(client.Id, page)) },
-            new[] { InlineKeyboardButton.WithCallbackData("بازگشت به منوی اصلی", XuiV3PurchaseCallbacks.Home()) }
-        });
-
-        await SafeEditMessageTextAsync(
-            botClient,
-            chatId: chatId,
-            messageId: messageId,
-            text: text,
-            parseMode: ParseMode.Html,
-            replyMarkup: keyboard,
-            cancellationToken: cancellationToken);
-    }
-
-    /// <summary>
-    /// Confirms deletion of one owned account selected from the paged account list and audits the measured outcome.
-    /// </summary>
-    /// <param name="botClient">Telegram client for the bot that received the callback.</param>
-    /// <param name="chatId">Telegram chat containing the source account card.</param>
-    /// <param name="messageId">Message id edited with the terminal deletion result.</param>
-    /// <param name="credUser">Current user whose Telegram id must still own the panel account.</param>
-    /// <param name="clientId">Numeric XUI client id encoded by the account-list callback.</param>
-    /// <param name="page">Zero-based account-list page restored by result navigation.</param>
-    /// <param name="cancellationToken">Token that cancels panel, activity-log, website-sync, and Telegram work.</param>
-    /// <returns>A task that completes after safe rejection or the delete result is delivered.</returns>
-    /// <remarks>
-    /// Ownership is revalidated immediately before deletion. The audit reports API and total elapsed duration but
-    /// never includes UUID, SubId, configuration data, token, or raw panel response content.
-    /// </remarks>
-    private async Task HandleAccountDeleteConfirmCallbackAsync(
-        ITelegramBotClient botClient,
-        ChatId chatId,
-        int messageId,
-        CredUser credUser,
-        int? clientId,
-        int page,
-        CancellationToken cancellationToken)
-    {
-        using var operationTiming = XuiOperationTiming.Start();
-        var client = await GetOwnedClientByIdAsync(credUser.TelegramUserId, clientId, cancellationToken);
-        if (client == null)
-        {
-            LogXuiOperationOutcome(
-                "حذف اکانت نسخه ۳",
-                "اکانت پیدا نشد یا قبلاً حذف شده است",
-                credUser,
-                operationTiming,
-                source: "list");
-            await botClient.SendMessage(
-                chatId: chatId,
-                text: "اکانت مورد نظر برای حذف پیدا نشد یا قبلاً حذف شده است.",
-                cancellationToken: cancellationToken);
-            return;
-        }
-
-        var serverInfo = BuildConfiguredPanelServerInfo();
-        var deleteResponse = await ApiServicev3.DeleteClientAsync(serverInfo, _configuration, client.Email, cancellationToken);
-        if (!deleteResponse.Success)
-        {
-            LogXuiOperationOutcome(
-                "حذف اکانت نسخه ۳",
-                "پنل حذف را رد کرد",
-                credUser,
-                operationTiming,
-                accountEmail: client.Email,
-                source: "list");
-            await SafeEditMessageTextAsync(
-                botClient,
-                chatId: chatId,
-                messageId: messageId,
-                text: $"حذف اکانت ناموفق بود.\n{deleteResponse.Msg}",
-                replyMarkup: new InlineKeyboardMarkup(new[]
-                {
-                    new[] { InlineKeyboardButton.WithCallbackData("بازگشت", XuiV3PurchaseCallbacks.AccountView(client.Id, page)) },
-                    new[] { InlineKeyboardButton.WithCallbackData("بازگشت به منوی اصلی", XuiV3PurchaseCallbacks.Home()) }
-                }),
-                cancellationToken: cancellationToken);
-            return;
-        }
-
-        await _activityLog.LogBotActionAsync(
-            "xui_v3_account_deleted_by_user",
-            credUser,
-            false,
-            new Dictionary<string, object>
-            {
-                ["accountEmail"] = client.Email,
-                ["panelUrl"] = serverInfo.Url,
-                ["rootPath"] = serverInfo.RootPath,
-                ["panelApiElapsedMs"] = (long)operationTiming.PanelApiElapsed.TotalMilliseconds,
-                ["totalElapsedMs"] = (long)operationTiming.TotalElapsed.TotalMilliseconds
-            },
-            cancellationToken);
-        LogAccountDelete(client, credUser, "list", operationTiming.Snapshot());
-        await QueueGozargahSyncBestEffortAsync(
-            "delete",
-            () => _gozargahSiteSyncService.QueueDeleteAsync(
-                ResolveGozargahSiteOwnerTelegramUserId(credUser),
-                credUser.TelegramUserId,
-                client,
-                $"delete-{client.Email}-{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}",
-                ResolveGozargahTenantBotId(),
-                cancellationToken: cancellationToken));
-
-        await SafeEditMessageTextAsync(
-            botClient,
-            chatId: chatId,
-            messageId: messageId,
-            text: $"اکانت با موفقیت حذف شد.\n\nاکانت: <code>{Html(client.Email)}</code>",
-            parseMode: ParseMode.Html,
-            replyMarkup: new InlineKeyboardMarkup(new[]
-            {
-                new[] { InlineKeyboardButton.WithCallbackData("بازگشت به لیست", XuiV3PurchaseCallbacks.AccountList(page)) },
-                new[] { InlineKeyboardButton.WithCallbackData("بازگشت به منوی اصلی", XuiV3PurchaseCallbacks.Home()) }
-            }),
-            cancellationToken: cancellationToken);
-    }
-
     /// <summary>
     /// Prepares an explicit, durable confirmation for changing one XUI account link without mutating the panel.
     /// </summary>
@@ -5966,13 +4536,13 @@ public partial class XuiV3BotFlowService
     /// <param name="credUser">
     /// Shared credentials profile of the customer. Its numeric Telegram id is used as the ownership guard and audit actor.
     /// </param>
-    /// <param name="clientId">Numeric XUI v3 client id selected from the account list or search results.</param>
+    /// <param name="client">Current owner-verified panel client from the signed list/search selection.</param>
     /// <param name="page">Zero-based account-list/search page restored in result keyboards.</param>
     /// <param name="fromSearch">Whether the callback originated from account search rather than the account list.</param>
     /// <param name="cancellationToken">Token that cancels Telegram, XUI, website-sync, and activity-log operations.</param>
     /// <returns>A task that completes after the confirmation or existing-operation status is displayed.</returns>
     /// <remarks>
-    /// Legacy <c>ach/asch</c> callback buttons terminate here. They can only create or reuse an awaiting-confirmation
+    /// Signed <c>ach/asch</c> callback buttons terminate here. They can only create or reuse an awaiting-confirmation
     /// row and therefore can never rename an account directly. The users.db unique index prevents a second active
     /// operation for the same physical panel client even when several owned or tenant bots receive duplicate clicks.
     /// </remarks>
@@ -5981,20 +4551,11 @@ public partial class XuiV3BotFlowService
         ChatId chatId,
         int messageId,
         CredUser credUser,
-        int? clientId,
+        XuiV3Client client,
         int page,
         bool fromSearch,
         CancellationToken cancellationToken)
     {
-        if (clientId == null || clientId <= 0)
-        {
-            await botClient.SendMessage(
-                chatId: chatId,
-                text: "شناسه اکانت معتبر نیست.",
-                cancellationToken: cancellationToken);
-            return;
-        }
-
         var serverInfo = BuildConfiguredPanelServerInfo();
 
         await SendOrEditTextAsync(
@@ -6006,21 +4567,6 @@ public partial class XuiV3BotFlowService
 
         try
         {
-            var clientsResponse = await ApiServicev3.GetClientsAsync(serverInfo, _configuration, cancellationToken, XuiV3RequestExecutionPolicy.ForegroundRead);
-            var client = clientsResponse.Obj?.FirstOrDefault(item =>
-                item.Id == clientId.Value && ClientBelongsToUser(item, credUser.TelegramUserId));
-            if (!clientsResponse.Success || client == null)
-            {
-                await SendOrEditTextAsync(
-                    botClient,
-                    chatId,
-                    messageId,
-                    "اکانت مورد نظر پیدا نشد یا متعلق به حساب شما نیست.",
-                    replyMarkup: BuildChangeLinkResultKeyboard(clientId.Value, page, fromSearch),
-                    cancellationToken: cancellationToken);
-                return;
-            }
-
             var candidate = new XuiV3LinkChangeOperation
             {
                 OperationKey = Guid.NewGuid().ToString("N"),
@@ -6040,7 +4586,8 @@ public partial class XuiV3BotFlowService
             };
             var operation = await _linkChangeOperationStore.CreateOrGetActiveAsync(candidate, cancellationToken);
 
-            if (operation.TelegramUserId != credUser.TelegramUserId)
+            if (!OwnsLinkOperation(operation, credUser.TelegramUserId) ||
+                !MatchesLinkTarget(operation, client))
             {
                 await SendOrEditTextAsync(
                     botClient,
@@ -6060,7 +4607,7 @@ public partial class XuiV3BotFlowService
                     messageId,
                     BuildChangeLinkConfirmationText(operation),
                     ParseMode.Html,
-                    BuildChangeLinkConfirmationKeyboard(operation),
+                    BuildChangeLinkConfirmationKeyboard(operation, AccountProof(client, credUser.TelegramUserId)),
                     cancellationToken);
                 return;
             }
@@ -6080,13 +4627,13 @@ public partial class XuiV3BotFlowService
                 ex,
                 "XUI link-change confirmation preparation failed. botId={BotId}, clientId={ClientId}",
                 BotContextAccessor.CurrentBotId,
-                clientId);
+                client.Id);
             await SendOrEditTextAsync(
                 botClient,
                 chatId,
                 messageId,
                 "ارتباط با پنل برای آماده‌سازی تغییر لینک برقرار نشد. هیچ تغییری روی اکانت انجام نشده است؛ لطفاً کمی بعد دوباره تلاش کنید.",
-                replyMarkup: BuildChangeLinkResultKeyboard(clientId.Value, page, fromSearch),
+                replyMarkup: BuildChangeLinkResultKeyboard(page, fromSearch, client, credUser.TelegramUserId),
                 cancellationToken: cancellationToken);
         }
     }
@@ -6099,9 +4646,11 @@ public partial class XuiV3BotFlowService
     /// <param name="messageId">Message id that will display progress and the final result.</param>
     /// <param name="credUser">Credentials profile whose numeric Telegram id must own the operation.</param>
     /// <param name="operationKey">Random callback-safe users.db operation key.</param>
+    /// <param name="command">Raw signed confirmation including the operation key; never log it.</param>
     /// <param name="cancellationToken">Token that cancels database, panel, and Telegram work.</param>
     /// <returns>A task that completes after processing starts or the existing operation status is displayed.</returns>
     /// <remarks>
+    /// A pending operation needs a live proof before claiming. Completed duplicates may only read their own status.
     /// Only the callback that atomically transitions the row to <c>processing</c> may call the panel. Duplicate
     /// confirmation callbacks receive the persisted status and cannot replay the mutation.
     /// </remarks>
@@ -6111,14 +4660,29 @@ public partial class XuiV3BotFlowService
         int messageId,
         CredUser credUser,
         string operationKey,
+        string command,
         CancellationToken cancellationToken)
     {
+        var pending = await _linkChangeOperationStore.GetAsync(operationKey, cancellationToken);
+        if (!OwnsLinkOperation(pending, credUser.TelegramUserId)) return;
+        if (pending.Status == XuiV3LinkChangeStatuses.AwaitingConfirmation)
+        {
+            var live = await ReadManagedAccountAsync(pending.ClientId, command, credUser.TelegramUserId, cancellationToken);
+            if (!MatchesLinkTarget(pending, live))
+            {
+                await botClient.SendMessage(chatId, "اطلاعات اکانت یا دکمهٔ تأیید معتبر نیست. لطفاً دوباره از فهرست اقدام کنید.",
+                    replyMarkup: BuildChangeLinkResultKeyboard(pending.Page, IsChangeLinkSearchSource(pending)),
+                    cancellationToken: cancellationToken);
+                return;
+            }
+        }
+
         var claim = await _linkChangeOperationStore.ConfirmAsync(
             operationKey,
             BotContextAccessor.CurrentBotId,
             credUser.TelegramUserId,
             cancellationToken);
-        if (claim.Operation == null || claim.Operation.TelegramUserId != credUser.TelegramUserId)
+        if (!OwnsLinkOperation(claim.Operation, credUser.TelegramUserId))
         {
             await SendOrEditTextAsync(
                 botClient,
@@ -6170,7 +4734,7 @@ public partial class XuiV3BotFlowService
         CancellationToken cancellationToken)
     {
         var operation = await _linkChangeOperationStore.GetAsync(operationKey, cancellationToken);
-        if (operation == null || operation.TelegramUserId != credUser.TelegramUserId)
+        if (!OwnsLinkOperation(operation, credUser.TelegramUserId))
             return;
 
         var cancelled = await _linkChangeOperationStore.CancelAsync(
@@ -6197,7 +4761,7 @@ public partial class XuiV3BotFlowService
             chatId,
             messageId,
             "تغییر لینک لغو شد و هیچ تغییری روی اکانت انجام نشد.",
-            replyMarkup: BuildChangeLinkResultKeyboard(operation.ClientId, operation.Page, IsChangeLinkSearchSource(operation)),
+            replyMarkup: BuildChangeLinkResultKeyboard(operation.Page, IsChangeLinkSearchSource(operation)),
             cancellationToken: cancellationToken);
     }
 
@@ -6220,7 +4784,7 @@ public partial class XuiV3BotFlowService
         CancellationToken cancellationToken)
     {
         var operation = await _linkChangeOperationStore.GetAsync(operationKey, cancellationToken);
-        if (operation == null || operation.TelegramUserId != credUser.TelegramUserId)
+        if (!OwnsLinkOperation(operation, credUser.TelegramUserId))
         {
             await SendOrEditTextAsync(
                 botClient,
@@ -6280,6 +4844,7 @@ public partial class XuiV3BotFlowService
     /// <remarks>
     /// The method can be called by the confirmation callback or recovery worker. Snapshot and replacement identifiers
     /// are generated only when absent and persisted before the first POST. Every later call reuses those exact values.
+    /// Before preparation both the live row and authoritative snapshot must still match the durable original identity.
     /// Panel API time covers the current attempt. Total time uses the durable confirmation timestamp so a recovery
     /// after restart still exposes end-to-end latency; API time lost with a crashed process is not guessed.
     /// </remarks>
@@ -6336,9 +4901,9 @@ public partial class XuiV3BotFlowService
 
                 var clientsResponse = await ApiServicev3.GetClientsAsync(serverInfo, _configuration, cancellationToken);
                 var allClients = clientsResponse.Obj ?? new List<XuiV3Client>();
-                client = allClients.FirstOrDefault(item =>
-                    item.Id == clientId.Value && ClientBelongsToUser(item, credUser.TelegramUserId));
-                if (!clientsResponse.Success || client == null)
+                client = allClients.SingleOrDefault(item => item.Id == clientId.Value);
+                if (!clientsResponse.Success || !MatchesLinkTarget(operation, client) ||
+                    !ClientBelongsToUser(client, credUser.TelegramUserId))
                 {
                     await _linkChangeOperationStore.MarkFailedBeforeMutationAsync(
                         operation.OperationKey,
@@ -6350,26 +4915,27 @@ public partial class XuiV3BotFlowService
                         chatId,
                         messageId,
                         "اکانت مورد نظر پیدا نشد یا متعلق به حساب شما نیست. هیچ تغییری روی پنل انجام نشد.",
-                        replyMarkup: BuildChangeLinkResultKeyboard(clientId.Value, page, fromSearch),
+                        replyMarkup: BuildChangeLinkResultKeyboard(page, fromSearch),
                         cancellationToken: cancellationToken);
                     LogLinkChangeOutcome(operation, credUser, operationTiming, "دریافت اکانت از پنل ناموفق بود");
                     return;
                 }
 
                 var snapshotResult = await CaptureChangeLinkSnapshotAsync(serverInfo, client, cancellationToken);
-                if (snapshotResult.Snapshot == null)
+                if (snapshotResult.Snapshot == null || !MatchesLinkTarget(operation, snapshotResult.Snapshot.Client) ||
+                    !ClientBelongsToUser(snapshotResult.Snapshot.Client, credUser.TelegramUserId))
                 {
                     await _linkChangeOperationStore.MarkFailedBeforeMutationAsync(
                         operation.OperationKey,
                         "snapshot-incomplete",
-                        snapshotResult.ErrorMessage,
+                        snapshotResult.ErrorMessage ?? "Account identity changed before preparation.",
                         cancellationToken);
                     await SendOrEditTextAsync(
                         botClient,
                         chatId,
                         messageId,
                         "برای جلوگیری از حذف اطلاعات اکانت، تغییر لینک انجام نشد؛ وضعیت کامل inboundها یا مصرف از پنل دریافت نشد. هیچ تغییری روی اکانت اعمال نشده است.",
-                        replyMarkup: BuildChangeLinkResultKeyboard(client.Id, page, fromSearch),
+                        replyMarkup: BuildChangeLinkResultKeyboard(page, fromSearch),
                         cancellationToken: cancellationToken);
                     LogLinkChangeOutcome(operation, credUser, operationTiming, "اطلاعات کامل پنل دریافت نشد");
                     return;
@@ -6430,13 +4996,9 @@ public partial class XuiV3BotFlowService
                 }
                 else
                 {
-                    var oldIdentityObservation = await ObserveChangedLinkIdentityAsync(
-                        serverInfo,
-                        oldEmail,
-                        snapshot.ClientId,
-                        cancellationToken);
-                    if (newIdentityObservation == XuiV3LinkChangeObservationStatus.Unknown ||
-                        oldIdentityObservation == XuiV3LinkChangeObservationStatus.Unknown)
+                    // A recycled id is not proof that the old account can be renamed, including on recovery.
+                    var original = await ReadAccountDetailAsync(serverInfo, snapshot.Client, credUser.TelegramUserId, cancellationToken);
+                    if (newIdentityObservation == XuiV3LinkChangeObservationStatus.Unknown || original == null)
                     {
                         await ScheduleUnknownLinkChangeAsync(
                             botClient,
@@ -6448,7 +5010,7 @@ public partial class XuiV3BotFlowService
                         return;
                     }
 
-                    if (oldIdentityObservation != XuiV3LinkChangeObservationStatus.Observed)
+                    if (!MatchesLinkTarget(operation, original))
                     {
                         await ScheduleUnknownLinkChangeAsync(
                             botClient,
@@ -6526,7 +5088,7 @@ public partial class XuiV3BotFlowService
                             chatId,
                             messageId,
                             "پنل تغییر لینک را نپذیرفت و هیچ شناسه‌ای تغییر نکرد. لطفاً بعداً دوباره تلاش کنید.",
-                            replyMarkup: BuildChangeLinkResultKeyboard(client.Id, page, fromSearch),
+                            replyMarkup: BuildChangeLinkResultKeyboard(page, fromSearch),
                             cancellationToken: cancellationToken);
                         LogLinkChangeOutcome(operation, credUser, operationTiming, "پنل تغییر لینک را رد کرد");
                         return;
@@ -6744,7 +5306,7 @@ public partial class XuiV3BotFlowService
                         messageId,
                         BuildChangeLinkSuccessText(oldEmail, oldUuid, oldSubId, newEmail, newUuid, newSubId, newSubLink),
                         ParseMode.Html,
-                        BuildChangeLinkResultKeyboard(client.Id, page, fromSearch),
+                        BuildChangeLinkResultKeyboard(page, fromSearch, client, credUser.TelegramUserId),
                         cancellationToken);
                     await _linkChangeOperationStore.MarkPostActionsAsync(
                         operation.OperationKey,
@@ -6809,7 +5371,7 @@ public partial class XuiV3BotFlowService
                     chatId,
                     messageId,
                     "تغییر لینک انجام نشد و هیچ تغییری روی اکانت ثبت نشده است. لطفاً کمی بعد دوباره تلاش کنید.",
-                    replyMarkup: BuildChangeLinkResultKeyboard(clientId.Value, page, fromSearch),
+                    replyMarkup: BuildChangeLinkResultKeyboard(page, fromSearch),
                     cancellationToken: cancellationToken);
             }
         }
@@ -6859,51 +5421,6 @@ public partial class XuiV3BotFlowService
                     operationKey);
             }
         }
-    }
-
-    /// <summary>
-    /// Reloads one search-selected account, verifies ownership, and renders the complete search action card.
-    /// </summary>
-    /// <param name="botClient">Telegram client for the current owned or tenant storefront bot.</param>
-    /// <param name="chatId">Telegram chat containing the search result.</param>
-    /// <param name="messageId">Search message id to edit, or zero to send a new card.</param>
-    /// <param name="credUser">Current bot user whose Telegram id must own the selected panel client.</param>
-    /// <param name="clientId">Numeric panel client id selected from an owned search-result row.</param>
-    /// <param name="page">Zero-based search page restored by later actions.</param>
-    /// <param name="cancellationToken">Token that cancels panel lookup and Telegram delivery.</param>
-    /// <returns>A task that completes after ownership rejection or account-card delivery.</returns>
-    /// <remarks>
-    /// The common account keyboard selects search-specific mutation and navigation callbacks while exposing the same
-    /// safe configuration action as the account-list card.
-    /// </remarks>
-    private async Task HandleAccountSearchViewCallbackAsync(
-        ITelegramBotClient botClient,
-        ChatId chatId,
-        int messageId,
-        CredUser credUser,
-        int? clientId,
-        int page,
-        CancellationToken cancellationToken)
-    {
-        var client = await GetOwnedClientByIdAsync(credUser.TelegramUserId, clientId, cancellationToken);
-        if (client == null)
-        {
-            await botClient.SendMessage(
-                chatId: chatId,
-                text: "اکانت مورد نظر پیدا نشد یا متعلق به حساب شما نیست.",
-                cancellationToken: cancellationToken);
-            return;
-        }
-
-        var serverInfo = BuildConfiguredPanelServerInfo();
-        await SendOrEditTextAsync(
-            botClient,
-            chatId,
-            messageId,
-            BuildV3ClientInfo(client, serverInfo, credUser.IsColleague, IsClientRenewable(client)),
-            ParseMode.Html,
-            BuildAccountDetailsKeyboard(client, page, IsClientRenewable(client), fromSearch: true),
-            cancellationToken);
     }
 
     /// <summary>
@@ -7006,30 +5523,33 @@ public partial class XuiV3BotFlowService
             cancellationToken, backKeyboard);
     }
 
-    private async Task HandleAccountSearchDeleteAskCallbackAsync(
-        ITelegramBotClient botClient,
-        ChatId chatId,
-        int messageId,
-        CredUser credUser,
-        int? clientId,
-        int page,
-        CancellationToken cancellationToken)
+    /// <summary>Creates a distinct confirmation bound to the selected client; the request itself cannot delete.</summary>
+    /// <param name="botClient">Current owned or tenant bot transport.</param>
+    /// <param name="chatId">Private chat of the authenticated sender.</param>
+    /// <param name="messageId">Source message to edit, or zero for a new message.</param>
+    /// <param name="credUser">Authenticated owner creating this confirmation.</param>
+    /// <param name="client">Live authorized panel record, not a numeric id from the user.</param>
+    /// <param name="page">Zero-based originating page.</param>
+    /// <param name="fromSearch">True to preserve the filtered result navigation.</param>
+    /// <param name="cancellationToken">Update cancellation during message delivery.</param>
+    /// <returns>Completes after showing the confirmation, with no panel or financial write.</returns>
+    /// <remarks>The second click independently rechecks ownership and the signed target.</remarks>
+    private async Task HandleAccountDeleteAskCallbackAsync(
+        ITelegramBotClient botClient, ChatId chatId, int messageId, CredUser credUser,
+        XuiV3Client client, int page, bool fromSearch, CancellationToken cancellationToken)
     {
-        var client = await GetOwnedClientByIdAsync(credUser.TelegramUserId, clientId, cancellationToken);
-        if (client == null)
-        {
-            await botClient.SendMessage(
-                chatId: chatId,
-                text: "اکانت مورد نظر برای حذف پیدا نشد یا متعلق به حساب شما نیست.",
-                cancellationToken: cancellationToken);
-            return;
-        }
-
+        var proof = AccountProof(client, credUser.TelegramUserId);
+        var confirm = fromSearch
+            ? XuiV3PurchaseCallbacks.AccountSearchDeleteConfirm(client.Id, page)
+            : XuiV3PurchaseCallbacks.AccountDeleteConfirm(client.Id, page);
+        var back = fromSearch
+            ? XuiV3PurchaseCallbacks.AccountSearchView(client.Id, page)
+            : XuiV3PurchaseCallbacks.AccountView(client.Id, page);
         var text = $"آیا از حذف این اکانت مطمئن هستید؟\n\nاکانت: <code>{Html(client.Email)}</code>\n\nاین عملیات فقط همین اکانت را حذف می‌کند.";
         var keyboard = new InlineKeyboardMarkup(new[]
         {
-            new[] { InlineKeyboardButton.WithCallbackData("تایید حذف", XuiV3PurchaseCallbacks.AccountSearchDeleteConfirm(client.Id, page)) },
-            new[] { InlineKeyboardButton.WithCallbackData("بازگشت", XuiV3PurchaseCallbacks.AccountSearchView(client.Id, page)) },
+            new[] { InlineKeyboardButton.WithCallbackData("تایید حذف", BindAccount(proof, confirm)) },
+            new[] { InlineKeyboardButton.WithCallbackData("بازگشت", BindAccount(proof, back)) },
             new[] { InlineKeyboardButton.WithCallbackData("بازگشت به منوی اصلی", XuiV3PurchaseCallbacks.Home()) }
         });
 
@@ -7044,46 +5564,34 @@ public partial class XuiV3BotFlowService
     }
 
     /// <summary>
-    /// Confirms deletion of one owned account selected through search and audits the measured panel result.
+    /// Confirms deletion of one owned account from either source and audits the measured panel result.
     /// </summary>
-    /// <param name="botClient">Telegram client for the bot that received the search callback.</param>
-    /// <param name="chatId">Telegram chat containing the search-result card.</param>
+    /// <param name="botClient">Telegram client for the bot that received the callback.</param>
+    /// <param name="chatId">Telegram chat containing the account card.</param>
     /// <param name="messageId">Message id edited with the terminal deletion result.</param>
     /// <param name="credUser">Current user whose Telegram id must still own the panel account.</param>
-    /// <param name="clientId">Numeric XUI client id selected by the search callback.</param>
-    /// <param name="page">Zero-based search page restored by result navigation.</param>
+    /// <param name="client">Live account verified against the signed second click, including bot and owner.</param>
+    /// <param name="page">Zero-based source page restored by result navigation.</param>
+    /// <param name="fromSearch">True retains search navigation and matching audit/sync labels.</param>
+    /// <param name="operationTiming">Required per-action timer started before the verification reads; owned by the dispatcher.</param>
     /// <param name="cancellationToken">Token that cancels panel, activity-log, website-sync, and Telegram work.</param>
     /// <returns>A task that completes after safe rejection or the delete result is delivered.</returns>
     /// <remarks>
     /// Ownership is revalidated before deletion. Failure and success are centrally logged with API and end-to-end
     /// duration, without exposing account credentials or raw provider responses.
     /// </remarks>
-    private async Task HandleAccountSearchDeleteConfirmCallbackAsync(
+    private async Task HandleAccountDeleteConfirmCallbackAsync(
         ITelegramBotClient botClient,
         ChatId chatId,
         int messageId,
         CredUser credUser,
-        int? clientId,
+        XuiV3Client client,
         int page,
+        bool fromSearch,
+        XuiOperationTiming operationTiming,
         CancellationToken cancellationToken)
     {
-        using var operationTiming = XuiOperationTiming.Start();
-        var client = await GetOwnedClientByIdAsync(credUser.TelegramUserId, clientId, cancellationToken);
-        if (client == null)
-        {
-            LogXuiOperationOutcome(
-                "حذف اکانت نسخه ۳",
-                "اکانت پیدا نشد یا قبلاً حذف شده است",
-                credUser,
-                operationTiming,
-                source: "search");
-            await botClient.SendMessage(
-                chatId: chatId,
-                text: "اکانت مورد نظر برای حذف پیدا نشد یا قبلاً حذف شده است.",
-                cancellationToken: cancellationToken);
-            return;
-        }
-
+        var source = fromSearch ? "search" : "list";
         var serverInfo = BuildConfiguredPanelServerInfo();
         var deleteResponse = await ApiServicev3.DeleteClientAsync(serverInfo, _configuration, client.Email, cancellationToken);
         if (!deleteResponse.Success)
@@ -7094,7 +5602,7 @@ public partial class XuiV3BotFlowService
                 credUser,
                 operationTiming,
                 accountEmail: client.Email,
-                source: "search");
+                source: source);
             await SendOrEditTextAsync(
                 botClient,
                 chatId,
@@ -7102,7 +5610,9 @@ public partial class XuiV3BotFlowService
                 $"حذف اکانت ناموفق بود.\n{deleteResponse.Msg}",
                 replyMarkup: new InlineKeyboardMarkup(new[]
                 {
-                    new[] { InlineKeyboardButton.WithCallbackData("بازگشت", XuiV3PurchaseCallbacks.AccountSearchView(client.Id, page)) },
+                    new[] { InlineKeyboardButton.WithCallbackData("بازگشت", BindAccount(AccountProof(client, credUser.TelegramUserId), fromSearch
+                        ? XuiV3PurchaseCallbacks.AccountSearchView(client.Id, page)
+                        : XuiV3PurchaseCallbacks.AccountView(client.Id, page))) },
                     new[] { InlineKeyboardButton.WithCallbackData("بازگشت به منوی اصلی", XuiV3PurchaseCallbacks.Home()) }
                 }),
                 cancellationToken: cancellationToken);
@@ -7110,7 +5620,7 @@ public partial class XuiV3BotFlowService
         }
 
         await _activityLog.LogBotActionAsync(
-            "xui_v3_account_deleted_by_user_search",
+            fromSearch ? "xui_v3_account_deleted_by_user_search" : "xui_v3_account_deleted_by_user",
             credUser,
             false,
             new Dictionary<string, object>
@@ -7122,14 +5632,14 @@ public partial class XuiV3BotFlowService
                 ["totalElapsedMs"] = (long)operationTiming.TotalElapsed.TotalMilliseconds
             },
             cancellationToken);
-        LogAccountDelete(client, credUser, "search", operationTiming.Snapshot());
+        LogAccountDelete(client, credUser, source, operationTiming.Snapshot());
         await QueueGozargahSyncBestEffortAsync(
-            "search-delete",
+            fromSearch ? "search-delete" : "delete",
             () => _gozargahSiteSyncService.QueueDeleteAsync(
                 ResolveGozargahSiteOwnerTelegramUserId(credUser),
                 credUser.TelegramUserId,
                 client,
-                $"delete-search-{client.Email}-{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}",
+                $"delete-{(fromSearch ? "search-" : "")}{client.Email}-{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}",
                 ResolveGozargahTenantBotId(),
                 cancellationToken: cancellationToken));
 
@@ -7139,67 +5649,70 @@ public partial class XuiV3BotFlowService
             messageId,
             $"اکانت با موفقیت حذف شد.\n\nاکانت: <code>{Html(client.Email)}</code>",
             ParseMode.Html,
-            new InlineKeyboardMarkup(new[]
+            new InlineKeyboardMarkup(fromSearch ? new[]
             {
                 new[] { InlineKeyboardButton.WithCallbackData("بازگشت به نتایج جستجو", XuiV3PurchaseCallbacks.AccountSearchList(page)) },
                 new[] { InlineKeyboardButton.WithCallbackData("بازگشت به لیست کلی", XuiV3PurchaseCallbacks.AccountList(0)) },
+                new[] { InlineKeyboardButton.WithCallbackData("بازگشت به منوی اصلی", XuiV3PurchaseCallbacks.Home()) }
+            } : new[]
+            {
+                new[] { InlineKeyboardButton.WithCallbackData("بازگشت به لیست", XuiV3PurchaseCallbacks.AccountList(page)) },
                 new[] { InlineKeyboardButton.WithCallbackData("بازگشت به منوی اصلی", XuiV3PurchaseCallbacks.Home()) }
             }),
             cancellationToken);
     }
 
     /// <summary>
-    /// Enables or disables an ownership-verified search result and rebuilds the same complete search account card.
+    /// Enables or disables a verified account and rebuilds its complete card.
     /// </summary>
-    /// <param name="botClient">Telegram client for the bot that received the search-state callback.</param>
+    /// <param name="botClient">Telegram client for the bot that received the account-state callback.</param>
     /// <param name="chatId">Telegram chat containing the selected account card.</param>
     /// <param name="messageId">Account-card message id to edit, or zero to send a new card.</param>
     /// <param name="credUser">Current bot user whose Telegram id must own the panel client.</param>
-    /// <param name="clientId">Numeric XUI client id selected from the search result.</param>
-    /// <param name="page">Zero-based search page retained by the rebuilt action menu.</param>
+    /// <param name="client">Verified account from this update, including the current owner and stable identity.</param>
+    /// <param name="page">Zero-based source page retained by the rebuilt action menu.</param>
+    /// <param name="fromSearch">True preserves the search return path and source labels.</param>
     /// <param name="enable"><c>true</c> to enable the account; <c>false</c> to disable it.</param>
+    /// <param name="operationTiming">Required timer including the ownership lookup; disposed by the dispatcher.</param>
     /// <param name="cancellationToken">Token that cancels panel, audit-log, and Telegram operations.</param>
     /// <returns>A task that completes after rejection, panel failure, or updated-card delivery.</returns>
     /// <remarks>
     /// Ownership is revalidated before the panel mutation. Wallets, orders, and conversation state are unchanged. On
-    /// success the shared menu preserves search navigation and restores configuration retrieval for either state.
-    /// Terminal outcomes are centrally audited with panel API and total elapsed durations.
+    /// success the shared menu preserves navigation and restores configuration retrieval for either state.
+    /// Terminal outcomes are centrally audited with panel API and total elapsed durations. A transport failure
+    /// does not prove rejection; ask the customer to refresh instead of retrying the panel mutation.
     /// </remarks>
-    private async Task HandleAccountSearchStateCallbackAsync(
+    private async Task HandleAccountStateCallbackAsync(
         ITelegramBotClient botClient,
         ChatId chatId,
         int messageId,
         CredUser credUser,
-        int? clientId,
+        XuiV3Client client,
         int page,
+        bool fromSearch,
         bool enable,
+        XuiOperationTiming operationTiming,
         CancellationToken cancellationToken)
     {
-        using var operationTiming = XuiOperationTiming.Start();
-        var client = await GetOwnedClientByIdAsync(credUser.TelegramUserId, clientId, cancellationToken);
-        if (client == null)
+        var serverInfo = BuildConfiguredPanelServerInfo();
+        XuiV3ApiResponse<Newtonsoft.Json.Linq.JToken> updateResponse;
+        try
+        {
+            updateResponse = await ApiServicev3.SetVerifiedClientEnabledAsync(
+                serverInfo, _configuration, client, enable, credUser.TelegramUserId, cancellationToken);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested &&
+            ex is HttpRequestException or XuiV3ApiException or OperationCanceledException or JsonException)
         {
             LogXuiOperationOutcome(
                 enable ? "فعال‌سازی اکانت نسخه ۳" : "غیرفعال‌سازی اکانت نسخه ۳",
-                "اکانت پیدا نشد یا مجاز نبود",
-                credUser,
-                operationTiming,
-                source: "search");
-            await botClient.SendMessage(
-                chatId: chatId,
-                text: "اکانت مورد نظر پیدا نشد یا متعلق به حساب شما نیست.",
-                cancellationToken: cancellationToken);
+                $"نتیجه نامشخص ({ex.GetType().Name})", credUser, operationTiming, accountEmail: client.Email,
+                source: fromSearch ? "search" : "list");
+            await botClient.SendMessage(chatId,
+                "نتیجهٔ تغییر وضعیت مشخص نیست. لطفاً وضعیت اکانت را دوباره از فهرست بررسی کنید.",
+                replyMarkup: BuildChangeLinkResultKeyboard(page, fromSearch), cancellationToken: cancellationToken);
             return;
         }
-
-        var serverInfo = BuildConfiguredPanelServerInfo();
-        var updateResponse = await ApiServicev3.SetClientEnabledAsync(
-            serverInfo,
-            _configuration,
-            client.Email,
-            enable,
-            credUser.TelegramUserId,
-            cancellationToken);
         if (!updateResponse.Success)
         {
             LogXuiOperationOutcome(
@@ -7208,19 +5721,21 @@ public partial class XuiV3BotFlowService
                 credUser,
                 operationTiming,
                 accountEmail: client.Email,
-                source: "search");
+                source: fromSearch ? "search" : "list");
             await SendOrEditTextAsync(
                 botClient,
                 chatId,
                 messageId,
                 $"متاسفانه عملیات مورد نظر انجام نشد.\n{updateResponse.Msg}",
-                replyMarkup: BuildAccountDetailsKeyboard(client, page, IsClientRenewable(client), fromSearch: true),
+                replyMarkup: BuildAccountDetailsKeyboard(client, credUser.TelegramUserId, page, IsClientRenewable(client), fromSearch),
                 cancellationToken: cancellationToken);
             return;
         }
 
         await _activityLog.LogBotActionAsync(
-            enable ? "xui_v3_account_enabled_search" : "xui_v3_account_disabled_search",
+            fromSearch
+                ? (enable ? "xui_v3_account_enabled_search" : "xui_v3_account_disabled_search")
+                : (enable ? "xui_v3_account_enabled" : "xui_v3_account_disabled"),
             credUser,
             false,
             new Dictionary<string, object>
@@ -7228,7 +5743,8 @@ public partial class XuiV3BotFlowService
                 ["accountEmail"] = client.Email,
                 ["panelUrl"] = serverInfo.Url,
                 ["rootPath"] = serverInfo.RootPath,
-                ["source"] = "account_search_callback",
+                ["source"] = fromSearch ? "account_search_callback" : "account_callback",
+                ["clientId"] = client.Id,
                 ["panelApiElapsedMs"] = (long)operationTiming.PanelApiElapsed.TotalMilliseconds,
                 ["totalElapsedMs"] = (long)operationTiming.TotalElapsed.TotalMilliseconds
             },
@@ -7241,7 +5757,7 @@ public partial class XuiV3BotFlowService
             messageId,
             BuildV3ClientInfo(client, serverInfo, credUser.IsColleague, IsClientRenewable(client)),
             ParseMode.Html,
-            BuildAccountDetailsKeyboard(client, page, IsClientRenewable(client), fromSearch: true),
+            BuildAccountDetailsKeyboard(client, credUser.TelegramUserId, page, IsClientRenewable(client), fromSearch),
             cancellationToken);
         LogXuiOperationOutcome(
             enable ? "فعال‌سازی اکانت نسخه ۳" : "غیرفعال‌سازی اکانت نسخه ۳",
@@ -7249,7 +5765,7 @@ public partial class XuiV3BotFlowService
             credUser,
             operationTiming,
             accountEmail: client.Email,
-            source: "search");
+            source: fromSearch ? "search" : "list");
     }
 
     /// <summary>Verifies the selected account and prepares this user's bot-scoped comment-entry step.</summary>
@@ -7257,7 +5773,7 @@ public partial class XuiV3BotFlowService
     /// <param name="chatId">Telegram destination chat id in the active bot, not an internal user or tenant database id.</param>
     /// <param name="messageId">Telegram message id to edit; zero or null, as allowed by the signature, requests a new message.</param>
     /// <param name="credUser">Detached global credentials profile for the actor; wallet balances and personal fields must not enter diagnostics.</param>
-    /// <param name="clientId">Positive external XUI client id selected by the account callback; ownership is checked before allowing edits.</param>
+    /// <param name="client">Current owned record verified by the management boundary before starting comment entry.</param>
     /// <param name="page">Zero-based account-list page used when returning from comment entry.</param>
     /// <param name="fromSearch">True restores account-search navigation; false restores the paged account list.</param>
     /// <param name="cancellationToken">Cancellation of state persistence, panel lookups or mutations, and Telegram delivery for this execution.</param>
@@ -7268,27 +5784,21 @@ public partial class XuiV3BotFlowService
         ChatId chatId,
         int messageId,
         CredUser credUser,
-        int? clientId,
+        XuiV3Client client,
         int page,
         bool fromSearch,
         CancellationToken cancellationToken)
     {
-        var client = await GetOwnedClientByIdAsync(credUser.TelegramUserId, clientId, cancellationToken);
-        if (client == null)
-        {
-            await botClient.SendMessage(
-                chatId: chatId,
-                text: "اکانت مورد نظر برای تغییر کامنت پیدا نشد یا متعلق به حساب شما نیست.",
-                cancellationToken: cancellationToken);
-            return;
-        }
-
+        var proof = AccountProof(client, credUser.TelegramUserId);
+        var command = fromSearch ? XuiV3PurchaseCallbacks.AccountSearchComment(client.Id, page)
+            : XuiV3PurchaseCallbacks.AccountComment(client.Id, page);
+        // Save the signed target, not a reusable number that may be reassigned before the next text.
         await _state.SaveUserStatus(new User
         {
             Id = credUser.TelegramUserId,
             Flow = AccountCommentFlowName,
             LastStep = AccountCommentStepText,
-            ConfigLink = client.Id.ToString(),
+            ConfigLink = proof.Bind(command) ?? string.Empty,
             SubLink = page.ToString(),
             SelectedCountry = fromSearch ? AccountCommentSourceSearch : AccountCommentSourceList
         });
@@ -7309,7 +5819,7 @@ public partial class XuiV3BotFlowService
             ParseMode.Html,
             new InlineKeyboardMarkup(new[]
             {
-                new[] { InlineKeyboardButton.WithCallbackData("بازگشت", backCallback) },
+                new[] { InlineKeyboardButton.WithCallbackData("بازگشت", BindAccount(proof, backCallback)) },
                 new[] { InlineKeyboardButton.WithCallbackData("بازگشت به منوی اصلی", XuiV3PurchaseCallbacks.Home()) }
             }),
             cancellationToken);
@@ -7323,6 +5833,7 @@ public partial class XuiV3BotFlowService
     /// <param name="messageId">Source message id retained for flow context; the success result is sent separately.</param>
     /// <param name="credUser">Current bot user whose Telegram id must own the panel client.</param>
     /// <param name="clientId">Numeric XUI client id saved by the comment flow.</param>
+    /// <param name="command">Signed comment command from this sender's bot-scoped step; never log.</param>
     /// <param name="page">Zero-based list or search page restored by the refreshed menu.</param>
     /// <param name="fromSearch"><c>true</c> for search callbacks; <c>false</c> for account-list callbacks.</param>
     /// <param name="newComment">Validated non-empty customer comment text to merge with bot metadata.</param>
@@ -7341,6 +5852,7 @@ public partial class XuiV3BotFlowService
         int messageId,
         CredUser credUser,
         int clientId,
+        string command,
         int page,
         bool fromSearch,
         string newComment,
@@ -7348,7 +5860,7 @@ public partial class XuiV3BotFlowService
         CancellationToken cancellationToken)
     {
         using var operationTiming = XuiOperationTiming.Start();
-        var client = await GetOwnedClientByIdAsync(credUser.TelegramUserId, clientId, cancellationToken);
+        var client = await ReadManagedAccountAsync(clientId, command, credUser.TelegramUserId, cancellationToken);
         if (client == null)
         {
             LogXuiOperationOutcome(
@@ -7409,6 +5921,7 @@ public partial class XuiV3BotFlowService
             parseMode: ParseMode.Html,
             replyMarkup: BuildAccountDetailsKeyboard(
                 client,
+                credUser.TelegramUserId,
                 page,
                 IsClientRenewable(client),
                 fromSearch),
@@ -7427,13 +5940,7 @@ public partial class XuiV3BotFlowService
     /// </summary>
     /// <param name="botClient">Telegram client for the owned or tenant bot that received the account callback.</param>
     /// <param name="chatId">Telegram chat that receives a separate configuration message or UTF-8 document.</param>
-    /// <param name="credUser">
-    /// Bot-scoped credential record for the requesting customer. Its numeric Telegram id is the ownership boundary.
-    /// </param>
-    /// <param name="clientId">
-    /// Numeric XUI client id carried by the callback. The value is not trusted until the panel client is reloaded and
-    /// matched to <paramref name="credUser"/>.
-    /// </param>
+    /// <param name="client">Current panel client verified against both the signed selection and live owner.</param>
     /// <param name="cancellationToken">Token that cancels panel reads and Telegram delivery.</param>
     /// <returns>A task that completes after a safe rejection, explanatory empty result, message, or document is sent.</returns>
     /// <remarks>
@@ -7450,41 +5957,9 @@ public partial class XuiV3BotFlowService
     private async Task HandleAccountConfigsCallbackAsync(
         ITelegramBotClient botClient,
         ChatId chatId,
-        CredUser credUser,
-        int? clientId,
+        XuiV3Client client,
         CancellationToken cancellationToken)
     {
-        XuiV3Client client;
-        try
-        {
-            client = await GetOwnedClientByIdAsync(credUser.TelegramUserId, clientId, cancellationToken);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(
-                "XUI v3 account ownership lookup failed before configuration retrieval. clientId={ClientId}, failureType={FailureType}",
-                clientId,
-                ex.GetType().Name);
-            await botClient.SendMessage(
-                chatId: chatId,
-                text: "دریافت اطلاعات اکانت موقتاً انجام نشد. لطفاً کمی بعد دوباره تلاش کنید.",
-                cancellationToken: cancellationToken);
-            return;
-        }
-
-        if (client == null)
-        {
-            await botClient.SendMessage(
-                chatId: chatId,
-                text: "اکانت مورد نظر پیدا نشد یا متعلق به حساب شما نیست.",
-                cancellationToken: cancellationToken);
-            return;
-        }
-
         var serverInfo = BuildConfiguredPanelServerInfo();
         var links = new List<string>();
 
@@ -7908,66 +6383,42 @@ public partial class XuiV3BotFlowService
         return builder.ToString();
     }
 
-    private static InlineKeyboardMarkup BuildAccountListKeyboard(
-        IReadOnlyList<XuiV3Client> pageAccounts,
-        int page,
-        int totalPages)
+    /// <summary>Builds a single list or search pager with an individually bound view button for each account.</summary>
+    /// <param name="pageAccounts">Owned current panel rows on this page only, possibly empty.</param>
+    /// <param name="actor">Authenticated Telegram sender id in the current owned or tenant bot.</param>
+    /// <param name="page">Zero-based bounded source page.</param>
+    /// <param name="totalPages">Positive page count for this result set.</param>
+    /// <param name="fromSearch">True for filtered results, false for all owned accounts.</param>
+    /// <returns>Inline keyboard containing no panel credentials. Pagination confers no management rights.</returns>
+    /// <remarks>The same action proof and ownership boundary apply to both sources.</remarks>
+    /// <example><code>var menu = BuildAccountListKeyboard(rows, senderId, 0, 1);</code></example>
+    internal InlineKeyboardMarkup BuildAccountListKeyboard(
+        IReadOnlyList<XuiV3Client> pageAccounts, long actor, int page, int totalPages, bool fromSearch = false)
     {
         var rows = new List<InlineKeyboardButton[]>();
         foreach (var client in pageAccounts)
         {
             var marker = IsExpiredOrDepleted(client) ? "🪫 " : "";
-            rows.Add(new[]
-            {
-                InlineKeyboardButton.WithCallbackData(
-                    $"{marker}{client.Email}",
-                    XuiV3PurchaseCallbacks.AccountView(client.Id, page))
-            });
+            var view = fromSearch
+                ? XuiV3PurchaseCallbacks.AccountSearchView(client.Id, page)
+                : XuiV3PurchaseCallbacks.AccountView(client.Id, page);
+            rows.Add(new[] { InlineKeyboardButton.WithCallbackData(
+                $"{marker}{client.Email}", BindAccount(AccountProof(client, actor), view)) });
         }
 
+        Func<int, string> navigate = fromSearch ? XuiV3PurchaseCallbacks.AccountSearchList : XuiV3PurchaseCallbacks.AccountList;
         var nav = new List<InlineKeyboardButton>();
         if (page > 0)
-            nav.Add(InlineKeyboardButton.WithCallbackData("قبلی", XuiV3PurchaseCallbacks.AccountList(page - 1)));
+            nav.Add(InlineKeyboardButton.WithCallbackData("قبلی", navigate(page - 1)));
         if (page < totalPages - 1)
-            nav.Add(InlineKeyboardButton.WithCallbackData("بعدی", XuiV3PurchaseCallbacks.AccountList(page + 1)));
+            nav.Add(InlineKeyboardButton.WithCallbackData("بعدی", navigate(page + 1)));
         if (nav.Count > 0)
             rows.Add(nav.ToArray());
 
-        rows.Add(new[] { InlineKeyboardButton.WithCallbackData("🔎 جستجوی اکانت", XuiV3PurchaseCallbacks.AccountSearchStart()) });
+        rows.Add(new[] { InlineKeyboardButton.WithCallbackData(fromSearch ? "جستجوی جدید" : "🔎 جستجوی اکانت", XuiV3PurchaseCallbacks.AccountSearchStart()) });
+        if (fromSearch)
+            rows.Add(new[] { InlineKeyboardButton.WithCallbackData("بازگشت به لیست کلی", XuiV3PurchaseCallbacks.AccountList(0)) });
         rows.Add(new[] { InlineKeyboardButton.WithCallbackData("بازگشت به منوی اصلی", XuiV3PurchaseCallbacks.Home()) });
-
-        return new InlineKeyboardMarkup(rows);
-    }
-
-    private static InlineKeyboardMarkup BuildAccountSearchListKeyboard(
-        IReadOnlyList<XuiV3Client> pageAccounts,
-        int page,
-        int totalPages)
-    {
-        var rows = new List<InlineKeyboardButton[]>();
-        foreach (var client in pageAccounts)
-        {
-            var marker = IsExpiredOrDepleted(client) ? "🪫 " : "";
-            rows.Add(new[]
-            {
-                InlineKeyboardButton.WithCallbackData(
-                    $"{marker}{client.Email}",
-                    XuiV3PurchaseCallbacks.AccountSearchView(client.Id, page))
-            });
-        }
-
-        var nav = new List<InlineKeyboardButton>();
-        if (page > 0)
-            nav.Add(InlineKeyboardButton.WithCallbackData("قبلی", XuiV3PurchaseCallbacks.AccountSearchList(page - 1)));
-        if (page < totalPages - 1)
-            nav.Add(InlineKeyboardButton.WithCallbackData("بعدی", XuiV3PurchaseCallbacks.AccountSearchList(page + 1)));
-        if (nav.Count > 0)
-            rows.Add(nav.ToArray());
-
-        rows.Add(new[] { InlineKeyboardButton.WithCallbackData("جستجوی جدید", XuiV3PurchaseCallbacks.AccountSearchStart()) });
-        rows.Add(new[] { InlineKeyboardButton.WithCallbackData("بازگشت به لیست کلی", XuiV3PurchaseCallbacks.AccountList(0)) });
-        rows.Add(new[] { InlineKeyboardButton.WithCallbackData("بازگشت به منوی اصلی", XuiV3PurchaseCallbacks.Home()) });
-
         return new InlineKeyboardMarkup(rows);
     }
 
@@ -7977,6 +6428,7 @@ public partial class XuiV3BotFlowService
     /// <param name="client">
     /// Panel client already verified as belonging to the Telegram user who will receive the keyboard.
     /// </param>
+    /// <param name="actor">Positive Telegram sender id used to bind actions to the recipient and current bot.</param>
     /// <param name="page">
     /// Zero-based source page restored by subsequent account actions. Negative values are normalized by callback
     /// builders.
@@ -7994,18 +6446,19 @@ public partial class XuiV3BotFlowService
     /// </returns>
     /// <remarks>
     /// Configuration retrieval is deliberately available for both active and inactive owned accounts. This builder
-    /// never establishes authorization by itself; every callback handler reloads the numeric client id and rechecks
+    /// never establishes authorization by itself; every callback handler reloads the account and verifies both the signed identity and
     /// Telegram ownership before reading or changing panel data. UUID/SubId results that are not owned by the current
     /// user continue to use the restricted search keyboard and therefore never receive this action menu.
     /// </remarks>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="client"/> is <c>null</c>.</exception>
     /// <example>
     /// <code>
-    /// var keyboard = BuildAccountDetailsKeyboard(client, page: 1, canRenew: true, fromSearch: true);
+    /// var keyboard = BuildAccountDetailsKeyboard(client, senderId, page: 1, canRenew: true, fromSearch: true);
     /// </code>
     /// </example>
-    private static InlineKeyboardMarkup BuildAccountDetailsKeyboard(
+    internal InlineKeyboardMarkup BuildAccountDetailsKeyboard(
         XuiV3Client client,
+        long actor,
         int page,
         bool canRenew,
         bool fromSearch = false)
@@ -8021,42 +6474,43 @@ public partial class XuiV3BotFlowService
             rows.Add(new[] { InlineKeyboardButton.WithCallbackData("تمدید اکانت", renewCallback) });
         }
 
+        var proof = AccountProof(client, actor);
         rows.Add(new[]
         {
             InlineKeyboardButton.WithCallbackData(
                 "دریافت کانفیگ‌ها",
-                XuiV3PurchaseCallbacks.AccountConfigs(client.Id))
+                BindAccount(proof, XuiV3PurchaseCallbacks.AccountConfigs(client.Id)))
         });
         rows.Add(new[]
         {
             InlineKeyboardButton.WithCallbackData(
                 "تغییر لینک",
-                fromSearch
+                BindAccount(proof, fromSearch
                     ? XuiV3PurchaseCallbacks.AccountSearchChangeLink(client.Id, page)
-                    : XuiV3PurchaseCallbacks.AccountChangeLink(client.Id, page))
+                    : XuiV3PurchaseCallbacks.AccountChangeLink(client.Id, page)))
         });
         rows.Add(new[]
         {
             InlineKeyboardButton.WithCallbackData(
                 "تغییر کامنت",
-                fromSearch
+                BindAccount(proof, fromSearch
                     ? XuiV3PurchaseCallbacks.AccountSearchComment(client.Id, page)
-                    : XuiV3PurchaseCallbacks.AccountComment(client.Id, page))
+                    : XuiV3PurchaseCallbacks.AccountComment(client.Id, page)))
         });
         rows.Add(new[]
         {
             InlineKeyboardButton.WithCallbackData(
                 "حذف همین اکانت",
-                fromSearch
+                BindAccount(proof, fromSearch
                     ? XuiV3PurchaseCallbacks.AccountSearchDeleteAsk(client.Id, page)
-                    : XuiV3PurchaseCallbacks.AccountDeleteAsk(client.Id, page))
+                    : XuiV3PurchaseCallbacks.AccountDeleteAsk(client.Id, page)))
         });
 
         var actionText = client.Enable ? "غیرفعال کردن" : "فعال کردن";
         var stateCallback = fromSearch
             ? XuiV3PurchaseCallbacks.AccountSearchState(client.Id, !client.Enable, page)
             : XuiV3PurchaseCallbacks.AccountState(client.Id, !client.Enable, page);
-        rows.Add(new[] { InlineKeyboardButton.WithCallbackData(actionText, stateCallback) });
+        rows.Add(new[] { InlineKeyboardButton.WithCallbackData(actionText, BindAccount(proof, stateCallback)) });
 
         if (fromSearch)
         {
@@ -8129,47 +6583,6 @@ public partial class XuiV3BotFlowService
             new[] { InlineKeyboardButton.WithCallbackData("بازگشت به لیست کلی", XuiV3PurchaseCallbacks.AccountList(0)) },
             new[] { InlineKeyboardButton.WithCallbackData("بازگشت به منوی اصلی", XuiV3PurchaseCallbacks.Home()) }
         });
-    }
-
-    /// <summary>
-    /// Sends a sequence of prefiltered owned account cards using the same complete action keyboard as paged lists.
-    /// </summary>
-    /// <param name="botClient">Telegram client for the owned or tenant bot receiving the account-status request.</param>
-    /// <param name="chatId">Telegram chat that receives the heading and one message per account.</param>
-    /// <param name="isColleague">Whether colleague-specific account presentation rules apply to card text.</param>
-    /// <param name="serverInfo">Configured XUI server used to build each displayed subscription link.</param>
-    /// <param name="clients">
-    /// Clients already filtered to the requesting Telegram owner. The collection may be empty but must not include
-    /// accounts belonging to another user because the full action keyboard assumes an owned card.
-    /// </param>
-    /// <param name="cancellationToken">Token that cancels Telegram delivery.</param>
-    /// <returns>A task that completes after the heading and all account cards have been sent.</returns>
-    /// <remarks>
-    /// This presentation helper performs no panel read or mutation. Callback handlers still revalidate ownership when
-    /// a button is clicked, including the read-only configuration action available to active and inactive accounts.
-    /// </remarks>
-    private async Task SendV3AccountsInfoAsync(
-        ITelegramBotClient botClient,
-        ChatId chatId,
-        bool isColleague,
-        ServerInfo serverInfo,
-        List<XuiV3Client> clients,
-        CancellationToken cancellationToken)
-    {
-        await botClient.SendMessage(
-            chatId: chatId,
-            text: "✅ وضعیت اکانت‌های شما به شرح زیر است:",
-            cancellationToken: cancellationToken);
-
-        foreach (var client in clients)
-        {
-            await botClient.SendMessage(
-                chatId: chatId,
-                text: BuildV3ClientInfo(client, serverInfo, isColleague, IsClientRenewable(client)),
-                parseMode: ParseMode.Html,
-                replyMarkup: BuildAccountDetailsKeyboard(client, 0, IsClientRenewable(client)),
-                cancellationToken: cancellationToken);
-        }
     }
 
     /// <summary>Builds current catalog sale choices with customer family labels and live category switches.</summary>
@@ -9032,17 +7445,17 @@ public partial class XuiV3BotFlowService
         if (!response.Success)
             return null;
 
-        var normalizedUuid = XuiV3RenewalOperationStore.NormalizeUuid(authorizedClient.Uuid);
-        var normalizedEmail = XuiV3RenewalOperationStore.NormalizeEmail(authorizedClient.Email);
+        var normalizedUuid = Adminbot.Domain.Renewals.RenewalIdentity.NormalizeUuid(authorizedClient.Uuid);
+        var normalizedEmail = Adminbot.Domain.Renewals.RenewalIdentity.NormalizeEmail(authorizedClient.Email);
         var matches = (response.Obj ?? new List<XuiV3Client>())
             .Where(x =>
                 string.Equals(
-                    XuiV3RenewalOperationStore.NormalizeEmail(x.Email),
+                    Adminbot.Domain.Renewals.RenewalIdentity.NormalizeEmail(x.Email),
                     normalizedEmail,
                     StringComparison.Ordinal) &&
                 (string.IsNullOrEmpty(normalizedUuid) ||
                  string.Equals(
-                     XuiV3RenewalOperationStore.NormalizeUuid(x.Uuid),
+                     Adminbot.Domain.Renewals.RenewalIdentity.NormalizeUuid(x.Uuid),
                      normalizedUuid,
                      StringComparison.Ordinal)))
             .Take(2)
@@ -9133,16 +7546,31 @@ public partial class XuiV3BotFlowService
         }
     }
 
-    private static bool ClientBelongsToUser(XuiV3Client client, long telegramUserId)
+    /// <summary>Reads original ownership evidence for management and tenant renewal warnings.</summary>
+    /// <param name="client">Nullable XUI client from the current panel; never log its raw comment.</param>
+    /// <returns>Original numeric owner evidence and optional originating store, or a non-authorizing default.</returns>
+    /// <remarks>The latest renewal actor and store merchant are not owners. Older trials can carry only a tenant id.</remarks>
+    /// <example><code>var own = ReadAccountOwnership(client).MatchesStoreCustomer(senderId, tenantId);</code></example>
+    internal static AccountOwnership ReadAccountOwnership(XuiV3Client client)
     {
-        if (client == null)
-            return false;
-
-        if (client.TgId == telegramUserId)
-            return true;
-
+        if (client == null) return default;
         var metadata = TryReadMetadata(client.Comment);
-        return metadata?.TelegramUserId == telegramUserId;
+        var origin = string.IsNullOrWhiteSpace(metadata?.CreatedByBotId) ? metadata?.TenantBotId : metadata.CreatedByBotId;
+        return new(client.TgId, metadata?.TelegramUserId, origin);
+    }
+
+    /// <summary>Checks customer management access in the receiving bot, independently of permission to pay for a renewal.</summary>
+    /// <param name="client">Nullable client loaded from XUI, not a callback-supplied account owner.</param>
+    /// <param name="telegramUserId">Authenticated positive Telegram sender id, never a username or delivery chat.</param>
+    /// <returns>True for owner evidence in the current scope. An exact external renewal lock is not sufficient.</returns>
+    /// <remarks>Conflicting owner ids are rejected. Tenant customers must also match the creator store when recorded.</remarks>
+    /// <example><code>if (!ClientBelongsToUser(client, senderId)) return;</code></example>
+    internal static bool ClientBelongsToUser(XuiV3Client client, long telegramUserId)
+    {
+        // Skip parsing unrelated comments on large lists: a different explicit owner can never be overridden.
+        if (client == null || telegramUserId <= 0 || (client.TgId > 0 && client.TgId != telegramUserId))
+            return false;
+        return CustomerAccess(telegramUserId).CanManage(ReadAccountOwnership(client));
     }
 
     private static bool ClientHasAccountCounter(XuiV3Client client, int accountCounter)
@@ -9601,7 +8029,8 @@ public partial class XuiV3BotFlowService
     /// <summary>
     /// Builds the final purchase confirmation keyboard and optionally exposes the Gozargah site wallet.
     /// </summary>
-    /// <param name="selection">Current XUI v3 purchase selection encoded into callback data.</param>
+    /// <param name="selection">Validated purchase terms for legacy confirmations still open during upgrade.</param>
+    /// <param name="quoteId">Current bot-scoped session. New previews emit only the short opaque binding.</param>
     /// <param name="canUseSiteWallet">
     /// <c>true</c> when the latest Gozargah website wallet precheck found an existing, non-banned user with
     /// enough balance for the selected purchase amount.
@@ -9611,20 +8040,25 @@ public partial class XuiV3BotFlowService
     /// </returns>
     /// <remarks>
     /// The callback handler repeats the website wallet precheck because balances can change after this keyboard is rendered.
+    /// A wallet callback only selects a route; it is not itself evidence of payment.
     /// </remarks>
-    private InlineKeyboardMarkup BuildPurchaseConfirmKeyboard(XuiV3PurchaseSelection selection, bool canUseSiteWallet = false)
+    /// <example><code>var keyboard = BuildPurchaseConfirmKeyboard(selection, saved.PurchaseSessionId, allowSite);</code></example>
+    private InlineKeyboardMarkup BuildPurchaseConfirmKeyboard(XuiV3PurchaseSelection selection, string quoteId, bool canUseSiteWallet = false)
     {
+        var bound = PurchaseQuote.IsBound(quoteId);
+        var botPay = bound ? $"x3:ok:{quoteId}" : XuiV3PurchaseCallbacks.Confirm(selection);
+        var sitePay = bound ? $"x3:sitepay:{quoteId}" : XuiV3PurchaseCallbacks.SiteWalletConfirm(selection);
         var rows = new List<InlineKeyboardButton[]>
         {
             new[]
             {
-                InlineKeyboardButton.WithCallbackData("تایید با کیف پول ربات", XuiV3PurchaseCallbacks.Confirm(selection)),
+                InlineKeyboardButton.WithCallbackData("تایید با کیف پول ربات", botPay),
                 InlineKeyboardButton.WithCallbackData("انصراف", XuiV3PurchaseCallbacks.Cancel())
             }
         };
 
         if (canUseSiteWallet)
-            rows.Insert(0, new[] { InlineKeyboardButton.WithCallbackData("پرداخت با کیف پول سایت گذرگاه", XuiV3PurchaseCallbacks.SiteWalletConfirm(selection)) });
+            rows.Insert(0, new[] { InlineKeyboardButton.WithCallbackData("پرداخت با کیف پول سایت گذرگاه", sitePay) });
 
         rows.Add(new[] { InlineKeyboardButton.WithCallbackData("بازگشت", XuiV3PurchaseCallbacks.BackToServices()) });
         return new InlineKeyboardMarkup(rows);
@@ -9858,40 +8292,6 @@ public partial class XuiV3BotFlowService
                 ex,
                 "Gozargah sync enqueue failed after XUI operation. operation={Operation}",
                 operation);
-        }
-    }
-
-    /// <summary>
-    /// Deletes accounts that were created before a post-create website-wallet debit failed.
-    /// </summary>
-    /// <param name="serverInfo">Configured XUI v3 panel descriptor.</param>
-    /// <param name="createdAccounts">Accounts created in the current purchase attempt.</param>
-    /// <param name="cancellationToken">Cancellation token for panel delete calls.</param>
-    /// <returns>A task that completes after best-effort rollback attempts finish.</returns>
-    /// <remarks>
-    /// This is a compensation path, not a transaction. It prevents accidental delivery after unpaid site-wallet
-    /// failures, but failures are logged and still require admin review.
-    /// </remarks>
-    private async Task TryRollbackCreatedAccountsAsync(
-        ServerInfo serverInfo,
-        IEnumerable<XuiV3AccountCreationResult> createdAccounts,
-        CancellationToken cancellationToken)
-    {
-        foreach (var account in createdAccounts ?? Enumerable.Empty<XuiV3AccountCreationResult>())
-        {
-            if (string.IsNullOrWhiteSpace(account.Email))
-                continue;
-
-            try
-            {
-                var deleteResponse = await ApiServicev3.DeleteClientAsync(serverInfo, _configuration, account.Email, cancellationToken);
-                if (!deleteResponse.Success)
-                    _logger.LogWarning("Rollback delete failed for Gozargah site wallet purchase. email={Email}, msg={Message}", account.Email, deleteResponse.Msg);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Rollback delete threw for Gozargah site wallet purchase. email={Email}", account.Email);
-            }
         }
     }
 
@@ -10881,8 +9281,8 @@ public partial class XuiV3BotFlowService
     /// inbounds are detached. Traffic is restored only when a counter decreased, using the greater of current and
     /// snapshot values so legitimate traffic accrued during the operation is never reduced. A fresh post-mutation
     /// observation is reused for subsequent pure comparisons until another mutation occurs; every repair invalidates
-    /// it and requires read-back. Final identity, field, inbound and traffic checks always run. A reused email with a
-    /// different numeric client id is never repaired, even when list and detail both describe that replacement.
+    /// it and requires read-back. A different client number, UUID or customer is never a correctable
+    /// preservation difference, even if both endpoints agree about the replacement.
     /// </remarks>
     private async Task<XuiV3LinkChangePreservationResult> ReconcileChangedLinkStateAsync(
         ServerInfo serverInfo,
@@ -10906,9 +9306,9 @@ public partial class XuiV3BotFlowService
                 observationStatus: stateResult.ObservationStatus);
 
         var state = stateResult.State;
-        if (state.Client.Id != snapshot.ClientId)
+        if (!IsReplacementAccount(state.Client, snapshot.ClientId, expectedPayload))
             return XuiV3LinkChangePreservationResult.Failed(
-                "post-update-identity", "The replacement email belongs to a different numeric client id.", state);
+                "post-update-identity", "The replacement identity or owner could not be proved.", state);
         var differences = GetPreservedChangeLinkDifferences(state.Client, snapshot.ClientId, expectedPayload);
         if (differences.HasCriticalDifferences)
         {
@@ -10955,7 +9355,7 @@ public partial class XuiV3BotFlowService
                     observationStatus: stateResult.ObservationStatus,
                     differences: differences.Differences);
             state = stateResult.State;
-            if (state.Client.Id != snapshot.ClientId)
+            if (!IsReplacementAccount(state.Client, snapshot.ClientId, expectedPayload))
                 return XuiV3LinkChangePreservationResult.Failed(
                     "corrective-read-identity", "The client identity changed during corrective read-back.", state);
             differences = GetPreservedChangeLinkDifferences(state.Client, snapshot.ClientId, expectedPayload);
@@ -11042,7 +9442,7 @@ public partial class XuiV3BotFlowService
                 differences: differences.Differences);
         state = stateResult.State;
 
-        if (state.Client.Id != snapshot.ClientId)
+        if (!IsReplacementAccount(state.Client, snapshot.ClientId, expectedPayload))
             return XuiV3LinkChangePreservationResult.Failed(
                 "post-inbound-identity", "The client identity changed during inbound read-back.", state);
         var trafficRestored = false;
@@ -11095,6 +9495,9 @@ public partial class XuiV3BotFlowService
                 differences.Differences);
 
         var finalState = finalResult.State;
+        if (!IsReplacementAccount(finalState.Client, snapshot.ClientId, expectedPayload))
+            return XuiV3LinkChangePreservationResult.Failed(
+                "final-identity", "The client identity changed during final verification.", finalState);
         differences = GetPreservedChangeLinkDifferences(finalState.Client, snapshot.ClientId, expectedPayload);
         if (differences.HasCriticalDifferences)
             return XuiV3LinkChangePreservationResult.Failed(
@@ -12186,12 +10589,14 @@ public partial class XuiV3BotFlowService
     /// Builds confirmation and cancellation callbacks for one unmutated operation.
     /// </summary>
     /// <param name="operation">Awaiting-confirmation operation owned by the current bot and user.</param>
-    /// <returns>Inline keyboard whose mutation callbacks carry only the random operation key.</returns>
-    private static InlineKeyboardMarkup BuildChangeLinkConfirmationKeyboard(XuiV3LinkChangeOperation operation)
+    /// <param name="proof">Original account proof binding the confirm action to the current bot and sender.</param>
+    /// <returns>Signed confirmation and a cancel button with no power to confirm.</returns>
+    /// <remarks>The durable operation key alone is not permission to change the link.</remarks>
+    private static InlineKeyboardMarkup BuildChangeLinkConfirmationKeyboard(XuiV3LinkChangeOperation operation, Adminbot.Application.Accounts.AccountActionProof proof)
     {
         return new InlineKeyboardMarkup(new[]
         {
-            new[] { InlineKeyboardButton.WithCallbackData("✅ تأیید نهایی تغییر لینک", XuiV3PurchaseCallbacks.AccountChangeLinkConfirm(operation.OperationKey)) },
+            new[] { InlineKeyboardButton.WithCallbackData("✅ تأیید نهایی تغییر لینک", BindAccount(proof, XuiV3PurchaseCallbacks.AccountChangeLinkConfirm(operation.OperationKey))) },
             new[] { InlineKeyboardButton.WithCallbackData("انصراف", XuiV3PurchaseCallbacks.AccountChangeLinkCancel(operation.OperationKey)) },
             new[]
             {
@@ -12315,37 +10720,29 @@ public partial class XuiV3BotFlowService
         => string.Equals(operation?.Source, AccountCommentSourceSearch, StringComparison.Ordinal);
 
     /// <summary>
-    /// Builds navigation after a completed or safely aborted link change.
+    /// Builds safe navigation after a link change or an inconclusive enabled-state update.
     /// </summary>
-    /// <param name="clientId">Stable numeric XUI client id.</param>
     /// <param name="page">Zero-based source page.</param>
     /// <param name="fromSearch">Whether navigation returns to search results.</param>
-    /// <returns>Inline account-detail, source-list, and main-menu navigation.</returns>
-    private static InlineKeyboardMarkup BuildChangeLinkResultKeyboard(int clientId, int page, bool fromSearch)
+    /// <param name="client">Optional verified current client; never infer an identity from a failed operation.</param>
+    /// <param name="actor">Authenticated Telegram user id for that client, or zero for navigation only.</param>
+    /// <returns>Source navigation, with a signed detail shortcut only for a known current client.</returns>
+    /// <remarks>A completed rename uses the new identity, not the pre-change signature.</remarks>
+    /// <example><code>var menu = BuildChangeLinkResultKeyboard(page, fromSearch, verified, sender);</code></example>
+    private InlineKeyboardMarkup BuildChangeLinkResultKeyboard(int page, bool fromSearch, XuiV3Client client = null, long actor = 0)
     {
-        return new InlineKeyboardMarkup(new[]
+        var rows = new List<InlineKeyboardButton[]>();
+        if (client != null)
         {
-            new[]
-            {
-                InlineKeyboardButton.WithCallbackData(
-                    "مشاهده مشخصات",
-                    fromSearch
-                        ? XuiV3PurchaseCallbacks.AccountSearchView(clientId, page)
-                        : XuiV3PurchaseCallbacks.AccountView(clientId, page))
-            },
-            new[]
-            {
-                InlineKeyboardButton.WithCallbackData(
-                    fromSearch ? "بازگشت به نتایج جستجو" : "بازگشت به لیست",
-                    fromSearch
-                        ? XuiV3PurchaseCallbacks.AccountSearchList(page)
-                        : XuiV3PurchaseCallbacks.AccountList(page))
-            },
-            new[]
-            {
-                InlineKeyboardButton.WithCallbackData("بازگشت به منوی اصلی", XuiV3PurchaseCallbacks.Home())
-            }
-        });
+            var view = fromSearch ? XuiV3PurchaseCallbacks.AccountSearchView(client.Id, page)
+                : XuiV3PurchaseCallbacks.AccountView(client.Id, page);
+            rows.Add(new[] { InlineKeyboardButton.WithCallbackData("مشاهده مشخصات", BindAccount(AccountProof(client, actor), view)) });
+        }
+        rows.Add(new[] { InlineKeyboardButton.WithCallbackData(
+            fromSearch ? "بازگشت به نتایج جستجو" : "بازگشت به لیست",
+            fromSearch ? XuiV3PurchaseCallbacks.AccountSearchList(page) : XuiV3PurchaseCallbacks.AccountList(page)) });
+        rows.Add(new[] { InlineKeyboardButton.WithCallbackData("بازگشت به منوی اصلی", XuiV3PurchaseCallbacks.Home()) });
+        return new InlineKeyboardMarkup(rows);
     }
 
     private static string BuildChangeLinkSuccessText(
@@ -12639,204 +11036,6 @@ public partial class XuiV3BotFlowService
         return text.ToString();
     }
 
-    /// <summary>
-    /// Enables or disables an owned XUI client and rebuilds its complete account card on the originating list page.
-    /// </summary>
-    /// <param name="botClient">Telegram client for the owned or tenant bot that received the callback.</param>
-    /// <param name="chatId">Telegram chat containing the account card to update.</param>
-    /// <param name="messageId">Message id of the account card, or zero when a new card must be sent.</param>
-    /// <param name="credUser">
-    /// Bot-scoped credential record for the Telegram user. Its Telegram id is used to revalidate account ownership.
-    /// </param>
-    /// <param name="clientId">Numeric panel client id from the callback; a missing or non-positive value is rejected.</param>
-    /// <param name="page">
-    /// Zero-based owned-account list page restored after the panel mutation. Legacy callbacks use page zero.
-    /// </param>
-    /// <param name="enable"><c>true</c> to enable the client; <c>false</c> to disable it.</param>
-    /// <param name="cancellationToken">Token that cancels panel, activity-log, and Telegram operations.</param>
-    /// <returns>A task that completes after rejection or after the updated account card has been delivered.</returns>
-    /// <remarks>
-    /// The method reloads the panel client list and checks Telegram ownership before mutation. A successful update
-    /// keeps the account card on its previous page and restores the same full action menu, including read-only
-    /// configuration retrieval. It does not change wallet, order, renewal, or conversation-state records. Every
-    /// terminal panel outcome includes API and total elapsed durations in the private central audit.
-    /// The ownership preflight is a foreground-bounded read; its expiry occurs before any enable/disable POST.
-    /// </remarks>
-    /// <exception cref="OperationCanceledException">The current update is cancelled before its account-card delivery completes.</exception>
-    /// <example><code>await HandleAccountStateCallbackAsync(botClient, chatId, messageId, profile, callbackClientId, page: 0, enable: true, cancellationToken: token);</code></example>
-    private async Task HandleAccountStateCallbackAsync(
-        ITelegramBotClient botClient,
-        ChatId chatId,
-        int messageId,
-        CredUser credUser,
-        int? clientId,
-        int page,
-        bool enable,
-        CancellationToken cancellationToken)
-    {
-        if (clientId == null || clientId <= 0)
-        {
-            await botClient.SendMessage(
-                chatId: chatId,
-                text: "شناسه اکانت معتبر نیست.",
-                cancellationToken: cancellationToken);
-            return;
-        }
-
-        using var operationTiming = XuiOperationTiming.Start();
-        try
-        {
-            var serverInfo = BuildConfiguredPanelServerInfo();
-            Console.WriteLine($"[XUIv3] account state callback user={credUser.TelegramUserId}, clientId={clientId}, enable={enable}, panel={serverInfo.Url}, rootPath={serverInfo.RootPath}");
-
-            var clientsResponse = await ApiServicev3.GetClientsAsync(serverInfo, _configuration, cancellationToken, XuiV3RequestExecutionPolicy.ForegroundRead);
-            if (!clientsResponse.Success)
-            {
-                LogXuiOperationOutcome(
-                    enable ? "فعال‌سازی اکانت نسخه ۳" : "غیرفعال‌سازی اکانت نسخه ۳",
-                    "دریافت لیست از پنل ناموفق بود",
-                    credUser,
-                    operationTiming,
-                    source: "list");
-                await botClient.SendMessage(
-                    chatId: chatId,
-                    text: $"دریافت اطلاعات اکانت ناموفق بود.\n{clientsResponse.Msg}",
-                    cancellationToken: cancellationToken);
-                return;
-            }
-
-            var client = clientsResponse.Obj?.FirstOrDefault(c => c.Id == clientId.Value);
-            if (client == null || !ClientBelongsToUser(client, credUser.TelegramUserId))
-            {
-                LogXuiOperationOutcome(
-                    enable ? "فعال‌سازی اکانت نسخه ۳" : "غیرفعال‌سازی اکانت نسخه ۳",
-                    "اکانت پیدا نشد یا مجاز نبود",
-                    credUser,
-                    operationTiming,
-                    source: "list");
-                await botClient.SendMessage(
-                    chatId: chatId,
-                    text: "اکانت مورد نظر پیدا نشد یا متعلق به حساب شما نیست.",
-                    cancellationToken: cancellationToken);
-                return;
-            }
-
-            var updateResponse = await ApiServicev3.SetClientEnabledAsync(
-                serverInfo,
-                _configuration,
-                client.Email,
-                enable,
-                credUser.TelegramUserId,
-                cancellationToken);
-            if (!updateResponse.Success)
-            {
-                await _activityLog.LogWarningAsync(
-                    "xui_v3_account_state_callback_failed",
-                    credUser,
-                    false,
-                    new Dictionary<string, object>
-                    {
-                        ["clientId"] = clientId,
-                        ["accountEmail"] = client.Email,
-                        ["requestedAction"] = enable ? "enable" : "disable",
-                        ["message"] = updateResponse.Msg ?? string.Empty
-                    },
-                    cancellationToken);
-
-                LogXuiOperationOutcome(
-                    enable ? "فعال‌سازی اکانت نسخه ۳" : "غیرفعال‌سازی اکانت نسخه ۳",
-                    "پنل تغییر را رد کرد",
-                    credUser,
-                    operationTiming,
-                    accountEmail: client.Email,
-                    source: "list");
-
-                await botClient.SendMessage(
-                    chatId: chatId,
-                    text: $"متاسفانه عملیات مورد نظر انجام نشد.\n{updateResponse.Msg}",
-                    cancellationToken: cancellationToken);
-                return;
-            }
-
-            await _activityLog.LogBotActionAsync(
-                enable ? "xui_v3_account_enabled" : "xui_v3_account_disabled",
-                credUser,
-                false,
-                new Dictionary<string, object>
-                {
-                    ["clientId"] = clientId,
-                    ["accountEmail"] = client.Email,
-                    ["panelUrl"] = serverInfo.Url,
-                    ["rootPath"] = serverInfo.RootPath,
-                    ["source"] = "account_callback",
-                    ["panelApiElapsedMs"] = (long)operationTiming.PanelApiElapsed.TotalMilliseconds,
-                    ["totalElapsedMs"] = (long)operationTiming.TotalElapsed.TotalMilliseconds
-                },
-                cancellationToken);
-
-            client.Enable = enable;
-            var updatedText = BuildV3ClientInfo(client, serverInfo, credUser.IsColleague, IsClientRenewable(client));
-            var updatedKeyboard = BuildAccountDetailsKeyboard(
-                client,
-                page,
-                IsClientRenewable(client));
-
-            if (messageId != 0)
-            {
-                await SafeEditMessageTextAsync(
-                    botClient,
-                    chatId: chatId,
-                    messageId: messageId,
-                    text: updatedText,
-                    parseMode: ParseMode.Html,
-                    replyMarkup: updatedKeyboard,
-                    cancellationToken: cancellationToken);
-            }
-            else
-            {
-                await botClient.SendMessage(
-                    chatId: chatId,
-                    text: updatedText,
-                    parseMode: ParseMode.Html,
-                    replyMarkup: updatedKeyboard,
-                    cancellationToken: cancellationToken);
-            }
-
-            LogXuiOperationOutcome(
-                enable ? "فعال‌سازی اکانت نسخه ۳" : "غیرفعال‌سازی اکانت نسخه ۳",
-                "موفق",
-                credUser,
-                operationTiming,
-                accountEmail: client.Email,
-                source: "list");
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[XUIv3] account state callback exception user={credUser.TelegramUserId}, clientId={clientId}, enable={enable}: {ex}");
-            await _activityLog.LogErrorAsync(
-                "xui_v3_account_state_callback_exception",
-                ex,
-                credUser,
-                false,
-                new Dictionary<string, object>
-                {
-                    ["clientId"] = clientId,
-                    ["requestedAction"] = enable ? "enable" : "disable"
-                },
-                cancellationToken);
-            LogXuiOperationOutcome(
-                enable ? "فعال‌سازی اکانت نسخه ۳" : "غیرفعال‌سازی اکانت نسخه ۳",
-                $"خطا ({ex.GetType().Name})",
-                credUser,
-                operationTiming,
-                source: "list");
-            await botClient.SendMessage(
-                chatId: chatId,
-                text: "در انجام عملیات خطا رخ داد. جزئیات در ترمینال ثبت شد.",
-                cancellationToken: cancellationToken);
-        }
-    }
-
     private static string FormatV3Expiry(long expiryTime)
     {
         if (expiryTime < 0)
@@ -12979,18 +11178,21 @@ public partial class XuiV3BotFlowService
         return builder.ToString();
     }
 
-    private static List<string> DeserializeEmailList(string raw)
+    /// <summary>Loads the signed expired-account preview for the current conversation.</summary>
+    /// <param name="raw">Optional bot-scoped JSON array saved before asking for confirmation; never log it.</param>
+    /// <returns>Ordinal set of candidate proofs; missing, invalid and null entries confer no rights.</returns>
+    /// <remarks>Only proofs recomputed from live owned expired clients can match this set.</remarks>
+    /// <example><code>var selection = ReadExpiredAccountSelection(user.SubLink);</code></example>
+    private static HashSet<string> ReadExpiredAccountSelection(string raw)
     {
-        if (string.IsNullOrWhiteSpace(raw))
-            return new List<string>();
-
         try
         {
-            return JsonConvert.DeserializeObject<List<string>>(raw) ?? new List<string>();
+            var values = JsonConvert.DeserializeObject<List<string>>(raw ?? "[]");
+            return values?.Where(value => !string.IsNullOrWhiteSpace(value)).ToHashSet(StringComparer.Ordinal) ?? new(StringComparer.Ordinal);
         }
-        catch
+        catch (JsonException)
         {
-            return new List<string>();
+            return new(StringComparer.Ordinal);
         }
     }
 

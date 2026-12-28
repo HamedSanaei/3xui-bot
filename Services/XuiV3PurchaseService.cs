@@ -1,6 +1,10 @@
+using Adminbot.Domain.Orders;
 using Microsoft.EntityFrameworkCore;
 using Adminbot.Domain;
 using Adminbot.Domain.Logging;
+using Adminbot.Domain.Pricing;
+using Adminbot.Telegram.Formatting;
+using Adminbot.Telegram.Tariffs;
 using Adminbot.Utils;
 using Newtonsoft.Json;
 using Microsoft.Extensions.Configuration;
@@ -12,7 +16,8 @@ public class XuiV3PurchaseService
     /// <summary>Maximum custom duration that configuration and customer input may request, in whole days.</summary>
     public const int MaxCustomDurationDays = 365;
 
-    public const int MaxBulkAccountCount = 10;
+    /// <summary>Maximum accepted accounts per order, including manually issued batches.</summary>
+    public const int MaxBulkAccountCount = PurchaseBatch.MaximumQuantity;
 
     /// <summary>
     /// Normalizes an optional account comment before it is persisted in XUI metadata.
@@ -50,13 +55,15 @@ public class XuiV3PurchaseService
 
     private readonly IConfiguration _configuration;
     private readonly AppConfig _appConfig;
+    /// <summary>Production's validated catalog owner; isolated tools with plain configuration retain their file reader.</summary>
+    private readonly RuntimeConfigurationProvider _runtime;
     private readonly XuiV3CreationOperationStore _creationOperations;
 
     /// <summary>Shared live global sale/renewal permission, checked explicitly at unpaid admission rather than inside pricing or paid settlement.</summary>
     public IServiceSalesAvailability SalesAvailability { get; }
 
     /// <summary>Creates the shared catalog and durable provisioning service.</summary>
-    /// <param name="configuration">Required runtime pricing and private transport configuration.</param>
+    /// <param name="configuration">Required private host root with validated settings and catalog, or a standalone tool's configuration.</param>
     /// <param name="contextFactory">Optional factory override for isolated tooling; production injects its configured users.db factory.</param>
     /// <param name="salesAvailability">Optional explicit global policy. Production DI supplies the shared singleton; isolated callers without one receive a real policy initialized from their own configuration flags.</param>
     /// <remarks>Retains catalog configuration and a context factory; no live database context is shared across customer provisioning calls. Pricing/audience resolvers remain independent of sale versus renewal permission so accepted payments can settle.</remarks>
@@ -66,9 +73,10 @@ public class XuiV3PurchaseService
         IServiceSalesAvailability salesAvailability = null)
     {
         _configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
+        _runtime = (configuration as IConfigurationRoot)?.Providers.OfType<RuntimeConfigurationProvider>().SingleOrDefault();
         _appConfig = configuration.Get<AppConfig>() ?? new AppConfig();
         SalesAvailability = salesAvailability ?? new ServiceSalesAvailabilityService(_appConfig,
-            Path.GetFullPath("./Data/configuration.json"),
+            _runtime?.Source.EditorPath(nameof(AppConfig.NormalSaleEnabled)) ?? Path.GetFullPath("./Data/configuration.json"),
             Microsoft.Extensions.Logging.Abstractions.NullLogger<ServiceSalesAvailabilityService>.Instance);
         _creationOperations = new(contextFactory ?? new UserDbContextFactory(
             new Microsoft.EntityFrameworkCore.DbContextOptionsBuilder<UserDbContext>()
@@ -83,9 +91,8 @@ public class XuiV3PurchaseService
     /// only after metered rules and opt-in unlimited fixed-tenant-price rules validate successfully.
     /// </returns>
     /// <remarks>
-    /// The file is re-read on every call, so operational changes to duration availability and prices take effect
-    /// without mutating database state. Invalid financial values fail before a wallet debit, tenant order, or XUI
-    /// account creation can use them.
+    /// The host detaches one complete validated generation. A rejected reload retains the last good generation.
+    /// Isolated callers without a host provider still read and validate their own file on demand.
     /// </remarks>
     /// <exception cref="FileNotFoundException">Thrown when the configured catalog file does not exist.</exception>
     /// <exception cref="InvalidOperationException">
@@ -100,6 +107,7 @@ public class XuiV3PurchaseService
     /// </example>
     public XuiV3ServicePlanCatalog LoadCatalog()
     {
+        if (_runtime?.Capture() is { } snapshot) return snapshot.Detached();
         var catalog = XuiV3ServicePlanCatalog.Load(_appConfig.XuiV3ServicePlansPath);
         ValidateCatalogPricingConfiguration(catalog);
         return catalog;
@@ -290,7 +298,20 @@ public class XuiV3PurchaseService
 
         // One authoritative enabled-service lookup for the whole class, so the commercial path and the placement-only
         // path can never disagree about which catalog entries exist or are switched on.
-        var service = FindService(selection.ServiceKey);
+        return ResolveOnService(FindService(selection.ServiceKey), selection, isColleague, adminActorTelegramUserId.HasValue);
+    }
+
+    /// <summary>Resolves a single role against a service already selected from a validated generation.</summary>
+    /// <param name="service">Detached, enabled global service matched by the caller to the selection.</param>
+    /// <param name="selection">Required metered GB and duration or unlimited key, not proof of audience eligibility.</param>
+    /// <param name="isColleague">True for the colleague cost in toman; false for the public price.</param>
+    /// <param name="adminIssuance">True only after the caller has authenticated a configured administrator; never true during checkout.</param>
+    /// <returns>One unit in whole toman with placement and quota, not a settlement or authorization receipt.</returns>
+    /// <remarks>No catalog reads or wallet effects. Both tenant roles can reuse the same detached definition.</remarks>
+    /// <exception cref="InvalidOperationException">The requested volume, duration or plan is unavailable.</exception>
+    private static XuiV3ResolvedPurchase ResolveOnService(XuiV3ServiceDefinition service, XuiV3PurchaseSelection selection,
+        bool isColleague, bool adminIssuance)
+    {
 
         if (service.IsUnlimited)
         {
@@ -318,7 +339,7 @@ public class XuiV3PurchaseService
             throw new InvalidOperationException("TrafficGb is required for metered plans.");
 
         var minimumTrafficGb = GetMinimumTrafficGb(service);
-        if (!adminActorTelegramUserId.HasValue && selection.TrafficGb.Value < minimumTrafficGb)
+        if (!adminIssuance && selection.TrafficGb.Value < minimumTrafficGb)
             throw new InvalidOperationException($"Minimum traffic for service '{service.Key}' is {minimumTrafficGb} GB.");
 
         if (!TryResolveDurationKey(service, selection.DurationKey, out var duration))
@@ -620,15 +641,12 @@ public class XuiV3PurchaseService
     /// </example>
     public static string BuildDurationSelectionText(XuiV3ServiceDefinition service, string heading)
     {
-        var prompt = heading?.TrimEnd() ?? string.Empty;
-        if (!SupportsCustomDurationDays(service))
-            return prompt;
-
-        var policy = service.CustomDurationDays;
-        return prompt +
-               "\n\nیا تعداد روز دلخواه را فقط به‌صورت عدد بفرستید." +
-               "\nمثلاً عدد 3 یعنی 3 روز." +
-               $"\nبازه مجاز: {policy.MinimumDays} تا {policy.MaximumDays} روز.";
+        var supportsCustom = SupportsCustomDurationDays(service);
+        return TariffPresenter.BuildDurationSelectionText(
+            heading,
+            supportsCustom,
+            supportsCustom ? service.CustomDurationDays.MinimumDays : 0,
+            supportsCustom ? service.CustomDurationDays.MaximumDays : 0);
     }
 
     /// <summary>
@@ -645,13 +663,10 @@ public class XuiV3PurchaseService
     /// var label = XuiV3PurchaseService.FormatDurationSelectionKey("days-3");
     /// </code>
     /// </example>
-    public static string FormatDurationSelectionKey(string durationKey)
-    {
-        if (TryParseCanonicalCustomDurationKey(durationKey, out var days))
-            return $"{days} روز (دلخواه)";
-
-        return durationKey ?? string.Empty;
-    }
+    public static string FormatDurationSelectionKey(string durationKey) =>
+        TariffPresenter.FormatDurationSelectionKey(
+            durationKey,
+            TryParseCanonicalCustomDurationKey(durationKey, out var days) ? days : null);
 
     /// <summary>
     /// Calculates every authoritative price component for one metered service account.
@@ -675,7 +690,8 @@ public class XuiV3PurchaseService
     /// </returns>
     /// <remarks>
     /// Finite formula: <c>trafficGb * pricePerGb + durationDays * pricePerDay</c>.
-    /// Lifetime formula: <c>trafficGb * pricePerGb * lifetimePriceMultiplier</c>; no daily fee is charged.
+    /// Lifetime formula: <c>trafficGb * pricePerGb * lifetimePriceMultiplier</c>; the shared metered policy
+    /// ignores daily rates and rounds only the unit total upward, before account count or storefront markup.
     /// This method has no database, wallet, Telegram, or XUI side effects.
     /// </remarks>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="service" /> or <paramref name="duration" /> is null.</exception>
@@ -715,53 +731,22 @@ public class XuiV3PurchaseService
         if (pricePerGb < 0)
             throw new InvalidOperationException($"Service '{service.Key}' cannot have a negative per-GB price.");
 
-        var trafficSubtotal = (decimal)trafficGb * pricePerGb;
-        if (trafficSubtotal > long.MaxValue)
-            throw new OverflowException($"Traffic subtotal for service '{service.Key}' exceeds the supported toman range.");
-
         var isLifetime = duration.Days == 0;
-        var pricePerDay = 0L;
-        var durationSubtotal = 0M;
-        decimal rawTotal;
-        if (isLifetime)
-        {
-            if (!double.IsFinite(service.LifetimePriceMultiplier) || service.LifetimePriceMultiplier <= 0D)
-                throw new InvalidOperationException($"Service '{service.Key}' must have a positive finite lifetime multiplier.");
-
-            // Convert the validated JSON double to decimal before multiplying money so binary floating-point error
-            // never changes the whole-toman amount charged to a wallet or tenant order.
-            var multiplier = Convert.ToDecimal(service.LifetimePriceMultiplier);
-            rawTotal = trafficSubtotal * multiplier;
-        }
-        else
-        {
-            pricePerDay = service.GetPricePerDay(isColleague);
-            if (pricePerDay < 0)
-                throw new InvalidOperationException($"Service '{service.Key}' cannot have a negative daily price.");
-
-            durationSubtotal = (decimal)duration.Days * pricePerDay;
-            if (durationSubtotal > long.MaxValue)
-                throw new OverflowException($"Duration subtotal for service '{service.Key}' exceeds the supported toman range.");
-
-            rawTotal = trafficSubtotal + durationSubtotal;
-        }
-
-        var roundedPrice = Math.Ceiling(rawTotal);
-        if (roundedPrice > long.MaxValue)
-            throw new OverflowException($"Calculated price for service '{service.Key}' exceeds the supported toman range.");
+        var pricePerDay = isLifetime ? 0L : service.GetPricePerDay(isColleague);
+        var amount = MeteredPrice.Calculate(trafficGb, duration.Days, pricePerGb, pricePerDay, service.LifetimePriceMultiplier);
 
         return new XuiV3MeteredPriceBreakdown
         {
             TrafficGb = trafficGb,
             PricePerGbToman = pricePerGb,
-            TrafficSubtotalToman = (long)trafficSubtotal,
+            TrafficSubtotalToman = (long)amount.TrafficToman,
             DurationDays = duration.Days,
             PricePerDayToman = pricePerDay,
-            DurationSubtotalToman = (long)durationSubtotal,
+            DurationSubtotalToman = (long)amount.DurationToman,
             LifetimePriceMultiplier = isLifetime ? service.LifetimePriceMultiplier : 1D,
             IsLifetime = isLifetime,
-            RawTotalToman = rawTotal,
-            TotalPriceToman = (long)roundedPrice
+            RawTotalToman = amount.RawToman,
+            TotalPriceToman = amount.TotalToman
         };
     }
 
@@ -820,7 +805,6 @@ public class XuiV3PurchaseService
     /// <example>
     /// <code>
     /// var publicRate = purchaseService.ResolveTenantPurchase(selection, isColleague: false);
-    /// var baseRate = purchaseService.ResolveTenantPurchase(selection, isColleague: true);
     /// </code>
     /// </example>
     public XuiV3ResolvedPurchase ResolveTenantPurchase(XuiV3PurchaseSelection selection, bool isColleague)
@@ -830,6 +814,18 @@ public class XuiV3PurchaseService
             throw new InvalidOperationException($"Unlimited plan '{selection?.UnlimitedPlanKey}' is not available for tenant storefronts.");
 
         return resolved;
+    }
+
+    /// <summary>Resolves both global tenant price inputs against exactly one eligible service generation.</summary>
+    /// <param name="selection">Required tenant purchase or renewal selection; no administrative bypass is allowed.</param>
+    /// <returns>Detached public and colleague unit prices in toman, sharing one selected service.</returns>
+    /// <remarks>The store applies its own manual or percentage policy afterwards. Does not reprice paid orders or touch a wallet.</remarks>
+    /// <exception cref="InvalidOperationException">The selection is unavailable or hidden from tenant customers.</exception>
+    /// <example><code>var (customer, cost) = purchases.ResolveTenantQuote(selection);</code></example>
+    internal (XuiV3ResolvedPurchase Public, XuiV3ResolvedPurchase Cost) ResolveTenantQuote(XuiV3PurchaseSelection selection)
+    {
+        var customer = ResolveTenantPurchase(selection, false);
+        return (customer, ResolveOnService(customer.Service, selection, isColleague: true, adminIssuance: false));
     }
 
     /// <summary>
@@ -890,34 +886,25 @@ public class XuiV3PurchaseService
     public static string BuildMeteredPriceBreakdownText(XuiV3ResolvedPurchase resolved)
     {
         var breakdown = resolved?.MeteredPriceBreakdown;
-        if (breakdown == null)
-            return string.Empty;
-
-        var builder = new System.Text.StringBuilder();
-        builder.AppendLine("جزئیات محاسبه قیمت هر اکانت:");
-        builder.AppendLine(
-            $"• حجم: {breakdown.TrafficGb} GB × نرخ هر گیگ {breakdown.PricePerGbToman.FormatCurrency()} " +
-            $"= جمع حجم {breakdown.TrafficSubtotalToman.FormatCurrency()}");
-
-        if (breakdown.IsLifetime)
-        {
-            var roundingText = breakdown.RawTotalToman == breakdown.TotalPriceToman
-                ? string.Empty
-                : " (گرد شده رو به بالا)";
-            builder.AppendLine(
-                $"• زمان نامحدود: جمع حجم × ضریب {FormatLifetimeMultiplier(breakdown.LifetimePriceMultiplier)} " +
-                $"= {breakdown.TotalPriceToman.FormatCurrency()}{roundingText}");
-        }
-        else
-        {
-            builder.AppendLine(
-                $"• زمان: {breakdown.DurationDays} روز × نرخ هر روز {breakdown.PricePerDayToman.FormatCurrency()} " +
-                $"= جمع زمان {breakdown.DurationSubtotalToman.FormatCurrency()}");
-        }
-
-        builder.Append($"• جمع قیمت هر اکانت: {breakdown.TotalPriceToman.FormatCurrency()}");
-        return builder.ToString();
+        return breakdown == null
+            ? string.Empty
+            : TariffPresenter.BuildMeteredPriceBreakdownText(ToBreakdownView(breakdown));
     }
+
+    /// <summary>Projects a resolved metered breakdown into the immutable presentation view.</summary>
+    /// <param name="breakdown">Authoritative breakdown returned by <see cref="CalculateMeteredPriceBreakdown"/>.</param>
+    /// <returns>Detached presentation DTO without pricing behavior.</returns>
+    private static MeteredBreakdownView ToBreakdownView(XuiV3MeteredPriceBreakdown breakdown) => new(
+        breakdown.TrafficGb,
+        breakdown.PricePerGbToman,
+        breakdown.TrafficSubtotalToman,
+        breakdown.DurationDays,
+        breakdown.PricePerDayToman,
+        breakdown.DurationSubtotalToman,
+        breakdown.LifetimePriceMultiplier,
+        breakdown.IsLifetime,
+        breakdown.RawTotalToman,
+        breakdown.TotalPriceToman);
 
     /// <summary>
     /// Checks whether a metered traffic amount satisfies the configured service minimum.
@@ -1078,6 +1065,7 @@ public class XuiV3PurchaseService
     /// var text = purchaseService.BuildSummaryText(selection, resolved);
     /// </code>
     /// </example>
+    /// <exception cref="OverflowException">The requested count times the rounded unit price exceeds whole-toman range.</exception>
     public string BuildSummaryText(
         XuiV3PurchaseSelection selection,
         XuiV3ResolvedPurchase resolved)
@@ -1086,32 +1074,19 @@ public class XuiV3PurchaseService
         ArgumentNullException.ThrowIfNull(resolved);
 
         var accountCount = NormalizeAccountCount(selection.AccountCount);
-        var totalPrice = resolved.PriceToman * accountCount;
-        var text = "سفارش جدید\n";
-        text += $"نوع سرویس: {XuiCustomerServiceText.Label(resolved.Service)}\n";
-        text += $"تعداد اکانت: {accountCount}\n";
-        text += resolved.IsUnlimited
-            ? $"حد مصرف منصفانه هر اکانت: {FormatTrafficSize(resolved.TrafficBytes, resolved.TrafficGb)}\n"
-            : $"حجم هر اکانت: {FormatTrafficSize(resolved.TrafficBytes, resolved.TrafficGb)}\n";
-
-        text += resolved.DurationDays <= 0
-            ? "مدت: نامحدود\n"
-            : $"مدت: {resolved.DurationDays} روز\n";
-
-        if (resolved.IsUnlimited)
-            text += $"تعداد کاربر مجاز: {resolved.LimitIp}\n";
-
-        var priceBreakdownText = BuildMeteredPriceBreakdownText(resolved);
-        if (!string.IsNullOrWhiteSpace(priceBreakdownText))
-            text += $"\n{priceBreakdownText}\n";
-
-        text += $"قیمت هر اکانت: {resolved.PriceToman.FormatCurrency()}\n";
-        text += $"قیمت کل: {totalPrice.FormatCurrency()}\n";
-        if (!string.IsNullOrWhiteSpace(selection.UserComment))
-            text += $"کامنت: {selection.UserComment}\n";
-
-        text += "\nبرای ساخت اکانت، تایید نهایی را بزنید.";
-        return text;
+        var totalPrice = PricePolicy.ForAccounts(resolved.PriceToman, accountCount);
+        return TariffPresenter.BuildPurchaseSummaryText(new PurchaseSummaryView(
+            ServiceSalesPolicy.GetCategory(resolved.Service),
+            accountCount,
+            resolved.IsUnlimited,
+            resolved.TrafficBytes,
+            resolved.TrafficGb,
+            resolved.DurationDays,
+            resolved.LimitIp,
+            resolved.PriceToman,
+            totalPrice,
+            selection.UserComment,
+            resolved.MeteredPriceBreakdown == null ? null : ToBreakdownView(resolved.MeteredPriceBreakdown)));
     }
 
     /// <summary>
@@ -1139,74 +1114,78 @@ public class XuiV3PurchaseService
     /// </example>
     public string BuildTariffsText(bool isColleague)
     {
-        var roleText = isColleague ? "همکار" : "کاربر عادی";
-        var builder = new System.Text.StringBuilder();
-        builder.AppendLine("📋 <b>تعرفه سرویس‌ها</b>");
-        builder.AppendLine($"نوع حساب شما: <code>{Html(roleText)}</code>");
-        builder.AppendLine();
-        builder.AppendLine("⭐ پیشنهاد ما برای استفاده روزمره، پلن‌های نامحدود با حد مصرف منصفانه است.");
-        builder.AppendLine("🛡 برای شرایط قطعی اینترنت، اختلال شدید یا شرایط جنگی، حتماً یک کانفیگ <b>نت ملی</b> با زمان انقضای <b>نامحدود</b> هم داشته باشید.");
-        builder.AppendLine("📍 در حال حاضر لوکیشن‌های آلمان، آمریکا و فنلاند فعال هستند و به‌زودی لوکیشن‌های بیشتری مثل ترکیه هم اضافه می‌شود.");
-
+        var sections = new List<OwnedTariffServiceView>();
         foreach (var service in GetEnabledServices())
         {
-            builder.AppendLine();
-            builder.AppendLine("━━━━━━━━━━━━");
-
             if (service.IsUnlimited)
             {
-                builder.AppendLine($"♾ <b>{Html(service.DisplayName)}</b>");
                 var plans = GetUnlimitedPlansForOwnedBot(service, isColleague)
                     .OrderBy(plan => plan.Days)
+                    .Select(plan => new TariffUnlimitedPlanView(
+                        plan.DisplayName,
+                        plan.Days,
+                        plan.FairUsageGb,
+                        plan.MaxUsers,
+                        plan.Price.GetForRole(isColleague)))
                     .ToList();
-
-                foreach (var plan in plans)
-                {
-                    builder.AppendLine($"• <b>{Html(plan.DisplayName)}</b>");
-                    builder.AppendLine($"  مدت: <code>{plan.Days} روز</code> | حد مصرف منصفانه: <code>{plan.FairUsageGb} GB</code>");
-                    builder.AppendLine($"  کاربران مجاز: <code>{plan.MaxUsers}</code> | قیمت: <code>{Html(plan.Price.GetForRole(isColleague).FormatCurrency())}</code>");
-                }
+                sections.Add(new OwnedTariffServiceView(
+                    service.Key,
+                    service.DisplayName,
+                    IsUnlimited: true,
+                    plans,
+                    PricePerGbToman: 0,
+                    Array.Empty<int>(),
+                    ShowDailyPrice: false,
+                    PricePerDayToman: 0,
+                    ShowLifetimeMultiplier: false,
+                    service.LifetimePriceMultiplier,
+                    Array.Empty<string>()));
             }
             else
             {
-                var titleIcon = string.Equals(service.Key, "national", StringComparison.OrdinalIgnoreCase) ? "🛡" : "🌐";
-                builder.AppendLine($"{titleIcon} <b>{Html(service.DisplayName)}</b>");
-                builder.AppendLine($"قیمت هر گیگ: <code>{Html(service.GetPricePerGb(isColleague).FormatCurrency())}</code>");
-
                 var visibleTrafficOptions = GetVisibleTrafficOptions(service);
-                if (visibleTrafficOptions.Count > 0)
-                    builder.AppendLine($"حجم‌ها: <code>{Html(string.Join(" / ", visibleTrafficOptions.Select(x => $"{x}GB")))}</code>");
-
                 var enabledDurations = GetEnabledDurationOptions(service);
                 var hasDailyPrice = (service.PricePerDay?.User ?? 0L) > 0 ||
                                     (service.PricePerDay?.Colleague ?? 0L) > 0;
-                if (hasDailyPrice && enabledDurations.Any(duration => duration.Days > 0))
-                    builder.AppendLine($"هزینه هر روز: <code>{Html(service.GetPricePerDay(isColleague).FormatCurrency())}</code>");
-                if ((hasDailyPrice || service.LifetimePriceMultiplier != 1D) &&
-                    enabledDurations.Any(duration => duration.Days == 0))
-                    builder.AppendLine($"ضریب مدت نامحدود: <code>{Html(FormatLifetimeMultiplier(service.LifetimePriceMultiplier))}</code>");
-
+                var showDailyPrice = hasDailyPrice && enabledDurations.Any(duration => duration.Days > 0);
+                var showLifetimeMultiplier = (hasDailyPrice || service.LifetimePriceMultiplier != 1D) &&
+                                             enabledDurations.Any(duration => duration.Days == 0);
                 var durations = enabledDurations
                     .OrderBy(duration => duration.Days)
                     .Select(duration => duration.Days <= 0
                         ? duration.DisplayName
                         : $"{duration.DisplayName} ({duration.Days} روز)")
-                    .ToList() ?? new List<string>();
-
-                if (durations.Count > 0)
-                    builder.AppendLine($"مدت‌ها: <code>{Html(string.Join(" / ", durations))}</code>");
+                    .ToList();
+                sections.Add(new OwnedTariffServiceView(
+                    service.Key,
+                    service.DisplayName,
+                    IsUnlimited: false,
+                    Array.Empty<TariffUnlimitedPlanView>(),
+                    service.GetPricePerGb(isColleague),
+                    visibleTrafficOptions,
+                    showDailyPrice,
+                    showDailyPrice ? service.GetPricePerDay(isColleague) : 0,
+                    showLifetimeMultiplier,
+                    service.LifetimePriceMultiplier,
+                    durations));
             }
         }
 
-        builder.AppendLine();
-        builder.AppendLine("برای خرید از «💳خرید اکانت جدید» و برای افزایش موجودی از «💰شارژ حساب کاربری» استفاده کنید.");
-        return builder.ToString();
+        return TariffPresenter.BuildOwnedTariffsHtml(isColleague, sections);
     }
 
+    /// <summary>Compares the current profile balance to a role-priced batch without reserving funds.</summary>
+    /// <param name="user">Required global credential profile with the buyer's current role and whole-toman balance.</param>
+    /// <param name="selection">Required bot-scoped catalog selection and account count to normalize.</param>
+    /// <returns>True when the supplied balance covers the entire batch; not authorization for provisioning.</returns>
+    /// <remarks>Reads the catalog only. Confirmation must separately enforce audience and funding controls.</remarks>
+    /// <exception cref="InvalidOperationException">The selected offering is not priced in the current catalog.</exception>
+    /// <exception cref="OverflowException">The batch total exceeds signed 64-bit toman.</exception>
+    /// <example><code>var sufficient = purchaseService.CanAfford(profile, selection);</code></example>
     public bool CanAfford(CredUser user, XuiV3PurchaseSelection selection)
     {
         var resolved = ResolvePurchase(selection, user.IsColleague);
-        return user.AccountBalance >= resolved.PriceToman * NormalizeAccountCount(selection.AccountCount);
+        return user.AccountBalance >= PricePolicy.ForAccounts(resolved.PriceToman, NormalizeAccountCount(selection.AccountCount));
     }
 
     private static string Html(string value)
@@ -1224,7 +1203,7 @@ public class XuiV3PurchaseService
     /// <param name="adminActorTelegramUserId">Optional authenticated Telegram sender id for admin issuance, not the owner id.
     /// A positive configured super-admin id bypasses only the customer traffic minimum; null preserves customer policy.</param>
     /// <returns>Creation proof or a safe failed result. A failed or ambiguous reservation never authorizes another addClient.</returns>
-    /// <remarks>This method creates no wallet transaction. Callers settle proven creation separately before Telegram delivery.
+    /// <remarks>Both single and owned bulk items use the same resolved provisioning path. Callers settle separately before delivery.
     /// Client identity is persisted before HTTP when the operation key is supplied; repeated calls use read-back only.</remarks>
     /// <exception cref="UnauthorizedAccessException">The supplied admin actor is not a configured super-admin.</exception>
     /// <exception cref="InvalidOperationException">The selected service, traffic, duration or pricing is invalid.</exception>
@@ -1238,8 +1217,25 @@ public class XuiV3PurchaseService
         XuiV3AccountMetadataOptions metadataOptions = null,
         long? adminActorTelegramUserId = null)
     {
-        metadataOptions ??= new XuiV3AccountMetadataOptions();
         var resolved = ResolvePurchase(selection, user.IsColleague, adminActorTelegramUserId);
+        return await CreateResolvedAccountAsync(user, serverInfo, resolved, selectedCountry,
+            metadataOptions ?? new XuiV3AccountMetadataOptions(), cancellationToken);
+    }
+
+    /// <summary>Provisions one slot against the approved terms without reading a changing catalog a second time.</summary>
+    /// <param name="user">Required payer/recipient profile identified by Telegram owner ID.</param>
+    /// <param name="serverInfo">Authenticated XUI server, never persisted in order metadata.</param>
+    /// <param name="resolved">Already authorized price, quota, duration and placement from this execution.</param>
+    /// <param name="selectedCountry">Legacy server label passed through to the existing metadata builder.</param>
+    /// <param name="metadataOptions">Item-specific key, counter, state flags and any authorized price override.</param>
+    /// <param name="cancellationToken">Cancellation before reservation, HTTP or state persistence.</param>
+    /// <returns>One creation outcome for the given slot; no debit or Telegram delivery.</returns>
+    /// <remarks>Uses the existing irrevocable POST claim and GET-only recovery.</remarks>
+    /// <example><code>var result = await CreateResolvedAccountAsync(buyer, server, plan, tag, options, token);</code></example>
+    private async Task<XuiV3AccountCreationResult> CreateResolvedAccountAsync(CredUser user, ServerInfo serverInfo,
+        XuiV3ResolvedPurchase resolved, string selectedCountry, XuiV3AccountMetadataOptions metadataOptions,
+        CancellationToken cancellationToken)
+    {
         metadataOptions.AccountCounter = await ResolveAccountCounterAsync(user, metadataOptions);
         var inboundIds = ResolveServiceInboundIds(resolved.Service);
         var trafficBytes = metadataOptions.TrafficBytes > 0 ? metadataOptions.TrafficBytes : resolved.TrafficBytes;
@@ -1473,7 +1469,9 @@ public class XuiV3PurchaseService
     /// Telegram-safe text and must not be replaced with <see cref="Exception.Message"/>.
     /// Admin issuance bypasses only the customer traffic minimum for the batch and each child account; no wallet debit
     /// is performed here and durable operation keys and recipient ownership remain unchanged.
+    /// Requested and successful totals share the same unit price. Only proven successes are eligible for delivery.
     /// </remarks>
+    /// <exception cref="OverflowException">The requested batch exceeds signed 64-bit toman before provisioning.</exception>
     /// <exception cref="UnauthorizedAccessException">The supplied admin actor is not a configured super-admin.</exception>
     /// <exception cref="InvalidOperationException">The selected service, traffic, duration or pricing is invalid.</exception>
     /// <example>
@@ -1500,6 +1498,26 @@ public class XuiV3PurchaseService
     {
         options ??= new XuiV3BulkCreateOptions();
         var resolved = ResolvePurchase(selection, user.IsColleague, adminActorTelegramUserId);
+        return await CreateApprovedBatchAsync(user, serverInfo, selection, selectedCountry, options,
+            resolved, cancellationToken, adminActorTelegramUserId);
+    }
+
+    /// <summary>Runs ordered slots at one accepted owned price, stopping immediately on any unproved creation.</summary>
+    /// <param name="user">Global credentials of the authorized buyer or administrative recipient.</param>
+    /// <param name="serverInfo">Private XUI panel pinned at admission.</param>
+    /// <param name="selection">Approved selection with original account count, never parsed from a stale callback.</param>
+    /// <param name="selectedCountry">Existing panel tag passed to the legacy creation adapter.</param>
+    /// <param name="options">Required order identity and per-item metadata; owned sales omit all price overrides.</param>
+    /// <param name="resolved">Exact snapshot validated for this audience before the first slot.</param>
+    /// <param name="cancellationToken">Cancellation between items or during external work.</param>
+    /// <param name="adminActorTelegramUserId">Null in customer flows. A positive super-admin ID must be revalidated for every manual item.</param>
+    /// <returns>Private creation proofs for the successful prefix and at most one failed slot, without charging or sending.</returns>
+    /// <remarks>Manual issuance retains per-item administrative revalidation. Recovered sales do not enter this loop.</remarks>
+    /// <example><code>var batch = await CreateApprovedBatchAsync(buyer, server, plan, tag, options, quote, token);</code></example>
+    internal async Task<XuiV3BulkCreationResult> CreateApprovedBatchAsync(CredUser user, ServerInfo serverInfo,
+        XuiV3PurchaseSelection selection, string selectedCountry, XuiV3BulkCreateOptions options,
+        XuiV3ResolvedPurchase resolved, CancellationToken cancellationToken, long? adminActorTelegramUserId = null)
+    {
         var accountCount = NormalizeAccountCount(options.AccountCount > 0 ? options.AccountCount : selection.AccountCount);
         var bulkOrderId = string.IsNullOrWhiteSpace(options.BulkOrderId)
             ? $"x3-{user.TelegramUserId}-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}"
@@ -1510,7 +1528,7 @@ public class XuiV3PurchaseService
             BulkOrderId = bulkOrderId,
             RequestedCount = accountCount,
             UnitPriceToman = options.PriceTomanOverride ?? resolved.PriceToman,
-            TotalRequestedPriceToman = (options.PriceTomanOverride ?? resolved.PriceToman) * accountCount,
+            TotalRequestedPriceToman = PricePolicy.ForAccounts(options.PriceTomanOverride ?? resolved.PriceToman, accountCount),
             ServiceKey = resolved.Service.Key,
             ServiceName = resolved.Service.DisplayName,
             IsUnlimited = resolved.IsUnlimited,
@@ -1524,7 +1542,7 @@ public class XuiV3PurchaseService
             cancellationToken.ThrowIfCancellationRequested();
             var createOptions = new XuiV3AccountMetadataOptions
             {
-                OperationKey = $"create:{bulkOrderId}:{i}",
+                OperationKey = PurchaseBatch.CreationKey(bulkOrderId, i),
                 UserComment = options.UserComment,
                 BulkOrderId = bulkOrderId,
                 BulkIndex = i,
@@ -1543,14 +1561,9 @@ public class XuiV3PurchaseService
             XuiV3AccountCreationResult created;
             try
             {
-                created = await CreateAccountAsync(
-                    user,
-                    serverInfo,
-                    selection,
-                    selectedCountry,
-                    cancellationToken,
-                    createOptions,
-                    adminActorTelegramUserId);
+                created = adminActorTelegramUserId.HasValue
+                    ? await CreateAccountAsync(user, serverInfo, selection, selectedCountry, cancellationToken, createOptions, adminActorTelegramUserId)
+                    : await CreateResolvedAccountAsync(user, serverInfo, resolved, selectedCountry, createOptions, cancellationToken);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -1591,7 +1604,7 @@ public class XuiV3PurchaseService
         }
 
         result.SuccessfulCount = result.CreatedAccounts.Count;
-        result.TotalSuccessfulPriceToman = result.UnitPriceToman * result.SuccessfulCount;
+        result.TotalSuccessfulPriceToman = PricePolicy.ForAccounts(result.UnitPriceToman, result.SuccessfulCount);
         return result;
     }
 
@@ -1601,7 +1614,7 @@ public class XuiV3PurchaseService
     /// <param name="durationDays">Positive whole-day lifetime of the test; the owned test flow passes three.</param>
     /// <returns>Positive upward-rounded total in Iranian toman, safe for a preview but not itself payment authorization.</returns>
     /// <remarks>
-    /// Uses the same finite formula as ordinary metered purchases: traffic × colleague volume rate plus days ×
+    /// The shared trial policy uses the finite metered formula: traffic × colleague volume rate plus days ×
     /// colleague daily rate. A 100 MiB national test is billed as 100/1024 GiB, not a full display GB. The ordinary
     /// purchase traffic minimum is unchanged; this explicit test policy does not enable small regular purchases.
     /// No wallet, ledger, panel, or Telegram side effect occurs. Confirmers must recheck pricing before a new debit.
@@ -1619,15 +1632,7 @@ public class XuiV3PurchaseService
         var service = FindService(serviceKey);
         if (service.IsUnlimited)
             throw new InvalidOperationException("Test services must use metered pricing.");
-        var perGb = service.GetPricePerGb(true);
-        var perDay = service.GetPricePerDay(true);
-        if (perGb < 0 || perDay < 0)
-            throw new InvalidOperationException("Colleague test rates cannot be negative.");
-        var total = decimal.Ceiling((decimal)trafficBytes / (1024L * 1024L * 1024L) * perGb
-            + (decimal)durationDays * perDay);
-        if (total > long.MaxValue) throw new OverflowException("Colleague test price exceeds the supported toman range.");
-        if (total <= 0) throw new InvalidOperationException("A paid colleague test must have a positive price.");
-        return (long)total;
+        return MeteredPrice.Trial(trafficBytes, durationDays, service.GetPricePerGb(true), service.GetPricePerDay(true));
     }
 
     /// <summary>Reserves and creates one explicit-limit free or prepaid test using a stable business operation key.</summary>
@@ -1786,26 +1791,27 @@ public class XuiV3PurchaseService
     public string BuildCreatedAccountText(XuiV3AccountCreationResult result)
     {
         if (result == null || !result.Success)
-            return $"ساخت اکانت ناموفق بود.\n{XuiV3UserSafeError.ForAccountCreation(result?.Message)}";
-
-        var trafficLabel = IsUnlimitedAccount(result.Comment) ? "حد مصرف منصفانه" : "حجم";
-        var text = "✅ اکانت شما با موفقیت ساخته شد.\n\n";
-        text += $"👤 نام اکانت: <code>{System.Net.WebUtility.HtmlEncode(result.Email)}</code>\n";
-        text += $"📦 {trafficLabel}: <b>{System.Net.WebUtility.HtmlEncode(FormatTrafficSize(result.TrafficBytes, result.TrafficGb))}</b>\n";
-        text += $"📅 تاریخ انقضا: <b>{System.Net.WebUtility.HtmlEncode(FormatExpiry(result.ExpiryTime))}</b>\n\n";
-
-        if (!string.IsNullOrWhiteSpace(result.SubLink))
         {
-            text += "🔗 سابلینک:\n";
-            text += $"<code>{System.Net.WebUtility.HtmlEncode(result.SubLink)}</code>\n\n";
-            text += "📌 برای اتصال سریع، QR Code همین پیام را اسکن کنید.";
-        }
-        else
-        {
-            text += "⚠️ سابلینک ساخته نشد. مقدار xuiV3SubLinkBaseUrl یا مسیر subscription پنل را بررسی کنید.";
+            return TariffPresenter.BuildCreatedAccountHtml(new CreatedAccountView(
+                Success: false,
+                SafeFailureMessage: XuiV3UserSafeError.ForAccountCreation(result?.Message),
+                IsUnlimited: false,
+                Email: null,
+                TrafficBytes: 0,
+                TrafficGb: 0,
+                FormattedExpiry: string.Empty,
+                SubLink: null));
         }
 
-        return text;
+        return TariffPresenter.BuildCreatedAccountHtml(new CreatedAccountView(
+            Success: true,
+            SafeFailureMessage: null,
+            IsUnlimited: IsUnlimitedAccount(result.Comment),
+            Email: result.Email,
+            TrafficBytes: result.TrafficBytes,
+            TrafficGb: result.TrafficGb,
+            FormattedExpiry: FormatExpiry(result.ExpiryTime),
+            SubLink: result.SubLink));
     }
 
     private static string FormatExpiry(long expiryTime)
@@ -1831,21 +1837,14 @@ public class XuiV3PurchaseService
         return Math.Min(accountCount, MaxBulkAccountCount);
     }
 
-    public static string FormatTrafficSize(long trafficBytes, int fallbackTrafficGb = 0)
-    {
-        if (trafficBytes <= 0 && fallbackTrafficGb > 0)
-            trafficBytes = ApiService.ConvertGBToBytes(fallbackTrafficGb);
-
-        if (trafficBytes <= 0)
-            return "نامشخص";
-
-        const decimal gb = 1024m * 1024m * 1024m;
-        const decimal mb = 1024m * 1024m;
-        if (trafficBytes >= (long)gb)
-            return $"{trafficBytes / gb:0.##} GB";
-
-        return $"{trafficBytes / mb:0.##} MB";
-    }
+    /// <summary>Formats panel traffic for the shared purchase and renewal messages.</summary>
+    /// <param name="trafficBytes">Traffic allowance in bytes, preferably the panel value.</param>
+    /// <param name="fallbackTrafficGb">Optional positive plan allowance in binary gigabytes when the byte count is unavailable.</param>
+    /// <returns>A localized size label or an unknown-size label when neither value is positive.</returns>
+    /// <remarks>These rounded display values must not be used to decide quota, eligibility or price.</remarks>
+    /// <example><code>var label = XuiV3PurchaseService.FormatTrafficSize(bytes, fallbackTrafficGb: 10);</code></example>
+    public static string FormatTrafficSize(long trafficBytes, int fallbackTrafficGb = 0) =>
+        TelegramHtml.FormatTrafficSize(trafficBytes, fallbackTrafficGb);
 
     private static bool IsUnlimitedAccount(string comment)
     {
@@ -2050,10 +2049,8 @@ public class XuiV3PurchaseService
     /// var label = XuiV3PurchaseService.FormatLifetimeMultiplier(1.2D);
     /// </code>
     /// </example>
-    public static string FormatLifetimeMultiplier(double multiplier)
-    {
-        return multiplier.ToString("0.####", System.Globalization.CultureInfo.InvariantCulture);
-    }
+    public static string FormatLifetimeMultiplier(double multiplier) =>
+        TelegramHtml.FormatLifetimeMultiplier(multiplier);
 
     /// <summary>
     /// Builds the canonical persisted key for one validated custom duration.
@@ -2149,7 +2146,7 @@ public class XuiV3PurchaseService
     /// <remarks>
     /// Validation is intentionally global rather than role-specific: a negative colleague price must be rejected
     /// even when the current caller is a normal customer, because tenant base-cost calculation may use it later.
-    /// This method has no persistence or external-service side effects.
+    /// The offline release preflight uses these same rules without persistence or external-service effects.
     /// </remarks>
     /// <exception cref="InvalidOperationException">
     /// Thrown when a metered financial or duration setting is invalid, or an enabled unlimited plan that fixes tenant
@@ -2160,7 +2157,7 @@ public class XuiV3PurchaseService
     /// ValidateCatalogPricingConfiguration(catalog);
     /// </code>
     /// </example>
-    private static void ValidateCatalogPricingConfiguration(XuiV3ServicePlanCatalog catalog)
+    internal static void ValidateCatalogPricingConfiguration(XuiV3ServicePlanCatalog catalog)
     {
         foreach (var service in catalog?.Services ?? new List<XuiV3ServiceDefinition>())
         {
@@ -2349,7 +2346,8 @@ public class XuiV3BulkCreationFailure
 /// <remarks>
 /// Callback values are transport identifiers, never authorization. Handlers must revalidate bot context, Telegram
 /// ownership, current plan configuration, and persisted state before reading private panel data or applying a side
-/// effect. Account configuration callbacks contain only a numeric client id and never SubId or protocol URLs.
+/// effect. Management builders return unsigned routes for the shared menu to bind to a client and sender;
+/// neither the routes nor their appended proof contain a raw SubId, UUID or protocol URL.
 /// </remarks>
 public static class XuiV3PurchaseCallbacks
 {
@@ -2451,9 +2449,8 @@ public static class XuiV3PurchaseCallbacks
     /// </param>
     /// <returns>Compact callback data containing only the operation, numeric client id, and UI page.</returns>
     /// <remarks>
-    /// Older Telegram messages may omit the page segment. <see cref="TryParse"/> continues to accept that shape,
-    /// and the dispatcher restores page zero. The callback does not prove ownership; handlers must reload the client
-    /// and verify its Telegram owner before changing panel state.
+    /// Bind this route before sending. Older messages without a page still parse for safe rejection, but
+    /// management requires a valid signed selection and a fresh owner check before changing panel state.
     /// </remarks>
     /// <example>
     /// <code>
@@ -2473,7 +2470,7 @@ public static class XuiV3PurchaseCallbacks
     /// </param>
     /// <returns>A short callback that contains the numeric client id and never contains SubId or proxy URLs.</returns>
     /// <remarks>
-    /// The receiving handler must reload the client and enforce Telegram ownership before requesting any links from
+    /// Sign this route before delivery. The handler must reload the client and enforce ownership before requesting links from
     /// the panel. This callback intentionally carries no panel credential, subscription id, email, or configuration.
     /// </remarks>
     /// <example>
@@ -2596,7 +2593,9 @@ public static class XuiV3PurchaseCallbacks
     /// Builds callback data for the explicit final confirmation of one persisted link-change operation.
     /// </summary>
     /// <param name="operationKey">Random users.db operation key; it must not contain panel credentials.</param>
-    /// <returns>Compact callback data that resumes exactly the saved operation.</returns>
+    /// <returns>Unsigned route for this saved operation. The menu must bind it to the current client before sending.</returns>
+    /// <remarks>The persisted operation and the live identity must agree before the confirmation claim.</remarks>
+    /// <example><code>var route = XuiV3PurchaseCallbacks.AccountChangeLinkConfirm(operation.OperationKey);</code></example>
     public static string AccountChangeLinkConfirm(string operationKey)
     {
         return $"{Prefix}:chok:{operationKey}";
@@ -2639,12 +2638,12 @@ public static class XuiV3PurchaseCallbacks
     /// <param name="callback">Parsed routing values, or <c>null</c> when the prefix/shape is invalid.</param>
     /// <returns><c>true</c> when the callback belongs to this router; otherwise <c>false</c>.</returns>
     /// <remarks>
-    /// Link-change confirmation/status actions expose only a random users.db operation key. They never carry panel
+    /// Link actions expose a random users.db key and, for confirmation, an opaque tag. They never carry panel
     /// URLs, UUIDs, credentials, or a newly generated identity and therefore cannot independently replay a mutation.
     /// Purchase callbacks may carry a <c>days-N</c> duration key, but parsing does not establish eligibility; callers
     /// must resolve it against the current custom-duration configuration before any financial or XUI operation.
-    /// Account-configuration callbacks carry only the numeric client id. Parsing does not establish Telegram ownership,
-    /// and legacy <c>acct</c> state callbacks without a page segment remain valid with a null page restored as zero.
+    /// Management parsing extracts routing fields only. Verify the complete original data including its proof;
+    /// legacy unsigned buttons may parse but must refresh the selection instead of authorizing an operation.
     /// The fixed <c>rgo</c> action contains no target identity and is valid only with matching bot-scoped renewal state.
     /// </remarks>
     public static bool TryParse(string callbackData, out XuiV3PurchaseCallback callback)
@@ -2791,11 +2790,10 @@ public class XuiV3PurchaseCallback
     public string ServiceKey { get; set; }
     /// <summary>Enable/disable account sub-action when applicable.</summary>
     public string AccountOperation { get; set; }
-    /// <summary>Stable numeric XUI client id selected by list/search actions.</summary>
+    /// <summary>Reusable panel-local client id for routing only. It cannot establish ownership or identity.</summary>
     public int? ClientId { get; set; }
     /// <summary>
-    /// Zero-based UI page restored after an account action, or <c>null</c> for legacy state callbacks that default to
-    /// page zero in the dispatcher.
+    /// Zero-based source page. An absent page on an unsigned legacy action never authorizes a mutation.
     /// </summary>
     public int? Page { get; set; }
     /// <summary>Selected traffic in GB for metered purchase/renewal actions.</summary>

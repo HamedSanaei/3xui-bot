@@ -769,11 +769,26 @@ namespace Adminbot.Domain.Logging
             return await _outbox.ReadBackupAsync();
         }
 
+        /// <summary>Resolves a usable backup route consistently for both the sender and the shutdown drain.</summary>
+        /// <param name="state">Global durable watermark and optional last bot/channel identifiers stored in the outbox.</param>
+        /// <param name="botId">Configured owned bot identifier or persisted fallback; use only on success.</param>
+        /// <param name="channelId">Normalized backup chat id or channel name; private routing data, never log it.</param>
+        /// <returns>True only if a bot and valid channel are both present; false leaves the generation pending.</returns>
+        /// <remarks>No upload, lookup or database change. Neither a blank value nor the old zero sentinel is a destination.</remarks>
+        /// <example><code>if (!TryResolveBackupDestination(state, out _, out _)) break;</code></example>
+        private bool TryResolveBackupDestination((long Requested, long Covered, string BotId, string ChannelId) state,
+            out string botId, out string channelId)
+        {
+            botId = TelegramLogDispatcherOptions.SelectDestination(_options.BackupBotId, state.BotId);
+            var route = TelegramLogDispatcherOptions.SelectDestination(_options.BackupChannelId, state.ChannelId);
+            return TelegramDestination.TryNormalize(route, out channelId, out _) && !string.IsNullOrWhiteSpace(botId);
+        }
+
         /// <summary>Consumes durable global backup generations, waking on committed payment intent or recovery timeout.</summary>
         /// <returns>The tracked backup lifetime, stopped and awaited by dispatcher disposal.</returns>
         /// <remarks>Startup reads SQLite immediately. Idle waits default to ten seconds; signals only improve latency.
         /// All requests observed before snapshot start are covered together. Later requests cause a coalesced follow-up.
-        /// Failure or a missing destination leaves the watermark pending. Neither log retry nor ACK creates intent.</remarks>
+        /// Failure or an invalid destination leaves the watermark pending for the next configured host. Neither log retry nor ACK creates intent.</remarks>
         private async Task RunBackupLoopAsync()
         {
             var token = _shutdown.Token;
@@ -807,21 +822,15 @@ namespace Adminbot.Domain.Logging
                     }
                     // This read is the snapshot boundary: any later durable request remains above Covered.
                     state = await ReadBackupStateAsync();
-                    _backupBotId = TelegramLogDispatcherOptions.SelectDestination(_options.BackupBotId, state.BotId);
-                    var resolvedBackupChannel = TelegramLogDispatcherOptions.SelectDestination(_options.BackupChannelId, state.ChannelId);
-                    // The persisted destination is validated, not merely checked for blankness: an existing outbox can
-                    // still carry the historical "0" sentinel or an unedited malformed value, and uploading to it
-                    // would throw locally instead of producing a Telegram response. The durable generation is left
-                    // pending, exactly as for a missing destination, so no backup is silently dropped or duplicated.
-                    var backupChannelValid = TelegramDestination.TryNormalize(resolvedBackupChannel, out var normalizedBackupChannel, out _);
-                    if (string.IsNullOrWhiteSpace(_backupBotId) || !backupChannelValid)
+                    if (!TryResolveBackupDestination(state, out var backupBot, out var backupChannel))
                     {
                         _options.BackupWarning("[DatabaseBackup] destination unavailable; durable generation remains pending.");
                         // Ignore producer wakes during configuration failure to bound warnings and database activity.
                         await Task.Delay(_options.BackupRecoveryInterval, token);
                         continue;
                     }
-                    _backupChannelId = normalizedBackupChannel;
+                    _backupBotId = backupBot;
+                    _backupChannelId = backupChannel;
                     var generation = state.Requested;
                     Interlocked.Exchange(ref _backupRequests, generation);
                     Interlocked.Add(ref _backupRequestsCoalesced, Math.Max(0, generation - state.Covered - 1));
@@ -894,8 +903,8 @@ namespace Adminbot.Domain.Logging
 
         /// <summary>Stops the worker, releases resources, and prints the final delivery statistics.</summary>
         /// <returns>A task completing after log shutdown and bounded backup draining.</returns>
-        /// <remarks>New durable admission closes first. Backup work receives ten seconds to drain and five seconds
-        /// for cooperative cancellation. Pending durable generations survive forced process termination.</remarks>
+        /// <remarks>New durable admission closes first. Routable backups receive up to ten seconds to drain and five
+        /// seconds for cooperative cancellation. Without a destination, skip the drain without advancing the watermark.</remarks>
         public async ValueTask DisposeAsync()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
@@ -905,7 +914,7 @@ namespace Adminbot.Domain.Logging
             while (DateTime.UtcNow < deadline)
             {
                 var state = await _outbox.ReadBackupAsync();
-                if (state.Requested <= state.Covered) break;
+                if (state.Requested <= state.Covered || !TryResolveBackupDestination(state, out _, out _)) break;
                 await Task.Delay(250);
             }
             _shutdown.Cancel();

@@ -1,5 +1,6 @@
-using System.Threading.Channels;
-using System.Collections.Concurrent;
+using Adminbot.Application.Background;
+using Adminbot.Domain.Background;
+using Adminbot.Workers;
 using System.Text;
 using Adminbot.Domain;
 using Adminbot.Utils;
@@ -13,95 +14,71 @@ using Telegram.Bot.Types.Enums;
 using Telegram.Bot.Types.ReplyMarkups;
 
 /// <summary>
-/// Queues and sends Telegram broadcast jobs with retry, progress tracking, and refreshable status messages.
+/// Sends accepted Telegram broadcast jobs from a durable cursor, with independent owner progress and tenant delivery.
 /// </summary>
 /// <remarks>
 /// A broadcast job can use two different bots: <see cref="BroadcastJob.SenderBotId"/> sends the actual
 /// recipient messages, while <see cref="BroadcastJob.StatusBotId"/> edits the admin/owner progress message.
 /// This keeps tenant broadcasts isolated to the tenant bot audience without moving the owner progress UI out
-/// of the owned bot that started the job.
+/// of the owned bot that started the job. The worker never resolves a replacement token as the original sender.
 /// </remarks>
-public class BroadcastManager : IHostedService, IDisposable
+public sealed class BroadcastManager : BackgroundService
 {
     private readonly BotClientProvider _botClientProvider;
+    private readonly BotRegistry _registry;
     private readonly ILogger<BroadcastManager> _logger;
-    private readonly Channel<BroadcastItem> _queue;
-    private readonly ConcurrentDictionary<string, BroadcastJob> _jobs = new(StringComparer.Ordinal);
-    private readonly CancellationTokenSource _shutdown = new();
-    private readonly int _delayMs;
+    private readonly IBroadcastOutbox _outbox;
+    /// <summary>Coalesces wakeups only. All recipients and recovery evidence are committed before signalling.</summary>
+    private readonly SemaphoreSlim _wake = new(0, 1);
+    private readonly TimeSpan _spacing;
     private readonly int _maxRetryCount;
-    private readonly int _capacity;
-    private Task _workerTask;
-    private int _disposed;
 
-    /// <summary>
-    /// Creates the shared broadcast queue worker.
-    /// </summary>
-    /// <param name="botClientProvider">
-    /// Runtime Telegram client provider used to resolve both sender bots and status-message bots by internal
-    /// bot id.
-    /// </param>
-    /// <param name="configuration">
-    /// Application configuration that supplies broadcast delay, retry count, and queue capacity.
-    /// </param>
-    /// <param name="logger">Logger used for broadcast delivery and worker failures.</param>
-    public BroadcastManager(
-        BotClientProvider botClientProvider,
-        IConfiguration configuration,
-        ILogger<BroadcastManager> logger)
+    /// <summary>Creates the single broadcast adapter without reading audiences or starting network traffic.</summary>
+    /// <param name="botClientProvider">Required client provider supporting an exact internal and numeric identity pair.</param>
+    /// <param name="configuration">Validated broadcast spacing in milliseconds and retry limit, from host configuration.</param>
+    /// <param name="logger">Host diagnostics. Neither message bodies nor private destination ids are logged.</param>
+    /// <param name="registry">Current enabled owned and tenant bot registry used to pin both identities.</param>
+    /// <param name="outbox">Application port for committing audience snapshots, send barriers and progress.</param>
+    /// <remarks>Outbox pages replace the process-only message backlog. A wakeup contains no payload and can be lost safely.</remarks>
+    public BroadcastManager(BotClientProvider botClientProvider, IConfiguration configuration, ILogger<BroadcastManager> logger,
+        BotRegistry registry, IBroadcastOutbox outbox)
     {
         _botClientProvider = botClientProvider;
+        _registry = registry;
         _logger = logger;
-
-        var appConfig = configuration.Get<AppConfig>() ?? new AppConfig();
-        _delayMs = Math.Max(50, appConfig.BroadcastDelayMs);
-        _maxRetryCount = Math.Max(0, appConfig.BroadcastMaxRetryCount);
-
-        _capacity = Math.Max(100, appConfig.BroadcastQueueCapacity);
-        _queue = Channel.CreateBounded<BroadcastItem>(new BoundedChannelOptions(_capacity)
-        {
-            SingleReader = true,
-            SingleWriter = false,
-            FullMode = BoundedChannelFullMode.Wait
-        });
+        _outbox = outbox;
+        var config = configuration.Get<AppConfig>() ?? new AppConfig();
+        _spacing = TimeSpan.FromMilliseconds(Math.Max(50, config.BroadcastDelayMs));
+        _maxRetryCount = Math.Max(0, config.BroadcastMaxRetryCount);
     }
 
-    /// <summary>
-    /// Starts the background broadcast queue reader.
-    /// </summary>
-    /// <param name="cancellationToken">Host shutdown token supplied by ASP.NET Core.</param>
-    /// <returns>A completed task after the queue worker has been scheduled.</returns>
-    public Task StartAsync(CancellationToken cancellationToken)
-    {
-        _workerTask ??= Task.Run(() => ProcessQueueAsync(_shutdown.Token), CancellationToken.None);
-        Console.WriteLine($"Broadcast worker started. delayMs={_delayMs}, maxRetry={_maxRetryCount}, capacity={_capacity}");
-        return Task.CompletedTask;
-    }
-
-    /// <summary>
-    /// Stops the broadcast queue reader and waits briefly for the current worker loop to exit.
-    /// </summary>
-    /// <param name="cancellationToken">Host shutdown token that limits the wait time.</param>
-    /// <returns>A task that completes when the worker has stopped or the shutdown wait has elapsed.</returns>
-    public async Task StopAsync(CancellationToken cancellationToken)
-    {
-        _queue.Writer.TryComplete();
-        _shutdown.Cancel();
-
-        if (_workerTask == null)
-            return;
-
-        try
+    /// <summary>Scans on startup, on committed submission, and on a missed wake or retry deadline.</summary>
+    /// <param name="stoppingToken">Host shutdown token for queue admission, rate limiting and Telegram requests.</param>
+    /// <returns>Completes after shutdown. An interrupted send remains fenced for local uncertainty recovery.</returns>
+    /// <remarks>Successive sends observe the configured minimum spacing even if a new job wakes the idle worker.</remarks>
+    protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
+        WorkerLoop.RunAsync(async ct =>
         {
-            await Task.WhenAny(_workerTask, Task.Delay(TimeSpan.FromSeconds(10), cancellationToken));
-        }
-        catch (OperationCanceledException)
+            if (!await ProcessNextAsync(ct)) return TimeSpan.FromSeconds(5);
+            await Task.Delay(_spacing, ct);
+            return TimeSpan.Zero;
+        }, error =>
         {
-        }
-    }
+            _logger.LogError("Broadcast scan interrupted. ErrorType={ErrorType}", error.GetType().Name);
+            return TimeSpan.FromSeconds(5);
+        }, stoppingToken, wake: _wake);
+
+    /// <summary>Processes at most one recipient, summary or expired barrier from the durable audience.</summary>
+    /// <param name="token">Host lifetime for conditional claim and Telegram delivery.</param>
+    /// <returns>True when a position was handled, including local recovery; false if no campaign was due.</returns>
+    /// <remarks>No implicit retry of a Telegram timeout. A conditional receipt write fences stale workers.</remarks>
+    /// <example><code>var active = await worker.ProcessNextAsync(token);</code></example>
+    internal Task<bool> ProcessNextAsync(CancellationToken token) =>
+        BroadcastDispatch.TryRunAsync(_outbox, SendAsync, _maxRetryCount, _spacing, token);
+
 
     /// <summary>
-    /// Creates a broadcast job and enqueues one delivery item for each destination chat.
+    /// Durably accepts one filtered broadcast audience, bound to its original confirmation and exact sender.
     /// </summary>
     /// <param name="chatIds">
     /// Numeric Telegram private chat ids that should receive the broadcast. Values less than or equal to zero
@@ -120,25 +97,31 @@ public class BroadcastManager : IHostedService, IDisposable
     /// Numeric Telegram user id of the super-admin or tenant owner who started the broadcast. Only this user
     /// or a super-admin may refresh the status callback.
     /// </param>
-    /// <param name="cancellationToken">Cancellation token for queue writes.</param>
+    /// <param name="originMessageId">Positive owned confirmation or tenant preview message id in the management chat; stable on redelivery.</param>
+    /// <param name="cancellationToken">Cancellation token for the local admission transaction.</param>
     /// <param name="senderBotId">
     /// Optional internal bot id that should send recipient messages. Pass a tenant bot id for tenant storefront
     /// broadcasts. When omitted, the current bot context is used for both delivery and status updates.
     /// </param>
     /// <returns>
-    /// The in-memory broadcast job. The caller can pass <see cref="BroadcastJob.Id"/> to
+    /// The originally accepted detached broadcast job. The caller can pass <see cref="BroadcastJob.Id"/> to
     /// <see cref="RefreshStatusMessageAsync"/> to immediately render progress.
     /// </returns>
     /// <remarks>
-    /// This method is tenant-safe only when the caller supplies an already-filtered audience. It does not read
-    /// users from any database and does not broaden the recipient list.
+    /// Callers supply an authorized audience. Only a tenant still assigned to the requester may be named
+    /// explicitly. Acceptance atomically records the recipient pages and job, then wakes the worker. The
+    /// original audience is immutable on duplicate confirmations, including after a server restart.
     /// </remarks>
+    /// <exception cref="ArgumentException">A required destination or source is missing.</exception>
+    /// <exception cref="InvalidOperationException">The current route is missing, disabled, replaced or inconsistent with a prior confirmation.</exception>
+    /// <example><code>await broadcasts.EnqueueAsync(chats, template, admin, statusId, owner, confirmationId, token);</code></example>
     public async Task<BroadcastJob> EnqueueAsync(
         IEnumerable<long> chatIds,
         BroadcastItem template,
         long adminChatId,
         int statusMessageId,
         long requestedByTelegramUserId,
+        int originMessageId,
         CancellationToken cancellationToken = default,
         string senderBotId = null)
     {
@@ -153,234 +136,135 @@ public class BroadcastManager : IHostedService, IDisposable
         var deliveryBotId = string.IsNullOrWhiteSpace(senderBotId) ? statusBotId : senderBotId;
         var job = new BroadcastJob
         {
-            Id = Guid.NewGuid().ToString("N")[..10],
+            Id = Guid.NewGuid().ToString("N"),
             AdminChatId = adminChatId,
+            OriginMessageId = originMessageId,
             StatusMessageId = statusMessageId,
             RequestedByTelegramUserId = requestedByTelegramUserId,
             Total = normalizedChatIds.Count,
             IsForward = template.IsForward,
-            BotId = statusBotId,
+            SourceChat = template.FromChatId?.ToString(),
+            SourceMessageId = template.MessageId,
+            Text = template.IsForward ? null : template.Text,
             StatusBotId = statusBotId,
+            StatusIdentity = ResolveIdentity(statusBotId, null) ?? throw new InvalidOperationException("Management route unavailable."),
             SenderBotId = deliveryBotId,
-            CreatedAtUtc = DateTime.UtcNow,
-            UpdatedAtUtc = DateTime.UtcNow
+            SenderIdentity = ResolveIdentity(deliveryBotId, string.IsNullOrWhiteSpace(senderBotId) ? null : requestedByTelegramUserId)
+                ?? throw new InvalidOperationException("Exact broadcast route unavailable.")
         };
-        _jobs[job.Id] = job;
+        if (job.IsForward ? string.IsNullOrWhiteSpace(job.SourceChat) || job.SourceMessageId <= 0 : string.IsNullOrWhiteSpace(job.Text))
+            throw new ArgumentException("Invalid broadcast template.", nameof(template));
 
-        foreach (var id in normalizedChatIds)
-        {
-            await _queue.Writer.WriteAsync(new BroadcastItem
-            {
-                JobId = job.Id,
-                ChatId = id,
-                Text = template.Text,
-                FromChatId = template.FromChatId,
-                MessageId = template.MessageId,
-                IsForward = template.IsForward,
-                BotId = job.SenderBotId
-            }, cancellationToken);
-        }
-
-        Console.WriteLine($"Broadcast queued. jobId={job.Id}, total={normalizedChatIds.Count}, admin={requestedByTelegramUserId}");
-        return job;
+        var accepted = await _outbox.AcceptAsync(job, normalizedChatIds, cancellationToken);
+        try { _wake.Release(); }
+        catch (SemaphoreFullException) { /* One outstanding wake already covers all durable jobs. */ }
+        return accepted;
     }
 
-    private async Task ProcessQueueAsync(CancellationToken cancellationToken)
+    /// <summary>Checks the current registration before enqueue and again before each durable broadcast send.</summary>
+    /// <param name="botId">Required internal key of the management or delivery bot, never a fallback key.</param>
+    /// <param name="tenantOwner">Positive Telegram user id of the requesting shop owner for tenant delivery;
+    /// null for owned management, summary and superadmin delivery.</param>
+    /// <returns>The numeric Telegram bot identity or null if disabled, reassigned, missing or of the wrong type.</returns>
+    /// <remarks>No token is stored. The delivery provider also pins the numeric id, but a transferred tenant
+    /// can keep the same token. A stored recipient page never grants authority to a new store owner.</remarks>
+    /// <example><code>var sender = ResolveIdentity(tenant.Id, user.TelegramUserId);</code></example>
+    private long? ResolveIdentity(string botId, long? tenantOwner)
     {
-        while (await _queue.Reader.WaitToReadAsync(cancellationToken))
-        {
-            while (_queue.Reader.TryRead(out var item))
-            {
-                var result = await SendWithRetryAsync(item, cancellationToken);
-                ApplyResult(item, result);
-                if (TryGetCompletedJob(item.JobId, out var job))
-                    await CompleteJobAsync(job, cancellationToken);
-
-                await DelayBetweenMessagesAsync(cancellationToken);
-            }
-        }
+        var bot = _registry.GetById(botId);
+        if (bot?.Enabled != true || !string.Equals(bot.Id, botId, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(bot.Type, tenantOwner.HasValue ? BotInstanceTypes.Tenant : BotInstanceTypes.Owned, StringComparison.OrdinalIgnoreCase) ||
+            (tenantOwner.HasValue && (tenantOwner <= 0 || bot.OwnerTelegramUserId != tenantOwner)) ||
+            TelegramBotTokenIdentity.ExtractBotId(bot.Token) is not long identity || identity <= 0)
+            return null;
+        return identity;
     }
 
-    private async Task<BroadcastSendResult> SendWithRetryAsync(BroadcastItem item, CancellationToken cancellationToken)
+    /// <summary>Executes one claimed Telegram turn and classifies only provable refusal as retryable.</summary>
+    /// <param name="turn">Detached live turn with the exact stored route and destination, never a recovered fence.</param>
+    /// <param name="token">Host cancellation; a cancelled request retains the send barrier.</param>
+    /// <returns>Safe acknowledgement, rejection, bounded deferral or uncertainty. No raw response text escapes.</returns>
+    /// <remarks>The owner summary is a separate turn. Only an explicit entity rejection permits one plain-text
+    /// fallback. An ambiguous fallback or summary, including a server error, must never be repeated.</remarks>
+    /// <exception cref="OperationCanceledException">Host shutdown interrupted a claimed send.</exception>
+    private async Task<BroadcastResult> SendAsync(BroadcastTurn turn, CancellationToken token)
     {
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            try
-            {
-                await SendAsync(item, ParseMode.Markdown, cancellationToken);
-                return BroadcastSendResult.CreateSent(item.Attempt);
-            }
-            catch (ApiRequestException ex) when (ex.ErrorCode == 429 && ex.Parameters?.RetryAfter != null)
-            {
-                item.Attempt++;
-                if (item.Attempt > _maxRetryCount)
-                {
-                    Console.WriteLine($"Broadcast failed after retry limit. jobId={item.JobId}, chatId={item.ChatId}, error={ex.Message}");
-                    return BroadcastSendResult.CreateFailed(item.Attempt, ex.ErrorCode, ex.Message);
-                }
-
-                var retryAfter = TimeSpan.FromSeconds(ex.Parameters.RetryAfter.Value + 1);
-                Console.WriteLine($"Broadcast rate limited. jobId={item.JobId}, waiting={retryAfter.TotalSeconds}s, chatId={item.ChatId}, attempt={item.Attempt}");
-
-                await Task.Delay(retryAfter, cancellationToken);
-            }
-            catch (ApiRequestException ex) when (!item.IsForward && ex.ErrorCode == 400 && LooksLikeMarkdownError(ex))
-            {
-                try
-                {
-                    await SendAsync(item, null, cancellationToken);
-                    return BroadcastSendResult.CreateSent(item.Attempt, markdownFallback: true);
-                }
-                catch (ApiRequestException fallbackEx)
-                {
-                    return ClassifyTelegramFailure(item, fallbackEx);
-                }
-            }
-            catch (ApiRequestException ex)
-            {
-                return ClassifyTelegramFailure(item, ex);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                return BroadcastSendResult.CreateFailed(item.Attempt, 0, "Broadcast stopped.");
-            }
-            catch (Exception ex)
-            {
-                item.Attempt++;
-                if (item.Attempt > _maxRetryCount)
-                {
-                    Console.WriteLine($"Broadcast failed after retry limit. jobId={item.JobId}, chatId={item.ChatId}, error={ex.Message}");
-                    return BroadcastSendResult.CreateFailed(item.Attempt, 0, ex.Message);
-                }
-
-                await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken);
-            }
-        }
-
-        return BroadcastSendResult.CreateFailed(item.Attempt, 0, "Broadcast stopped.");
-    }
-
-    private Task SendAsync(BroadcastItem item, ParseMode? parseMode, CancellationToken cancellationToken)
-    {
-        var bot = _botClientProvider.GetClient(item.BotId);
-        if (item.IsForward)
-        {
-            return bot.ForwardMessage(
-                chatId: item.ChatId,
-                fromChatId: item.FromChatId,
-                messageId: item.MessageId,
-                cancellationToken: cancellationToken);
-        }
-
-        return bot.SendMessage(
-            chatId: item.ChatId,
-            text: item.Text ?? string.Empty,
-            parseMode: parseMode ?? ParseMode.None,
-            cancellationToken: cancellationToken);
-    }
-
-    private async Task DelayBetweenMessagesAsync(CancellationToken cancellationToken)
-    {
-        if (_delayMs > 0)
-            await Task.Delay(_delayMs, cancellationToken);
-    }
-
-    private BroadcastSendResult ClassifyTelegramFailure(BroadcastItem item, ApiRequestException ex)
-    {
-        if (ex.ErrorCode == 403)
-        {
-            Console.WriteLine($"Broadcast skipped: blocked. jobId={item.JobId}, chatId={item.ChatId}");
-            return BroadcastSendResult.CreateBlocked(item.Attempt, ex.ErrorCode, ex.Message);
-        }
-
-        Console.WriteLine($"Broadcast skipped. jobId={item.JobId}, chatId={item.ChatId}, telegramErrorCode={ex.ErrorCode}, message={ex.Message}");
-        return BroadcastSendResult.CreateFailed(item.Attempt, ex.ErrorCode, ex.Message);
-    }
-
-    private void ApplyResult(BroadcastItem item, BroadcastSendResult result)
-    {
-        if (!_jobs.TryGetValue(item.JobId, out var job))
-            return;
-
-        lock (job.SyncRoot)
-        {
-            job.Processed++;
-            job.RetryAttempts += Math.Max(0, result.RetryAttempts);
-            if (result.Sent)
-                job.Sent++;
-            else if (result.Blocked)
-                job.Blocked++;
-            else
-                job.Failed++;
-
-            if (result.MarkdownFallback)
-                job.MarkdownFallbackSent++;
-
-            if (!string.IsNullOrWhiteSpace(result.ErrorMessage))
-            {
-                job.LastError = result.ErrorMessage;
-                job.LastErrorCode = result.ErrorCode;
-            }
-
-            job.UpdatedAtUtc = DateTime.UtcNow;
-        }
-    }
-
-    private bool TryGetCompletedJob(string jobId, out BroadcastJob job)
-    {
-        job = null;
-        if (string.IsNullOrWhiteSpace(jobId) || !_jobs.TryGetValue(jobId, out var current))
-            return false;
-
-        lock (current.SyncRoot)
-        {
-            if (current.CompletedAtUtc.HasValue || current.Processed < current.Total)
-                return false;
-
-            current.CompletedAtUtc = DateTime.UtcNow;
-            current.UpdatedAtUtc = current.CompletedAtUtc.Value;
-            job = current;
-            return true;
-        }
-    }
-
-    private async Task CompleteJobAsync(BroadcastJob job, CancellationToken cancellationToken)
-    {
-        await RefreshStatusMessageAsync(job.Id, cancellationToken);
-
+        var job = turn.Job;
         try
         {
-            await SendFinalSummaryAsync(job, cancellationToken);
+            var route = turn.IsSummary ? job.StatusBotId : job.SenderBotId;
+            var identity = turn.IsSummary ? job.StatusIdentity : job.SenderIdentity;
+            var tenantDelivery = !turn.IsSummary && !string.Equals(job.SenderBotId, job.StatusBotId, StringComparison.OrdinalIgnoreCase);
+            if (ResolveIdentity(route, tenantDelivery ? job.RequestedByTelegramUserId : null) != identity)
+                return new(BroadcastOutcome.Rejected);
+            var bot = _botClientProvider.GetClient(route, identity);
+            Message message;
+            var outcome = BroadcastOutcome.Sent;
+            if (turn.IsSummary)
+            {
+                await RefreshStatusMessageAsync(job.Id, token);
+                message = await bot.SendMessage(job.AdminChatId, BuildStatusText(job, finalSummary: true),
+                    parseMode: ParseMode.Html, cancellationToken: token);
+            }
+            else if (job.IsForward)
+            {
+                var source = long.TryParse(job.SourceChat, out var channel) ? new ChatId(channel) : new ChatId(job.SourceChat);
+                message = await bot.ForwardMessage(turn.ChatId, source, job.SourceMessageId, cancellationToken: token);
+            }
+            else
+            {
+                try { message = await bot.SendMessage(turn.ChatId, job.Text, parseMode: ParseMode.Markdown, cancellationToken: token); }
+                catch (ApiRequestException error) when (error.ErrorCode == 400 && LooksLikeMarkdownError(error))
+                {
+                    message = await bot.SendMessage(turn.ChatId, job.Text, cancellationToken: token);
+                    outcome = BroadcastOutcome.SentPlain;
+                }
+            }
+            return message?.MessageId > 0 ? new(outcome) : default;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (BotTransportUnavailableException error) when (error.ReasonCode is "endpoint_migration_pending" or "obsolete_endpoint_generation")
+        {
+            return new(BroadcastOutcome.Deferred, WaitSeconds: 15);
+        }
+        catch (ApiRequestException ex) when (ex.ErrorCode == 429)
+        {
+            return new(BroadcastOutcome.Deferred, 429, ex.Parameters?.RetryAfter ?? 1);
+        }
+        catch (ApiRequestException ex) when (ex.ErrorCode is >= 400 and < 500 and not 408)
+        {
+            return new(ex.ErrorCode == 403 ? BroadcastOutcome.Blocked : BroadcastOutcome.Rejected, ex.ErrorCode);
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"Broadcast final summary failed. jobId={job.Id}, error={ex.Message}");
+            _logger.LogWarning("Broadcast result uncertain. JobId={JobId} ErrorType={ErrorType}", job.Id, ex.GetType().Name);
+            return default;
         }
     }
 
-    public BroadcastJob GetJob(string jobId)
-    {
-        if (string.IsNullOrWhiteSpace(jobId))
-            return null;
-
-        _jobs.TryGetValue(jobId, out var job);
-        return job;
-    }
+    /// <summary>Reads durable progress without accepting another broadcast or sending a recipient message.</summary>
+    /// <param name="jobId">The opaque id from the status callback.</param>
+    /// <param name="token">Cancellation for this detached read.</param>
+    /// <returns>The original job or null if missing. Verify requester, management chat and bot before editing status.</returns>
+    /// <remarks>Does not trust callback ownership or fall back to another bot.</remarks>
+    /// <example><code>var job = await manager.GetJobAsync(id, token);</code></example>
+    public Task<BroadcastJob> GetJobAsync(string jobId, CancellationToken token) => _outbox.FindAsync(jobId, token);
 
     /// <summary>
     /// Re-renders the Telegram status message for an active or completed broadcast job.
     /// </summary>
-    /// <param name="jobId">In-memory broadcast job id returned by <see cref="EnqueueAsync"/>.</param>
+    /// <param name="jobId">Opaque persisted job id returned by <see cref="EnqueueAsync"/>.</param>
     /// <param name="cancellationToken">Cancellation token for the Telegram edit call.</param>
     /// <returns>A task that completes after the status message is edited or skipped.</returns>
     /// <remarks>
     /// Status edits use <see cref="BroadcastJob.StatusBotId"/>, not the sender bot. This is important for
     /// tenant broadcasts where recipients must see the tenant bot but the owner progress message belongs to
-    /// the owned bot chat.
+    /// the owned bot chat. The stored numeric identity prevents editing through a different bot after rotation.
     /// </remarks>
+    /// <example><code>await manager.RefreshStatusMessageAsync(job.Id, token);</code></example>
     public async Task RefreshStatusMessageAsync(string jobId, CancellationToken cancellationToken = default)
     {
-        var job = GetJob(jobId);
+        var job = await GetJobAsync(jobId, cancellationToken);
         if (job == null || job.AdminChatId == 0 || job.StatusMessageId == 0)
             return;
 
@@ -391,58 +275,31 @@ public class BroadcastManager : IHostedService, IDisposable
         catch (ApiRequestException ex) when (ex.Message?.IndexOf("message is not modified", StringComparison.OrdinalIgnoreCase) >= 0)
         {
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            Console.WriteLine($"Broadcast status refresh failed. jobId={job.Id}, error={ex.Message}");
+            _logger.LogDebug("Broadcast status refresh failed. JobId={JobId} ErrorType={ErrorType}", job.Id, ex.GetType().Name);
         }
     }
 
-    private async Task EditStatusMessageAsync(BroadcastJob job, CancellationToken cancellationToken)
+    /// <summary>Edits only the original management message, never a recipient message.</summary>
+    /// <param name="job">Detached progress snapshot with its exact owned bot identity and admin chat.</param>
+    /// <param name="cancellationToken">Host or callback cancellation for this idempotent edit.</param>
+    /// <returns>Completes when Telegram accepts the update, without changing the delivery cursor.</returns>
+    /// <remarks>Rechecks the owned route even for refreshes after restart. A failed edit cannot authorize another send.</remarks>
+    /// <exception cref="InvalidOperationException">The stored admin route was replaced or disabled.</exception>
+    private Task EditStatusMessageAsync(BroadcastJob job, CancellationToken cancellationToken)
     {
-        var bot = _botClientProvider.GetClient(job.StatusBotId ?? job.BotId);
-        try
-        {
-            await bot.EditMessageText(
-                chatId: job.AdminChatId,
-                messageId: job.StatusMessageId,
-                text: BuildStatusText(job),
-                parseMode: ParseMode.Html,
-                replyMarkup: BuildStatusKeyboard(job),
-                cancellationToken: cancellationToken);
-        }
-        catch (ApiRequestException ex) when (ex.ErrorCode == 429 && ex.Parameters?.RetryAfter != null)
-        {
-            await Task.Delay(TimeSpan.FromSeconds(ex.Parameters.RetryAfter.Value + 1), cancellationToken);
-            await bot.EditMessageText(
-                chatId: job.AdminChatId,
-                messageId: job.StatusMessageId,
-                text: BuildStatusText(job),
-                parseMode: ParseMode.Html,
-                replyMarkup: BuildStatusKeyboard(job),
-                cancellationToken: cancellationToken);
-        }
-    }
-
-    private async Task SendFinalSummaryAsync(BroadcastJob job, CancellationToken cancellationToken)
-    {
-        var bot = _botClientProvider.GetClient(job.StatusBotId ?? job.BotId);
-        try
-        {
-            await bot.SendMessage(
-                chatId: job.AdminChatId,
-                text: BuildStatusText(job, finalSummary: true),
-                parseMode: ParseMode.Html,
-                cancellationToken: cancellationToken);
-        }
-        catch (ApiRequestException ex) when (ex.ErrorCode == 429 && ex.Parameters?.RetryAfter != null)
-        {
-            await Task.Delay(TimeSpan.FromSeconds(ex.Parameters.RetryAfter.Value + 1), cancellationToken);
-            await bot.SendMessage(
-                chatId: job.AdminChatId,
-                text: BuildStatusText(job, finalSummary: true),
-                parseMode: ParseMode.Html,
-                cancellationToken: cancellationToken);
-        }
+        if (ResolveIdentity(job.StatusBotId, null) != job.StatusIdentity)
+            throw new InvalidOperationException("Management route unavailable.");
+        var bot = _botClientProvider.GetClient(job.StatusBotId, job.StatusIdentity);
+        return bot.EditMessageText(
+            chatId: job.AdminChatId,
+            messageId: job.StatusMessageId,
+            text: BuildStatusText(job),
+            parseMode: ParseMode.Html,
+            replyMarkup: BuildStatusKeyboard(job),
+            cancellationToken: cancellationToken);
     }
 
     /// <summary>
@@ -469,39 +326,42 @@ public class BroadcastManager : IHostedService, IDisposable
     /// Pass <c>true</c> when the text is being sent as a separate final summary message instead of editing the
     /// live status message.
     /// </param>
-    /// <returns>HTML-safe Telegram message text containing total, success, blocked, failed, and retry counts.</returns>
+    /// <returns>HTML-safe status with unknown outcomes distinct from confirmed failures and successes.</returns>
+    /// <remarks>Only expose the detached progress snapshot to an authorized operator. No payload or source chat is included.</remarks>
+    /// <example><code>var summary = BuildStatusText(job, finalSummary: true);</code></example>
     public static string BuildStatusText(BroadcastJob job, bool finalSummary = false)
     {
         if (job == null)
             return "وضعیت ارسال عمومی پیدا نشد.";
 
-        lock (job.SyncRoot)
-        {
-            var isDone = job.CompletedAtUtc.HasValue || job.Processed >= job.Total;
-            var title = finalSummary || isDone
-                ? "✅ ارسال عمومی تمام شد"
-                : "📨 وضعیت ارسال عمومی";
-            var percent = job.Total <= 0 ? 100 : (int)Math.Floor(job.Processed * 100m / job.Total);
-            var elapsed = (job.CompletedAtUtc ?? DateTime.UtcNow) - job.CreatedAtUtc;
-            var builder = new StringBuilder();
-            builder.AppendLine($"<b>{Html(title)}</b>");
-            builder.AppendLine();
-            builder.AppendLine($"شناسه ارسال: <code>{Html(job.Id)}</code>");
-            builder.AppendLine($"نوع ارسال: <code>{(job.IsForward ? "forward" : "text")}</code>");
-            builder.AppendLine($"کل مقصدها: <code>{job.Total}</code>");
-            builder.AppendLine($"پردازش‌شده: <code>{job.Processed}</code> / <code>{job.Total}</code> (<code>{percent}%</code>)");
-            builder.AppendLine($"موفق: <code>{job.Sent}</code>");
-            builder.AppendLine($"ربات را بسته/بلاک کرده‌اند: <code>{job.Blocked}</code>");
-            builder.AppendLine($"خطاهای دیگر: <code>{job.Failed}</code>");
-            builder.AppendLine($"تلاش مجدد: <code>{job.RetryAttempts}</code>");
-            if (job.MarkdownFallbackSent > 0)
-                builder.AppendLine($"ارسال بدون Markdown: <code>{job.MarkdownFallbackSent}</code>");
-            if (!string.IsNullOrWhiteSpace(job.LastError))
-                builder.AppendLine($"آخرین خطا: <code>{Html(job.LastErrorCode == 0 ? job.LastError : $"{job.LastErrorCode}: {job.LastError}")}</code>");
-            builder.AppendLine($"زمان سپری‌شده: <code>{FormatDuration(elapsed)}</code>");
-            builder.AppendLine($"آخرین بروزرسانی: <code>{Html(DateTime.UtcNow.AddMinutes(210).ConvertToHijriShamsi())}</code>");
-            return builder.ToString();
-        }
+        var isDone = job.CompletedAtUtc.HasValue || job.Processed >= job.Total;
+        var title = finalSummary || isDone
+            ? "✅ ارسال عمومی تمام شد"
+            : "📨 وضعیت ارسال عمومی";
+        var percent = job.Total <= 0 ? 100 : (int)Math.Floor(job.Processed * 100m / job.Total);
+        var elapsed = (job.CompletedAtUtc ?? DateTime.UtcNow) - job.CreatedAtUtc;
+        var builder = new StringBuilder();
+        builder.AppendLine($"<b>{Html(title)}</b>");
+        builder.AppendLine();
+        builder.AppendLine($"شناسه ارسال: <code>{Html(job.Id)}</code>");
+        builder.AppendLine($"نوع ارسال: <code>{(job.IsForward ? "forward" : "text")}</code>");
+        builder.AppendLine($"کل مقصدها: <code>{job.Total}</code>");
+        builder.AppendLine($"پردازش‌شده: <code>{job.Processed}</code> / <code>{job.Total}</code> (<code>{percent}%</code>)");
+        builder.AppendLine($"موفق: <code>{job.Sent}</code>");
+        builder.AppendLine($"ربات را بسته/بلاک کرده‌اند: <code>{job.Blocked}</code>");
+        builder.AppendLine($"خطاهای دیگر: <code>{job.Failed}</code>");
+        if (job.Uncertain > 0)
+            builder.AppendLine($"⚠️ نتیجهٔ نامشخص (بدون ارسال دوباره): <code>{job.Uncertain}</code>");
+        if (job.SummaryUncertain)
+            builder.AppendLine("⚠️ دریافت گزارش نهایی تأیید نشد؛ گزارش دوباره ارسال نمی‌شود.");
+        builder.AppendLine($"تلاش مجدد: <code>{job.RetryAttempts}</code>");
+        if (job.MarkdownFallbackSent > 0)
+            builder.AppendLine($"ارسال بدون Markdown: <code>{job.MarkdownFallbackSent}</code>");
+        if (!string.IsNullOrWhiteSpace(job.LastError))
+            builder.AppendLine($"آخرین خطا: <code>{Html(job.LastErrorCode == 0 ? job.LastError : $"{job.LastErrorCode}: {job.LastError}")}</code>");
+        builder.AppendLine($"زمان سپری‌شده: <code>{FormatDuration(elapsed)}</code>");
+        builder.AppendLine($"آخرین بروزرسانی: <code>{Html(DateTime.UtcNow.AddMinutes(210).ConvertToHijriShamsi())}</code>");
+        return builder.ToString();
     }
 
     private static string FormatDuration(TimeSpan duration)
@@ -524,42 +384,10 @@ public class BroadcastManager : IHostedService, IDisposable
                ex.Message?.IndexOf("markdown", StringComparison.OrdinalIgnoreCase) >= 0;
     }
 
-    public void Dispose()
+    /// <summary>Temporary broadcast content supplied by the authorized owned or tenant management flow.</summary>
+    /// <remarks>Never contains audience or bot credentials. Acceptance stores one private copy until completion.</remarks>
+    public sealed class BroadcastItem
     {
-        if (Interlocked.Exchange(ref _disposed, 1) == 1)
-            return;
-
-        try
-        {
-            if (!_shutdown.IsCancellationRequested)
-                _shutdown.Cancel();
-        }
-        catch (ObjectDisposedException)
-        {
-        }
-
-        _shutdown.Dispose();
-    }
-
-    /// <summary>
-    /// One queued Telegram delivery item inside a broadcast job.
-    /// </summary>
-    /// <remarks>
-    /// The item is created from a broadcast template and a single destination chat. <see cref="BotId"/> is the
-    /// internal bot id that sends this recipient message and may differ from the job status bot id.
-    /// </remarks>
-    public class BroadcastItem
-    {
-        /// <summary>
-        /// Numeric Telegram chat id that receives this item.
-        /// </summary>
-        public long ChatId { get; set; }
-
-        /// <summary>
-        /// In-memory broadcast job id that owns this item.
-        /// </summary>
-        public string JobId { get; set; }
-
         /// <summary>
         /// Text to send when <see cref="IsForward"/> is <c>false</c>.
         /// </summary>
@@ -579,146 +407,5 @@ public class BroadcastManager : IHostedService, IDisposable
         /// Whether this item should forward an existing Telegram post instead of sending <see cref="Text"/>.
         /// </summary>
         public bool IsForward { get; set; }
-
-        /// <summary>
-        /// Internal bot id that sends this recipient message.
-        /// </summary>
-        public string BotId { get; set; }
-
-        /// <summary>
-        /// Number of retry attempts already consumed for this item.
-        /// </summary>
-        internal int Attempt { get; set; }
-    }
-
-    /// <summary>
-    /// In-memory progress record for a broadcast job.
-    /// </summary>
-    /// <remarks>
-    /// Jobs are not persisted across process restarts. Counters are updated by the single broadcast worker and
-    /// guarded by <see cref="SyncRoot"/> because Telegram callback refreshes can read them concurrently.
-    /// </remarks>
-    public class BroadcastJob
-    {
-        internal object SyncRoot { get; } = new();
-
-        /// <summary>
-        /// Short in-memory id used in status callback data.
-        /// </summary>
-        public string Id { get; set; }
-
-        /// <summary>
-        /// Telegram chat id where the status message is edited and the final summary is sent.
-        /// </summary>
-        public long AdminChatId { get; set; }
-
-        /// <summary>
-        /// Telegram message id of the refreshable status message.
-        /// </summary>
-        public int StatusMessageId { get; set; }
-
-        /// <summary>
-        /// Telegram user id of the admin or tenant owner who started the broadcast.
-        /// </summary>
-        public long RequestedByTelegramUserId { get; set; }
-
-        /// <summary>
-        /// Total number of unique recipient chats queued for the job.
-        /// </summary>
-        public int Total { get; set; }
-
-        /// <summary>
-        /// Number of queued recipient items that have reached a terminal sent, blocked, or failed state.
-        /// </summary>
-        public int Processed { get; set; }
-
-        /// <summary>
-        /// Number of recipient messages successfully sent or forwarded.
-        /// </summary>
-        public int Sent { get; set; }
-
-        /// <summary>
-        /// Number of recipients that blocked the bot or denied private-message delivery.
-        /// </summary>
-        public int Blocked { get; set; }
-
-        /// <summary>
-        /// Number of recipient deliveries that failed for non-block reasons after retry handling.
-        /// </summary>
-        public int Failed { get; set; }
-
-        /// <summary>
-        /// Total retry attempts consumed across all queued items.
-        /// </summary>
-        public int RetryAttempts { get; set; }
-
-        /// <summary>
-        /// Number of text messages resent without Markdown after Telegram rejected Markdown entities.
-        /// </summary>
-        public int MarkdownFallbackSent { get; set; }
-
-        /// <summary>
-        /// Whether the broadcast forwards an existing Telegram post instead of sending plain text.
-        /// </summary>
-        public bool IsForward { get; set; }
-
-        /// <summary>
-        /// Backward-compatible status bot id. New code should prefer <see cref="StatusBotId"/>.
-        /// </summary>
-        public string BotId { get; set; }
-
-        /// <summary>
-        /// Internal bot id that edits progress and sends the final summary.
-        /// </summary>
-        public string StatusBotId { get; set; }
-
-        /// <summary>
-        /// Internal bot id that sends or forwards the broadcast to recipients.
-        /// </summary>
-        public string SenderBotId { get; set; }
-
-        /// <summary>
-        /// Telegram error code from the most recent failed delivery, or zero for non-Telegram failures.
-        /// </summary>
-        public int LastErrorCode { get; set; }
-
-        /// <summary>
-        /// Most recent delivery error text, safe only for admin/owner status messages after HTML encoding.
-        /// </summary>
-        public string LastError { get; set; }
-
-        /// <summary>
-        /// UTC timestamp when the job was queued.
-        /// </summary>
-        public DateTime CreatedAtUtc { get; set; }
-
-        /// <summary>
-        /// UTC timestamp of the latest counter update.
-        /// </summary>
-        public DateTime UpdatedAtUtc { get; set; }
-
-        /// <summary>
-        /// UTC timestamp when all queued items reached a terminal state, or <c>null</c> while still running.
-        /// </summary>
-        public DateTime? CompletedAtUtc { get; set; }
-    }
-
-    private class BroadcastSendResult
-    {
-        public bool Sent { get; set; }
-        public bool Blocked { get; set; }
-        public bool MarkdownFallback { get; set; }
-        public int RetryAttempts { get; set; }
-        public int ErrorCode { get; set; }
-        public string ErrorMessage { get; set; }
-
-        public static BroadcastSendResult CreateSent(int retryAttempts, bool markdownFallback = false)
-            => new() { Sent = true, RetryAttempts = retryAttempts, MarkdownFallback = markdownFallback };
-
-        public static BroadcastSendResult CreateBlocked(int retryAttempts, int errorCode, string errorMessage)
-            => new() { Blocked = true, RetryAttempts = retryAttempts, ErrorCode = errorCode, ErrorMessage = errorMessage };
-
-        public static BroadcastSendResult CreateFailed(int retryAttempts, int errorCode, string errorMessage)
-            => new() { RetryAttempts = retryAttempts, ErrorCode = errorCode, ErrorMessage = errorMessage };
     }
 }

@@ -271,19 +271,19 @@ public sealed class XuiV3VolumeReminderStateStore
     /// </param>
     /// <param name="cancellationToken">Host shutdown token for the users.db query.</param>
     /// <returns>
-    /// Keys in the form <c>botId:telegramUserId</c> for candidates that have a persistent
-    /// <see cref="BotUserState"/> row in that exact bot. The set may be empty.
+    /// Positive owner ids mapped to their exact case-insensitive set of started bot ids. Empty when no start is known.
+    /// This detached index is private and never authorizes an unlisted bot.
     /// </returns>
     /// <remarks>
     /// The bot id is part of the eligibility key so starting one owned or tenant bot never authorizes another bot to
-    /// message the same Telegram user.
-    /// </remarks>
-    public async Task<IReadOnlySet<string>> GetStartedBotUserKeysAsync(
+    /// message the same Telegram user. Discard absent owners before detail reads, then verify the resolved origin.</remarks>
+    /// <example><code>var membership = await store.GetStartedBotUserKeysAsync(due, token);</code></example>
+    public async Task<IReadOnlyDictionary<long, HashSet<string>>> GetStartedBotUserKeysAsync(
         IReadOnlyCollection<XuiV3VolumeReminderCandidate> candidates,
         CancellationToken cancellationToken)
     {
         if (candidates == null || candidates.Count == 0)
-            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            return new Dictionary<long, HashSet<string>>();
 
         var userIds = candidates
             .Where(x => x.TelegramUserId > 0)
@@ -291,7 +291,7 @@ public sealed class XuiV3VolumeReminderStateStore
             .Distinct()
             .ToArray();
         if (userIds.Length == 0)
-            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            return new Dictionary<long, HashSet<string>>();
 
         await using var context = _contextFactory.CreateDbContext();
         var rows = await context.BotUserStates
@@ -299,9 +299,9 @@ public sealed class XuiV3VolumeReminderStateStore
             .Where(x => userIds.Contains(x.TelegramUserId))
             .Select(x => new { x.BotId, x.TelegramUserId })
             .ToListAsync(cancellationToken);
-        return rows
-            .Select(x => BuildBotUserKey(x.BotId, x.TelegramUserId))
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return rows.Where(x => !string.IsNullOrWhiteSpace(x.BotId))
+            .GroupBy(x => x.TelegramUserId)
+            .ToDictionary(group => group.Key, group => group.Select(x => x.BotId).ToHashSet(StringComparer.OrdinalIgnoreCase));
     }
 
     /// <summary>
@@ -362,8 +362,11 @@ public sealed class XuiV3VolumeReminderStateStore
     /// <param name="cancellationToken">Host shutdown token for the atomic users.db update.</param>
     /// <returns>
     /// <c>true</c> only when this caller acquired the exact client/cycle/threshold claim; <c>false</c> when another
-    /// worker handled it, the cycle changed, or a claim already exists.
+    /// worker handled it, the source identity or owner changed, the cycle advanced, or a claim already exists.
     /// </returns>
+    /// <remarks>Compare the last persisted panel identity in the same SQLite update that acquires the lease.
+    /// A newer scan can transfer the account without changing its quota cycle. No network or wallet work.</remarks>
+    /// <example><code>if (await store.TryClaimAsync(candidate, nowUtc, token)) await SendReminderAsync(candidate);</code></example>
     public async Task<bool> TryClaimAsync(
         XuiV3VolumeReminderCandidate candidate,
         DateTime nowUtc,
@@ -380,6 +383,9 @@ public sealed class XuiV3VolumeReminderStateStore
                 .Where(x => x.PanelKey == candidate.PanelKey &&
                             x.ClientId == candidate.ClientId &&
                             x.CycleNumber == candidate.CycleNumber &&
+                    x.Email == candidate.Email &&
+                    x.TelegramUserId == candidate.TelegramUserId &&
+                    x.BotId == candidate.BotId &&
                             x.HighestHandledThreshold < candidate.Threshold &&
                             x.ClaimedThreshold == null)
                 .ExecuteUpdateAsync(setters => setters
@@ -816,15 +822,6 @@ public sealed class XuiV3VolumeReminderStateStore
             return null;
         }
     }
-
-    /// <summary>
-    /// Builds the ordinal composite key used to prove that a user started one exact bot.
-    /// </summary>
-    /// <param name="botId">Owned or tenant runtime bot id.</param>
-    /// <param name="telegramUserId">Numeric Telegram owner id.</param>
-    /// <returns>Stable bot-scoped recipient key; callers compare the bot-id portion case-insensitively.</returns>
-    public static string BuildBotUserKey(string botId, long telegramUserId)
-        => $"{(string.IsNullOrWhiteSpace(botId) ? BotContextAccessor.DefaultBotId : botId)}:{telegramUserId}";
 
     /// <summary>
     /// Normalizes a nullable timestamp to UTC without changing its clock value.

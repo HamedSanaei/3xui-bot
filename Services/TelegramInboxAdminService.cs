@@ -1,4 +1,6 @@
+using Adminbot.Application.Routing;
 using Adminbot.Domain;
+using Adminbot.Domain.Access;
 using Microsoft.EntityFrameworkCore;
 using Newtonsoft.Json;
 using Telegram.Bot;
@@ -41,9 +43,15 @@ public sealed class TelegramInboxAdminService
     /// <param name="privateChat">Whether Telegram identifies this as a private chat.</param>
     /// <returns>True when all control-plane authorization checks pass.</returns>
     /// <remarks>Tenant owners and group chats cannot inspect private operational evidence.</remarks>
-    public bool IsAuthorized(string botId, long actor, bool privateChat) => privateChat && actor > 0
-        && _config.AdminsUserIds?.Contains(actor) == true && _bots.DefaultBot?.Id == botId
-        && _bots.DefaultBot.Type != BotInstanceTypes.Tenant;
+    public bool IsAuthorized(string botId, long actor, bool privateChat) =>
+        _bots.DefaultBot != null &&
+        TelegramAccessPolicy.CanAccessEmergencyInboxControl(
+            botId,
+            _bots.DefaultBot.Id,
+            BotOwnershipKindParser.TryParse(_bots.DefaultBot.Type, out var defaultKind) ? defaultKind : BotOwnershipKind.Owned,
+            actor,
+            privateChat,
+            _config.AdminsUserIds);
 
     /// <summary>Handles reserved inbox management commands before normal durable admission.</summary>
     /// <param name="botId">Trusted receiver bot identity.</param>
@@ -56,10 +64,9 @@ public sealed class TelegramInboxAdminService
     public async Task<bool> TryHandleAsync(string botId, ITelegramBotClient client, Update update, CancellationToken token)
     {
         var message = update.Message;
-        var parts = message?.Text?.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        var command = parts?.FirstOrDefault()?.Split('@')[0];
-        if (command is not ("/inbox_uncertain" or "/inbox_resolve" or "/inbox_reconcile" or
-            "/inbox_reject_creation" or "/inbox_retry_tenant_order")) return false;
+        if (!TelegramEmergencyCommandParser.TryParseInboxCommand(message?.Text, out var parsedCommand))
+            return false;
+        var parts = parsedCommand.Tokens;
         if (!IsAuthorized(botId, message.From?.Id ?? 0, message.Chat.Type == ChatType.Private)) return true;
         if (!await _gate.WaitAsync(0, token)) return true;
         try
@@ -244,8 +251,7 @@ public sealed class TelegramInboxAdminService
     /// <exception cref="ArgumentException">The reference permits arbitrary or oversized input.</exception>
     private static void ValidateReviewReference(string reference)
     {
-        if (reference == null ||
-            !System.Text.RegularExpressions.Regex.IsMatch(reference, @"\Areview-[0-9]{1,12}\z"))
+        if (!TelegramEmergencyCommandParser.IsValidReviewReference(reference))
             throw new ArgumentException("A review-N reference is required.");
     }
 

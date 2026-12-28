@@ -1,9 +1,8 @@
-using System.Globalization;
-using System.Text;
+using Adminbot.Application.Routing;
 using Adminbot.Domain;
 
 /// <summary>Compact store-addressed owner callbacks with revision and ten-minute expiry.</summary>
-/// <remarks>These values are routing data, not authorization. Callers must reload by authenticated owner and store number.</remarks>
+/// <remarks>These values are routing data, not authorization. Callers must reload by authenticated owner and store number. Delegates encoding and freshness validation to <see cref="TenantOwnerCallbackEnvelope"/>.</remarks>
 public static class TenantOwnerCallback
 {
     /// <summary>Wraps a legacy internal action for one explicitly selected store.</summary>
@@ -16,15 +15,11 @@ public static class TenantOwnerCallback
     {
         if (store?.TenantStoreNumber is not > 0 || string.IsNullOrWhiteSpace(action))
             throw new ArgumentException("A numbered store and owner action are required.");
-        action = action.StartsWith("TBM:", StringComparison.Ordinal) ? action[4..] : action;
-        var parts = action.Split(':');
-        if (parts[0] == "set-setting") action = $"s:{parts[1]}:{parts[2]}";
-        if (parts[0] == "set-enabled") action = $"e:{parts[1]}";
-        if (parts[0] == "broadcast-send") action = "b:" + parts[1];
-        var issued = (DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 300 * 300).ToString("X", CultureInfo.InvariantCulture);
-        var data = $"TBM:{store.TenantStoreNumber:X}:{(store.UpdatedAtUtc ?? store.CreatedAtUtc).Ticks:X}:{issued}:{action}";
-        if (Encoding.UTF8.GetByteCount(data) > 64) throw new ArgumentException("Owner callback exceeds 64 bytes.", nameof(action));
-        return data;
+
+        return TenantOwnerCallbackEnvelope.Encode(
+            store.TenantStoreNumber.Value,
+            (store.UpdatedAtUtc ?? store.CreatedAtUtc).Ticks,
+            action);
     }
 
     /// <summary>Parses an addressed callback and expands its internal action without granting access.</summary>
@@ -35,18 +30,17 @@ public static class TenantOwnerCallback
     /// <returns>False for legacy, malformed, oversized or expired buttons.</returns>
     public static bool TryDecode(string data, out int number, out long revision, out string action)
     {
-        number = 0; revision = 0; action = null;
-        if (data == null || Encoding.UTF8.GetByteCount(data) > 64) return false;
-        var parts = data.Split(':', 5);
-        if (parts.Length != 5 || parts[0] != "TBM" || !int.TryParse(parts[1], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out number) || number <= 0
-            || !long.TryParse(parts[2], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out revision)
-            || !long.TryParse(parts[3], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var issued)) return false;
-        var age = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - issued;
-        if (issued < 0 || age < -60 || age > 600) return false;
-        action = parts[4];
-        if (action.StartsWith("s:", StringComparison.Ordinal)) action = $"set-setting:{action[2..]}:{parts[2]}:{parts[3]}";
-        else if (action.StartsWith("e:", StringComparison.Ordinal)) action = $"set-enabled:{action[2..]}:{parts[2]}:{parts[3]}";
-        else if (action.StartsWith("b:", StringComparison.Ordinal)) action = "broadcast-send:" + action[2..];
+        if (!TenantOwnerCallbackEnvelope.TryDecode(data, out var payload))
+        {
+            number = 0;
+            revision = 0;
+            action = null;
+            return false;
+        }
+
+        number = payload.StoreNumber;
+        revision = payload.RevisionTicks;
+        action = payload.Action;
         return true;
     }
 }

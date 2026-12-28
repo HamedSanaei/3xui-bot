@@ -1,10 +1,11 @@
+using Adminbot.Telegram.Payments;
 using Telegram.Bot.Types.ReplyMarkups;
 
-/// <summary>Shared owned/tenant invoice choices; both URLs belong to one invoice and never authorize settlement.</summary>
+/// <summary>Root-host adapter delegating shared owned/tenant Tetraminator invoice presentation to <see cref="TetraminatorPresentation"/>.</summary>
 public static class TetraminatorCustomerPaymentUi
 {
     /// <summary>Customer guidance used on first delivery and redisplay, without claiming either route is another invoice.</summary>
-    public const string Guidance = "برای پرداخت این فاکتور، فقط از یکی از لینک‌های زیر استفاده کنید و از پرداخت مجدد همان فاکتور خودداری کنید.";
+    public const string Guidance = TetraminatorPresentation.Guidance;
 
     /// <summary>Safe display-only routes transported by tenant wallet invoice results, without exposing raw provider/payment data.</summary>
     /// <param name="PaymentLink">Optional bot payment_link, displayed first; do not log.</param>
@@ -19,13 +20,6 @@ public static class TetraminatorCustomerPaymentUi
     /// <returns>Keyboard preserving both routes in provider field order, including when they happen to be equal.</returns>
     /// <remarks>No database/network/state/financial effects. Reuse saved URLs after inquiry/restart; never create another invoice for a missing route.</remarks>
     /// <example><code>var keys = TetraminatorCustomerPaymentUi.BuildKeyboard(payment.PaymentLink, payment.GatewayLink, $"tmchk_{payment.Id}");</code></example>
-    public static InlineKeyboardMarkup BuildKeyboard(string paymentLink, string gatewayLink, string checkCallback, string returnCallback = null)
-    {
-        var rows = new List<InlineKeyboardButton[]>();
-        if (!string.IsNullOrWhiteSpace(paymentLink)) rows.Add(new[] { InlineKeyboardButton.WithUrl("🤖 پرداخت از طریق ربات", paymentLink.Trim()) });
-        if (!string.IsNullOrWhiteSpace(gatewayLink)) rows.Add(new[] { InlineKeyboardButton.WithUrl("🌐 پرداخت از طریق درگاه آنلاین", gatewayLink.Trim()) });
-        rows.Add(new[] { InlineKeyboardButton.WithCallbackData("بررسی وضعیت پرداخت", checkCallback) });
-        if (!string.IsNullOrWhiteSpace(returnCallback)) rows.Add(new[] { InlineKeyboardButton.WithCallbackData("بازگشت به فروشگاه", returnCallback) });
-        return new InlineKeyboardMarkup(rows);
-    }
+    public static InlineKeyboardMarkup BuildKeyboard(string paymentLink, string gatewayLink, string checkCallback, string returnCallback = null) =>
+        TetraminatorPresentation.BuildKeyboard(paymentLink, gatewayLink, checkCallback, returnCallback);
 }

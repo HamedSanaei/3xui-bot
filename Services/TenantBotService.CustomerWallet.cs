@@ -1,4 +1,5 @@
 using Adminbot.Domain;
+using Adminbot.Domain.Pricing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Newtonsoft.Json;
@@ -21,6 +22,8 @@ public partial class TenantBotService
     /// <param name="token">Cancellation of admission and the existing fulfillment saga.</param>
     /// <returns>True for wallet actions, including rejected stale actions.</returns>
     /// <remarks>Fresh persisted approval is mandatory. Callback data never supplies a trusted price or wallet owner.
+    /// A discounted purchase stages net minus wholesale in whole toman; transactional admission verifies the bound
+    /// quote again before the existing idempotent credentials-wallet debit.
     /// Underfunded owners keep customer access and use the live owned-bot central gateway set, ignoring saved store
     /// provider preferences. Personal-card top-ups require restored owner funding before a new receipt order is created.
     /// New order activation and first debit require the live global sale/renewal switch. Exact committed receipts bypass
@@ -237,7 +240,7 @@ public partial class TenantBotService
                 if (!await EnsureTenantPurchaseSelectionIsCurrentAsync(client, callback, store, selection, token)) return true;
                 order = CreateTenantOrder(store, customer, chat, selection, price, "wallet");
                 order.SalePriceToman = quote.NetToman;
-                order.ProfitToman = quote.NetToman - price.BaseCostToman;
+                order.ProfitToman = PricePolicy.Margin(quote.NetToman, price.BaseCostToman);
                 var admissionKey = $"tcw-quote:{store.Id}:{actor}:{chat}:{callback.Message.MessageId}";
                 try
                 {

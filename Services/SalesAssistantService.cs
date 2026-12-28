@@ -659,7 +659,7 @@ public class SalesAssistantService
     /// </returns>
     /// <remarks>
     /// The owner id is used as an access guard. A tenant owner can only inspect receipt rows that belong to
-    /// their own storefront.
+    /// their own storefront. A renewal receipt grants no subscription link to the approving operator.
     /// </remarks>
     private async Task<ReceiptDetailsView> BuildReceiptDetailsTextAsync(
         int receiptId,
@@ -704,7 +704,8 @@ public class SalesAssistantService
         {
             text +=
                 $"👤 اکانت: <code>{Html(order.CreatedAccountEmail)}</code>\n" +
-                $"🔗 سابلینک: <code>{Html(order.CreatedSubLink)}</code>\n";
+                (Adminbot.Services.Renewals.RenewalDelivery.IsRenewal(order) ? string.Empty :
+                    $"🔗 سابلینک: <code>{Html(order.CreatedSubLink)}</code>\n");
         }
 
         var canApprove = !order.IsFulfilled &&

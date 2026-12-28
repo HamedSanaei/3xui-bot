@@ -1,5 +1,130 @@
 # CODE_MAP.md
 
+- Refactoring: [architecture and 12 accepted ADRs](docs/architecture/overview.md), [conventions](CONTRIBUTING.md),
+  [testing](docs/testing/testing-strategy.md), [verification and limits](docs/testing/refactor-verification.md),
+  [roadmap](docs/refactoring/ROADMAP.md) and
+  [progress](docs/refactoring/PROGRESS.md). The **only** executable is [Adminbot.Host](src/Adminbot.Host/Adminbot.Host.csproj)
+  (assembly/CLI `Adminbot`). `Hosting/HostCommands` routes offline checks before host startup;
+  `Hosting/HostWriterLease` exclusively holds both database sidecars through shutdown. Never delete a live lock
+  or run the previous binary concurrently. Same schema/workflow proof and drained service are required for rollback.
+  `Adminbot.Web` exposes the existing routes through `Application/Payments/CallbackDispatch`; handlers under
+  `src/Adminbot.Host/Payments` verify evidence, serialize updates and call the original settlement coordinators.
+- Payment review: `Services/Payments/InvoiceObservationStore.cs` shares callback leases with interactive
+  reads. Release the observation lease before settlement; when both are needed acquire invoice before order.
+  UniquePay customer checks join the existing reconciliation gate. `Services/Orders/TenantBotService.PaymentEvidence.cs`
+  verifies both links, original bot, owner, payer, purpose and principal again under the order gate. NOWPayments
+  direct IPNs require the same complete transfer as lookups. Partial wallet credit is re-quoted from the latest
+  persisted partial state; a late full event cannot make a partial credit eligible for referral.
+  AtlasPay never imports paid status on a total mismatch; an exact reference with an explicit manual
+  discrepancy retains the reported amount for support. Compare optional actual receipts against principal,
+  not gross fees, except for explicit owner recovery which keeps its stricter full-total requirement.
+- Phase 16 is a [synthetic-only handover lab](docs/postgresql-rehearsal.md), not a provider switch.
+  `scripts/postgresql/rehearse.py` drives `Adminbot.Tests/PostgreSqlHandoverTests.cs`, a private PostgreSQL
+  cluster, fenced SQLite snapshots and reverse export after one concurrent purchase debit. No operator DB input.
+- Phase 0 at `03663bb`: [current entry points and callbacks](docs/refactoring/FEATURE-INVENTORY.md),
+  [behavior and tests](docs/refactoring/BEHAVIOR.md), [measurements](docs/testing/baseline.md) and
+  [open risks](docs/refactoring/RISKS.md). Use `scripts/phase0-coverage.py` on Coverlet JSON to separate
+  migrations from application code. Keep the original allocation-test failure distinct from subsequent runs.
+- `src/Adminbot.Domain` defines software targets and commercial `ServiceSalesCategory`.
+  `src/Adminbot.Application/ClientDownloads` selects immutable menu choices and declares
+  `IClientReleaseService`/`ClientReleaseLink`/`ClientReleaseResolution`. The host's `ClientDownloadFlow`
+  supplies the live switch after callback ACK and sends once for owned and tenant. The legacy root
+  `Domain/` is compiled by the host, not by the independent domain library.
+- Phase 5 (Telegram presentation): `src/Adminbot.Telegram` owns pure Persian message/HTML formatting
+  (`TelegramHtml`, `TelegramMessageContent`), custom-emoji catalog/text/button builders (`Ui/`), home/account/
+  admin menus (`StorefrontMenus`), service-family presentation (`CustomerServicePresenter`), owned/tenant tariff,
+  breakdown, purchase-summary and created-account renderers (`TariffPresenter`), Tetraminator/AtlasPay payment
+  presentation (`PaymentPresentation`), client-download callbacks/presenter (`ClientDownloadCallbacks`,
+  `ClientDownloadPresenter`), connection-guide/tutorial presentation (`ConnectionGuidePresenter`), and release-
+  history presentation (`ReleaseHistoryPresenter`). `Adminbot.Telegram` references only `Adminbot.Application` and
+  pinned `Telegram.Bot` 22.10.3.2; root host services (`ClientDownloadFlow`, `ConnectionGuideFlow`,
+  `BotVersionFlow`, `XuiCustomerServiceText`, `TelegramBotService`, `TenantBotService`, `XuiV3PurchaseService`)
+  retain access checks, state, DB/file/HTTP I/O, and Telegram sending. See `TelegramPresentationTests.cs` and
+  `ArchitectureTests.cs`.
+- Phase 6 (routing, access, and conversation state): `src/Adminbot.Domain` owns `BotOwnershipKind`,
+  `IranianPhoneNumber`, `TelegramAccessPolicy` (super-admin, global block, emergency inbox control, owned phone
+  gate, and stale storefront owner callback authorization), `ConversationKey`, `ConversationStateSnapshot`/
+  `ConversationStateTransition` (partial-update null preservation, store-switch draft cancellation, transient
+  clear preserving long-lived counters/trials/`PendingReceiptOrderDbId`), and `TelegramQueueLimits`/
+  `TelegramInboxTerminalPolicy`/`TelegramLaneFairScheduler`. `src/Adminbot.Application` owns
+  `TelegramNavigationCommandParser` (`/start`, owned-only `/refresh`, payment-return token boundaries),
+  `TelegramEmergencyCommandParser`, `TenantOwnerCallbackEnvelope` (64-byte/10m `TBM:`),
+  `MandatoryJoinMembershipCache`, and `ConversationResetCoordinator` + reset ports. `src/Adminbot.Telegram` owns
+  `TelegramUpdateAdmission`, `TelegramUpdateActorResolver`, `TelegramDeliveryErrorClassifier`,
+  `RenewalSelectorCoalescer`, `TelegramCallbackRouter`, and `TelegramPhoneContactValidator`. Root host services
+  (`BotRuntimeServices`, `TelegramUpdateInboxStore`, `TelegramUpdateScheduler`, `TelegramUpdateExecutor`,
+  `TelegramInboxAdminService`, `UserStateStore`, `XuiV3PurchaseSessionStore`, `PublicChannelPostManager`,
+  `TelegramBotService`, `TenantBotService`) delegate to these policies while remaining the sole receiver, durable
+  inbox/state writer, and business-effect owner. See `RoutingAndConversationTests.cs`.
+- Phase 7: `src/Adminbot.Domain/{Identity,Storefronts}` separates sender/colleague, account owner,
+  paying customer, delivery chat, internal store, merchant and numeric Telegram bot. `StorefrontIdentityAdapter`
+  projects current host rows for `Adminbot.Application.Storefronts.StorefrontAccess` (panel, funding scope,
+  wallet consent). `StorefrontFundingPolicy` combines shared owner funding with store-local payment choices.
+  Tenant management checks recorded account origin; external renewal is not ownership. In `TenantCustomerWalletFunding`
+  recover committed debit evidence **before** new-spend checks; re-granting a store to a different owner cannot
+  fund the old owner's unpaid order. See `StorefrontIdentityTests.cs` and `StorefrontAdmissionTests.cs`.
+- Phase 8: `src/Adminbot.Infrastructure/Xui` owns `XuiTransport` (v3 HTTP, read allowlist, retry and
+  legacy cookie client writes), `XuiWire` (acknowledgements, detail, links and update mapping) and wire contracts.
+  `Services/ApiServicev3.cs` supplies host settings, routes and timing. `Services/ApiService.cs` retains v2 login
+  and lookups. Keep authorization, reservations and reconciliation in the existing workflows.
+  See `XuiPanelContractTests.cs`. Linux publish requires `Adminbot.Infrastructure.dll`.
+- Phase 9: `Domain/Accounts/AccountAccess` and `Application/Accounts/AccountActionProof` under `src/Adminbot.*`
+  separate owner policy from the signed selection. `Services/XuiV3BotFlowService.Accounts.cs` checks private
+  sender, bot, panel, action and live client identity before management. Conflicting positive owners deny access.
+  List/search share handlers; old unsigned actions require reselection. Comments, expired previews and link
+  confirmations recheck the original target. Never treat a renewed or paid account as owned. See `AccountManagementTests.cs`.
+- Phase 10 (payment gateways): `src/Adminbot.Domain/Payments/PaymentGatewayRules.cs` owns currency units, exact
+  amount bounds, explicit NOWPayments IRT conversion/fallback unit rules, strict `PaymentPurposePolicy` and fail-closed
+  evidence verification for all five live gateways (Tetraminator, HooshPay, UniquePay, AtlasPay, NOWPayments).
+  `src/Adminbot.Application/Payments/PaymentCallbackRouting.cs` owns `PaymentRoutingPolicy`, `TetraminatorCallbackLookup`
+  (canonical `order_id` plus safe legacy `orderId` lookup for in-flight tenant wallet invoices) and AtlasPay webhook/
+  cooldown/failure policies. `src/Adminbot.Infrastructure/Payments/` (`PaymentGatewayHttp` and the five gateway clients/
+  wire contracts/signatures) sends non-redirecting, single-attempt POSTs on create/verify and bounded transient retries
+  only on read-only inquiries (`Adminbot.Infrastructure` now references `Adminbot.Application` and `Adminbot.Domain`).
+  The typed handlers behind `src/Adminbot.Web/PaymentController.cs` use `ITenantGatewayOrderFulfiller` and validate
+  signed HooshPay/NOWPayments IPNs fail-closed before row mutation (HTTP 409 on mismatch), and coordinate callback row
+  writes with each settlement service's per-invoice gate (`EnterPaymentGateAsync`) to prevent concurrency races with
+  provisional/partial settlement. `NowPaymentsSettlementService.ApplyPartialPaymentAsync` and tenant direct-order
+  overloads enforce strict purpose separation. Legacy Zibal (`ZibalAPI`/`ZibalPaymentInfos`, still read by referrals
+  and historical Telegram handlers) and the live `SwapinoPaymentInfos` table remain untouched; unused `Domain/Swapino.cs`
+  and unregistered `ZibalHttpServer`/`ZibalPaymentCheckerService` are retained without removing migrations.
+  See `PaymentGatewayContractTests.cs` and `ArchitectureTests.cs`.
+  Recovery: NOWPayments merchant-list lookups require a compatible local reference and a matching
+  detail payment ID; never accept a conflicting order/invoice. HooshPay and NOWPayments exception
+  text excludes provider bodies and URLs. UniquePay malformed successes, redirects and unknown
+  local errors stay inquiry-only; only explicit preflight rejection or definitive 4xx can close creation.
+- Phase 11: `WalletPosting` + `IWalletJournal` → `Adminbot.Persistence/Wallets/WalletJournal` commit the global balance
+  and immutable receipt together. `Services/Payments` maps five gateway rows and legacy Zibal for `WalletCreditTarget`;
+  reject purpose/origin/amount conflicts before attributing a ledger, notice, gift or tenant mirror. A missing row
+  permits only an orphan audit. Recovery pages pending receipts by (commit UTC, key). Never mirror a provisional
+  tenant credit without persisted provider confirmation. Owned promotions in `src/Adminbot.Domain/Promotions`
+  retain independent keys. See `WalletJournalTests` and `TenantCustomerWalletTopUpTests`.
+- Phase 12: `Application/Orders/PurchaseQuote` binds new owned confirmations; admitted sales keep their route,
+  terms and ordered slots in `OwnedPurchaseOrders` / `OwnedPurchaseItems` (migration `20261227235005`, no backfill).
+  `Services/Orders` joins existing creation keys, seals only the proven prefix, and never re-enters provisioning
+  on recovery. `SettleOwnedPurchase` reuses the exact site or local receipt. The wallet worker only has
+  `IPurchaseProjection` for these orders; it repairs the order-linked audit without sending or debiting.
+  A stopped pre-debit site refusal requires matching live owner, email, subscription and UUID to compensate.
+  `XuiV3BotFlowService.Purchases` handles follow-up; lost acknowledgements stay uncertain. A legacy started
+  creation lacking route evidence needs review. Tenant generations use the same `PurchaseBatch` classifier;
+  only explicit rejection can allow a fresh authorized generation. See `OwnedOrderTests`.
+- Phase 13: `Domain/Renewals` freezes a single-clock target and compares signed expiry, quota, identity and
+  controlled metadata; `Persistence/Renewals` covers UUID and fallback admission in a single writer transaction.
+  `Application/Renewals` owns automatic hold/release decisions and owned debit authorization. `Services/Renewals`
+  separates the foreground single POST from journal-only owned and tenant recovery. Site or local receipts may
+  finish an interrupted projection; missing evidence never authorizes another debit. See `RenewalRestartTests`.
+  `RenewalFollowUp` verifies the acknowledged identity, quota and expiry before foreground activation or reset.
+  `Services/Orders/TenantBotService.PaymentEvidence.cs` binds renewal payments to the store, seller, payer,
+  reverse row id and gross sale before fees. `RenewalDelivery` guards initial delivery and resends: external or
+  unbound historical renewals get a receipt, not the private account card. Never mirror an external account
+  into the paying profile. Profit origin always comes from the durable order, even outside a bot session.
+- Phase 14: `src/Adminbot.Workers` coordinates serial wake/cancel/drain, never Telegram, EF or money.
+  `Application/Background` dispatches durable campaigns via `Persistence/Background`. The
+  `AddBackgroundDelivery` migration stores jobs, private audience pages and daily expiry receipts.
+  Old global `weekly:` processing/failed attempts become `delivery_uncertain`: they predate the send fence.
+  Quiesce previous workers and drain volatile campaigns before upgrade. Never downgrade or replay
+  a campaign across a send fence. See `BackgroundDeliveryTests` and `ReminderDeliveryTests`.
+
 - Issues #9/#11 connection guide: `ConnectionGuideFlow` renders the shared Android/v2rayNG, iOS/V2Box and Windows/v2rayN
   chooser for owned and tenant home menus, legacy installation entries and new-purchase delivery. The guide opens a
   fresh Telegram message, preserves purchase input and uses the existing albums and `APPDL:` release callbacks.
@@ -131,9 +256,8 @@
   Bounded nonwaiting queue, cancellable previews, owned temp assets, ten-minute drafts/results; restart drops
   jobs without replay. `PublicChannelPostTests.cs` covers real-SDK authorization/media/limits/races/failures;
   constructor-only callers use the real inactive manager from `PublicChannelPostTestSupport.cs`.
-  Production `Adminbot.csproj` excludes `Adminbot.Tests/**`, `artifacts/**` and `published/**` from all item
-  kinds; local old publish trees otherwise leak nested Data/configuration into a new release. Publish only the
-  application to a fresh external output directory; root Data is also never copied. Never delete user-owned old artifacts.
+  The Host links only reviewed compatibility sources (including `Data/*.cs`), release notes and assets.
+  Keep published files out of the source tree. Never publish private runtime Data or remove user-owned old artifacts.
 
 - Tenant public-channel consent: `BotInstance`/runtime `TenantPublicChannelPostsEnabled` defaults true via
   `20261005120000_AddTenantPublicChannelPostsEnabled` (users.db only). Selected-store owner `channelposts`
@@ -216,6 +340,13 @@
   and incomplete manual saves retain the draft and active pricing mode. Native Windows verification: two targeted
   regressions, real-SDK isolated activation/pricing replay, and single-project Linux publish; no WSL or production DB writes.
 
+- Pricing (phase 4): `src/Adminbot.Domain/Pricing` owns role rates, decimal metered components,
+  trial bytes, unit ceilings, batch totals and cost floors. `src/Adminbot.Application/Pricing/StorefrontQuote`
+  quotes one authorized selection; `XuiV3PurchaseService.ResolveTenantQuote` supplies both roles
+  from one generation. Apply markup to the **rounded account cost**, never to rounded display lines.
+  `src/Adminbot.Domain/Discounts/DiscountTerms` floors a percentage of gross, then caps
+  by maximum and margin. `TenantDiscountService` retains scope, admission and redemption writes.
+  See `PricingPolicyTests` and `TenantPricingModesTests`. Never reprice a paid order.
 - Tenant storefront pricing: `BotInstance.TenantPricingMode` defaults to `percent` (zero markup
   charges the public catalog, positive markup charges colleague cost plus percentage; unlimited
   `TenantUsesUserPrice` retains public priority). `manual` instead prices normal GB/day, national
@@ -282,8 +413,9 @@
   central gateway creation with owned flow; existing personal-card approval credits only the customer without owner mirror.
   Five central providers persist immutable origin,
   exclude tenant referrals and enqueue delivery through the original tenant. `TenantCustomerWalletFunding` uses atomic
-  sufficient-balance debit `tenant-customer-wallet:{orderId}:debit`, existing tenant creation/renewal sagas and owner
-  profit only (no owner base debit). Proven rejection refunds once with `:refund`; ambiguity never refunds. Migration
+  sufficient-balance debit `tenant-customer-wallet:{orderId}:debit`. Before XUI, fulfillment also reserves local owner
+  base cost with `:owner-base-cost` (no overdraft, site fallback or separate profit credit). Proven rejection can
+  refund the customer and matching reservation once; ambiguity never authorizes a refund. Migration
   `20260924023225_TenantCustomerWalletOwnerActivation` adds the owner opt-in with default false, so existing and future
   storefronts remain fail-closed until the owner explicitly enables after grant. See `docs/tenant-customer-wallet.md`.
 
@@ -339,7 +471,7 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
   changes, account deletion, XUI operation outcomes) = durable Telegram HTML, no DB backup. Ordinary
   `LogInformation` = plain memory-only best-effort logs. See `docs/backup-recovery.md`.
 
-- `Program.cs`: ASP.NET host, DI registration, EF migration startup, controller mapping, bot runtime registration, hosted services.
+- `src/Adminbot.Host/Program.cs` and `Hosting/Program.*.cs`: entry point, DI, storage, configuration and listeners.
 - `Services/BotRuntimeServices.cs`: bot registry, bot context accessor, bot client provider, and multi-bot receiver startup.
   Every receiver generation first proves that no webhook remains. Transient webhook GET/delete/verification failures
   leave the bot enabled and enter host-lifetime recovery with capped exponential backoff; runtime webhook conflicts use
@@ -347,7 +479,7 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
   while a genuine second-process `getUpdates` conflict is stopped for operator review rather than auto-restarted.
 - `Services/TelegramBotService.cs`: main dispatcher for owned bots and legacy/admin/customer flows.
 - `Services/TenantBotService.cs`: tenant owner panel and tenant customer storefront flows.
-- `Controllers/PaymentController.cs`: payment IPN endpoints and gateway callbacks.
+- `src/Adminbot.Web/PaymentController.cs`: IPN endpoints and callback transport; never writes a balance.
 - `Services/TelegramUpdateScheduler.cs` + `Services/TelegramUpdateInboxStore.cs` + `Services/TelegramUpdateExecutor.cs`:
   durable bounded Telegram update inbox in `users.db`. Receivers only persist updates; the scheduler claims and
   executes them with per-bot/per-user FIFO lanes, weighted round-robin, bounded concurrency, startup recovery, and
@@ -355,17 +487,22 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
 
 ## Build and Publish
 
+- Whole-solution coverage: `python3 -B scripts/phase0-coverage.py --solution coverage.json` requires the
+  host and seven production libraries. Compare non-migration lines, not the generated EF total.
 - Restore/build: `dotnet tool restore`, `dotnet restore`, then
   `dotnet build Adminbot.sln --configuration Release --no-restore`. The repo-local manifest pins `dotnet-ef` to the
   same 10.0.8 release as EF runtime/design packages.
 - Before publish, CI and deployment run `dotnet ef migrations has-pending-model-changes` independently for
-  `UserDbContext` and `CredentialsDbContext`. Publish then targets a new directory and the exact published `Adminbot
+  `UserDbContext` (host) and `CredentialsDbContext` (`--project src/Adminbot.Persistence/Adminbot.Persistence.csproj`,
+  same host startup project). Publish then targets a new directory and the exact published `Adminbot
   --migration-check` executable validates fresh databases and SQLite online-backup copies; this mode starts no host,
   HTTP listener, Telegram receiver, hosted worker, or remote logger. The same non-serving shape is used by
   `--recover-missed-tenant-card-receipts` (see the tenant receipt recovery notes below).
-- Production deployment uses immutable `/opt/vpnetiran/releases/<commit>/` directories, shared persistent Data,
-  atomic `current`/`previous` symlinks, and rollback-aware systemd activation through `scripts/deploy-release.sh`.
-  GitHub's synchronized-runtime path now verifies on the Linux Runner through `scripts/verify-release.sh`:
+- Product version is compiled from `src/Adminbot.Host/Adminbot.Host.csproj`; `scripts/product_release.py` checks the embedded
+  `releases/versions`, changelog and owner approval. `ReleaseHistory` filters owned/tenant outcomes;
+  `BotVersionFlow` offers private `/version` / `🆕 تغییرات ربات`. `ReleaseNoticeStore` conditionally claims
+  `ReleaseNoticeReceipts` (bot/sender/sortable version); never replay uncertain sends or prune on /start.
+- The [workflow](.github/workflows/deploy-production.yml) verifies through `scripts/verify-release.sh`:
   clean exact SHA, complete Release build/discovery/test run with explicit TRX proof, both EF model checks,
   application-only linux-x64 publish, assets and fresh published migration preflight. `45fc9c5`'s explicit
   failure propagation is retained; bounded commands do not rely on conditional-subshell errexit.
@@ -373,40 +510,44 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
   of invoking current storefront admission, which requires the later `TenantCustomerBlocks` table.
   `scripts/release-artifact.py` binds the data-free runtime archive to commit/runtime and file checksums/modes.
   Actions proves upload/exact-ID download/checksum round trip on every verification; Production verifies again
-  and runs only copy-only live-database migration preflight before protected runtime rsync/restart.
-  It no longer builds/tests/syncs source.
-  All pushes/PRs verify; successful main pushes automatically activate the same verified artifact.
-  Manual main dispatch deploys by default; `verify_only=true` is the explicit dry run. Other branches/PRs never deploy.
+  and runs copy-only migration and configuration preflight. Push/dispatch never deploy. Only owner-approved
+  PR merges to current main qualify. `scripts/deploy-production.sh` holds the lock through `activate_release.py`;
+  shared Data, atomic current switch, `ReleaseReadiness` challenge and conditional binary rollback only.
   `scripts/deploy-workflow.tests.py` checks the event matrix and intact verification/artifact gates without secrets/SSH.
   Telemetry graceful-restart regression uses the unchanged five-second production drain budget (not the one-second fixture),
   asserting zero loss/failure for both writers and all 41 records; forced-cancellation tests retain short deadlines.
   `scripts/deploy-production.tests.sh` exercises failure blocking, archive safety, timeout and real state preservation.
-  Production requires Python3/GNU timeout/rsync/flock and .NET runtime, not SDK. See `docs/deployment.md`.
-- Server publish: `dotnet publish Adminbot.csproj -c Release -f net10.0 -r linux-x64 --self-contained false`.
+  Requires operator bootstrap, Python3/GNU timeout/Git/flock and .NET runtime, not SDK. See `docs/deployment.md`.
+- Server publish: `dotnet publish src/Adminbot.Host/Adminbot.Host.csproj -c Release -f net10.0 -r linux-x64 --self-contained false`.
   `Data/**` is excluded because databases, production configuration, certificates, and the runtime plan catalog are
   shared state rather than release artifacts.
-- The solution contains the production `Adminbot` project plus `Adminbot.Tests` (xunit, added explicitly for the
-  Telegram concurrency/reliability task). Tests never ship: `Adminbot.Tests` is `IsPublishable=false`, the app does not
-  reference it, and the Release publish output contains no test assemblies.
-- `Adminbot.csproj` excludes `Adminbot.Tests/**` from default SDK items so stale nested `bin/obj` files in an existing server checkout cannot be compiled into the application.
-- `Adminbot.csproj` explicitly pins `SQLitePCLRaw.bundle_e_sqlite3` to patched 2.1.12 so EF Core's native
+- `python3 scripts/verify-projects.py` checks evaluated project edges and source ownership; update its allowlist
+  when introducing a layer. `scripts/verify-release.sh` discovers and checks a TRX per active suite. Currently
+  `Adminbot.Tests` alone runs the architecture, application, contract and integration tests and never ships.
+- `Directory.Packages.props` explicitly pins `SQLitePCLRaw.bundle_e_sqlite3` to patched 2.1.12 so EF Core's native
   SQLite library, provider, and core packages resolve as one compatible family instead of vulnerable 2.1.11.
 
 ## Data Stores
 
 - `Data/UserDbContext.cs`: bot state, tenant bot settings, payment records, broadcast jobs, wallet ledger, global referral relationships/events/rewards, tenant orders, Gozargah sync outbox, owned-wallet settlement-notification outbox, weekly usage-report dispatch leases, durable XUI volume-reminder cycles/claims, the durable Telegram update inbox (`TelegramUpdateInbox`), and XUI creation reservations (`XuiV3CreationOperations`).
-- `Data/CredentialsDbContex.cs`: shared user wallet/profile data plus the append-only durable `WalletOperations`
+- `src/Adminbot.Persistence/Wallets/CredentialsDbContext.cs`: shared user wallet/profile data plus the append-only durable `WalletOperations`
   receipt table (balance mutation + receipt commit atomically in one credentials.db transaction; see the Wallet
   Operations section). Referral must not add tables, columns, or models to this database.
 - `Data/configuration.json`: app-level settings and owned bot configs. Secrets live here locally and must not be copied into docs.
-- `Domain/ApplicationConfigurationSource.cs` loads only the explicit host content-root `Data/configuration.json`, shared with
-  existing editors/database paths; startup prints the absolute source and endpoint technical views show it. Unbased JSON
-  loading previously selected an assembly-directory shadow in an isolated reproduction. No fallback/example/private rewrite.
+- `Domain/ApplicationConfigurationSource.cs` pins one layout under the explicit host content root. Default: the two
+  existing files. Only `Data/configuration.mode` = `split-v1` selects `Data/Configuration/`. Never mix the layouts,
+  recover from an example, infer activation from a directory or copy private data into an artifact.
 - `Data/configuration.example.json`: sanitized configuration template including referral, four-gateway enable/readiness, panel, and bot logger/backup channel settings; all gateway switches and secrets default to off/empty placeholders. Its first key is a `_readme` array that states it is an illustrative template and NOT a schema or key whitelist, and that it must never be used to prune a real configuration. Eight test files load it as configuration, so every value added to it is deliberately equal to the documented `AppConfig` default (zero behavior change) and deployment-specific sections (pricing tables, Gozargah site sync, TLS paths, `DatabaseCleanup`/`Performance`, legacy single-bot fallback keys) stay intentionally omitted. See `docs/deployment.md` → “Configuration change safety”.
 - Startup configuration validation (`Domain/ConfigurationPreflight.cs`) is the single cross-cutting configuration gate. `ValidateEnabledFeatures` is **fatal** and runs in `Program.Main` beside the per-feature `Validate*` methods, before DI and before any migration: it rejects an explicitly enabled feature whose required panel URL is missing/unusable (`volumeExpirationReminderEnabled` + no `xuiV3ApiBaseUrl`), a non-blank `xuiV3ApiBaseUrl` that is not an absolute HTTP/HTTPS URL, and `userDatabasePath`/`credentialsDatabasePath` resolving to the same file. `AccountExpiryReminderEnabled` is deliberately **not** a fatal gate because it defaults to `true`, which would make an intentionally panel-less deployment unbootable. `DescribeStartupReport` is **warn-only**, runs after bot hydration, and reports a missing Telegram logger channel, a missing backup channel, and a missing panel URL. The validator never reads/rewrites/prunes/backfills a configuration file, never rejects an unknown key (the binder ignores them, so older and newer configurations stay mutually usable), and never echoes a configured value, chat id, token, or secret. Tests: `Adminbot.Tests/ConfigurationPreflightTests.cs`.
 - `Data/xui-v3-service-plans.json`: XUI v3 service catalog, inbounds, metered per-GB/per-day/lifetime pricing,
   duration availability, unlimited fair-usage plans, per-storefront unlimited audience/price policies, and
   `minimumTrafficGb`.
+- [Phase 3 configuration runbook](docs/configuration/README.md): offline `--configuration-export` creates a
+  fresh candidate; `--configuration-compare` verifies lossless parity before a separate operator cutover. Keep both
+  originals. `Domain/Configuration/` owns section routing, private references, shared inbound groups and plan policies.
+  `Program.ValidateConfiguration` and `RuntimeConfigurationProvider` gate startup, preflight and validated reload.
+  Invalid changes retain the last complete snapshot. Startup options still need restart. Five panel editors target
+  their module atomically. `ResolveTenantQuote` freezes both roles together; never reprice a paid order.
 - Historical migration filenames and `[Migration("timestamp_name")]` ids are immutable database history. Their CLR
   types use PascalCase to keep current compilers warning-free; never rename the files or attribute ids as cleanup.
 
@@ -425,7 +566,7 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
   current process attempt.
 - `Services/XuiV3BotFlowService.cs`: shared customer account flows for owned and tenant bots: purchase, renewal,
   search, account list, link/comment changes, delete, state callbacks, and owner-checked configuration delivery. All
-  owned account cards use one source-aware action keyboard; `x3:acfg:{clientId}` reloads ownership, reads
+  owned account cards use one source-aware action keyboard; `x3:acfg:{clientId}:{proof}` reloads ownership, reads
   `subLinks/{subId}` with `links/{email}` fallback, deduplicates URLs ordinally, and sends short results as escaped HTML
   or long results as an in-memory UTF-8 file. The API adapter accepts raw arrays and standard envelopes and disables
   automatic URI-logging retries for these identifier-bearing paths. SubId, URLs, response bodies, tokens, and private
@@ -441,17 +582,17 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
 - Owned purchase/renewal insufficient-balance messages expose `wallet:charge`. The dispatcher trusts only the callback sender, clears that bot's persisted state plus its in-memory XUI selection, edits the source message, and opens the same live-gateway charge menu as `💰شارژ حساب کاربری`; tenant storefronts never receive this shortcut.
 - `Services/XuiV3RenewalPolicy.cs`: central renewal payload calculation for metered, national, and unlimited accounts.
 - `Services/XuiV3RenewalClientActivation.cs`: the single post-renewal activation step shared by owned-bot customer,
-  tenant storefront, and super-admin renewals plus both crash-recovery settlements. It reads the panel client after the
+  tenant storefront, and super-admin foreground renewals only. It reads the panel client after the
   accepted renewal mutation, does nothing when the client is already enabled, and otherwise clears a remaining disable
   flag through the ordinary enable update, then proves the state by read-back. A renewal the panel did not accept, an
   unreadable client, and a panel failure never mutate anything; the outcome is a closed-vocabulary status recorded in
   audit fields and operator warnings. Quota, expiry, identity, and ownership are preserved and the step is idempotent.
-- `Services/XuiV3RenewalOperationStore.cs` + `Domain/XuiV3RenewalOperation.cs`: durable exactly-once renewal saga in
+- `Services/XuiV3RenewalOperationStore.cs` + `src/Adminbot.Domain/Renewals/XuiV3RenewalOperation.cs`: durable renewal saga in
   `users.db`. `MutationStartedAtUtc` is persisted immediately before the only permitted `UpdateClient` POST; processing
   or ambiguous operations are never replayed, even when GET temporarily shows the target absent. A filtered unique
   `AccountLockKey` prefers normalized panel UUID and falls back to normalized email, and remains held for pending,
-  processing, ambiguous/manual-review, and applied-but-unsettled work. It is cleared only by definitive panel rejection
-  or successful settlement. `Services/XuiV3RenewalRecoveryService.cs` claims durable recovery leases, performs GET-only
+  processing, ambiguous/manual-review, and applied-but-unsettled work. Only a proven failure (including an expired
+  pre-dispatch lease), reviewed abandonment or successful settlement releases it. Recovery leases permit GET-only
   detailed reconciliation with bounded exponential backoff, settles recovered owned/tenant operations through their
   existing idempotency boundaries, and escalates unavailable evidence after 12 attempts/24 hours. Migration
   `20260820061906_AddXuiV3RenewalRecoverySafetyBoundary` sets `RecoveryEligible=false` and parks every historical
@@ -503,7 +644,9 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
   preserving the buyer's panel `tguserid`; missing tenant ownership fails closed.
 - `Services/XuiV3LinkChangeOperationStore.cs`: per-operation users.db contexts, atomic confirmation, active-client uniqueness, leases, and bounded recovery state for link changes.
 - `Services/XuiV3LinkChangeRecoveryService.cs`: hosted worker that resumes the exact persisted email/UUID/subId after ambiguous XUI responses or process restarts.
-- `Services/BroadcastManager.cs`: queued broadcast engine with progress/status tracking and retry behavior.
+- `Services/BroadcastManager.cs`: a repeated confirmation keeps the original audience. Pin sender, tenant owner
+  and management identity. Expired send fences become uncertain, not pending; only proven deferrals may retry.
+  Payload and audience pages are cleared at completion. The final admin summary has a distinct send fence.
 - `Services/SalesAssistantService.cs`: central assistant bot for tenant sale notifications and manual receipt approval.
   Receipt captions/details include an HTML-safe Telegram name link, username, numeric id, mapped payment provider, and
   catalog-aware plan label with historical-key fallback; photo-delivery fallback messages never expose raw exceptions.
@@ -529,7 +672,10 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
   explicit Y scales, every weekly/monthly date, adaptive value labels, point markers, and current-versus-previous weekly comparison. It uses
   the embedded OFL-licensed `Assets/Fonts/NotoSans-Regular.ttf`; never fall back to `SKTypeface.Default`, because
   minimal Linux hosts can silently render every chart label blank.
-- `Services/WeeklyUsageReportHostedService.cs`: Saturday 00:01 Tehran report scheduler, catch-up behavior, users.db claim/lease idempotency, and direct central logger delivery through the default owned bot. Completed reports and live leases are checked read-only; eligible reports still require an atomic claim. SQLite contention before delivery defers the global report to the next poll.
+- `Services/WeeklyUsageReportHostedService.cs`: Saturday 00:01 Tehran, direct central logger through
+  the default owned bot; tenant reports keep their own Saturday 00:00 schedule and destinations.
+  Expired preparation can be reclaimed, not a crossed send boundary. Preserve the exact claim generation
+  on completion and persist flood waits. Contention before delivery defers the global report to the next poll.
 - `Services/PaymentSettlementNotificationWorker.cs` + `Domain/PaymentSettlementNotification.cs`: delivery-only owned-wallet
   success notification outbox. The first settlement credit and unique outbox row share one users.db save; a 15-second
   worker claims two-minute leases and performs bounded transient Telegram retries without any credentials.db, wallet,
@@ -739,8 +885,8 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
 - Super-admin manual NOWPayments checks are provider re-checks only: local code must not set `finished` or credit balances unless NOWPayments returns a paid status (`finished`, `confirmed`, or `sending`).
 - 3x-ui disables a client when it expires or exhausts its quota, and `enable` is the panel's only instantaneous
   admission gate, so a renewal that merely raised quota and expiry could leave a paid account switched off. Every v3
-  renewal entry point (owned customer, tenant storefront, super-admin, and both crash-recovery settlements) therefore
-  runs the shared `XuiV3RenewalClientActivation` step after the accepted panel mutation and before the financial tail.
+  directly acknowledged foreground renewal (owned customer, tenant storefront, super-admin) therefore runs
+  `XuiV3RenewalClientActivation` before settlement. Worker or delayed GET recovery never resets or activates.
   An unproven activation is a warning plus audit evidence only: it never changes renewal, settlement, or Telegram
   outcomes, and the traffic reset that may follow can only enable or admit a client, never disable one. The legacy v2
   renewal path in `Services/ApiService.cs` already sends `Enable = true` and is outside this v3 step.
@@ -857,7 +1003,7 @@ and the main menu.
 - `Data/SqliteOperation.cs`: retries ONLY SQLite BUSY/LOCKED (5/6), at most 3 attempts, fresh context per attempt,
   bounded 50/150ms + 0-50ms jitter backoff, never network inside the delegate. Both databases run WAL with a 5s busy
   timeout and private cache; connections are per-operation and short.
-  `Data/SqliteWriterArbitration.cs` moves competing process-local writes out of native synchronous busy waits.
+  `src/Adminbot.Persistence/SqliteWriterArbitration.cs` moves competing process-local writes out of native synchronous busy waits.
   Both EF contexts install command/transaction/cleanup interception; reads bypass it. Per-database cancellable
   queues cap metadata at 256 waiters, prefer inbox/active-handler persistence for at most eight turns, then serve
   background work. Owned transactions/readers retain their turn through cleanup; SQLite remains authoritative.
@@ -892,9 +1038,8 @@ provider-oriented external I/O (60 s per-attempt timeout x retry budget) and an 
   resolved by `ApiServicev3.ResolveForegroundReadOverallBudget`, clamped to a hard 15 s cap and to a 1 ms floor; expiry
   raises `XuiV3ForegroundReadTimeoutException` and starts no further retry. Foreground call sites: user account list,
   account search, detail reload, renewal target discovery (`Services/XuiV3BotFlowService.cs`). Reminder scans,
-  reconciliation, and recovery workers keep `BackgroundRead`. **Mutation safety is unchanged:** explicit retry modes
-  still win, `NoAutomaticRetry` still performs exactly one POST, and a timeout never makes an ambiguous mutation
-  replayable (a regression test asserts one POST against a transient status).
+  reconciliation, and recovery workers keep `BackgroundRead`. All writes are single-attempt, including legacy
+  `IdempotentMutation` calls. A no-retry hint also restricts foreground reads.
   Previously omitted owned-id, search-proof, preview/confirmation and pre-snapshot readers now use that policy.
   Email direct/fallback reads share one linked lifetime and never fall back after cancellation. My-accounts
   renders its authorized snapshot rather than fetching the complete list twice; each later navigation update stays fresh.
@@ -1269,6 +1414,9 @@ provider-oriented external I/O (60 s per-attempt timeout x retry budget) and an 
   Volume eligibility persists a sanitized reason and per-expiry-source categories. A list/metadata expiry conflict is
   verified read-only by numeric client id plus normalized email; GET failure/mismatch is fail-closed with backoff, does
   not claim or advance 80/90/99, and no volume-reminder path may mutate an XUI account.
+  Daily receipts survive restart. Both scans exclude conflicting duplicate ids and verify the detail owner,
+  comment, origin bot and provisional status before claiming. Do not substitute the default bot for a missing shop.
+  Volume claims also compare the current stored owner, email and list bot in the conditional write.
 - Metered XUI pricing is centralized in `XuiV3PurchaseService.ResolvePurchase`: finite durations charge
   `trafficGb * rolePricePerGb + days * rolePricePerDay`, while zero-day lifetime durations charge
   `trafficGb * rolePricePerGb * lifetimePriceMultiplier` and round upward to whole toman. Missing daily prices,
@@ -1334,11 +1482,13 @@ provider-oriented external I/O (60 s per-attempt timeout x retry budget) and an 
   locked in ManualReview. A new operation stores a credential-free pre-mutation snapshot; at least three exact pre-state
   GETs spanning ten minutes may mark it Failed/NotApplied, leave settlement untouched, clear the lock, and allow a fresh
   renewal. Rows without that snapshot can never auto-unlock this way. Recovery never replays or recomputes UpdateClient.
-- XUI v3 API calls use bounded retry/backoff for transient TLS/socket/timeouts and HTTP `408/429/502/503/504/520-527`; retry settings live beside `xuiV3RequestTimeoutSeconds` in `Data/configuration.json`. Read-only and idempotent-mutation endpoints keep that retry policy; every non-idempotent create (`/clients/add`, `/clients/bulkCreate`, inbound add/import, node add, geo-source add, client-group create, API-token create, DB import, backup-to-Telegram) is sent exactly once with `NoAutomaticRetry` because a timeout can hide a committed side effect. The current transport creates/disposes one handler per attempt, sends exact HTTP/1.1 with `Connection: close`, and therefore never reuses a failed TLS connection. Private error diagnostics record request/response-version availability, reuse/handler policy, retry mode, and a sanitized bad-record-MAC classifier; a mutation failure is still never replayed.
+- XUI v3 retries transient TLS/socket/timeouts and HTTP `408/429/502/503/504/520-527` only on reads.
+  Each attempt uses a new handler, exact HTTP/1.1 and `Connection: close`. Writes never follow redirects.
 - XUI v3 account creation treats generated email as the idempotency key. `addClient` is never replayed: if the add or the follow-up client/link read fails ambiguously, the bot re-reads the panel by email and returns the recovered panel UUID/subId when the account exists instead of creating a duplicate.
 - XUI v3 failures must never expose panel URLs, root paths, endpoints, responses, tokens, or cookies in Telegram.
-  `XuiV3ApiException.Message` is redacted and `XuiV3UserSafeError` owns fixed user-facing creation errors; complete
-  endpoint diagnostics are restricted to the private daily error file.
+  The adapter discards provider bodies and paths from exceptions and diagnostics. Only fixed message categories,
+  HTTP status, retry counters and transport flags leave the boundary. Preserve the exact absence check and
+  the three validation suffixes. A duplicate hint permits a read only.
 - XUI v3 link changes use a durable users.db saga shared by owned and tenant bots. The first `ach/asch` click only
   creates a ten-minute confirmation; an atomic callback claim, filtered unique `PanelKey + ClientId` index, and
   renewable lease ensure only one processor can rename a physical client. Snapshot and replacement email/UUID/subId
@@ -1502,7 +1652,7 @@ provider-oriented external I/O (60 s per-attempt timeout x retry budget) and an 
   `tutorial-title` / `tutorial-url` input steps answer with a "disabled" notice and write nothing.
   **`TenantTutorialsJson` is preserved, not dropped or cleared** — the column, its historical migration, and existing
   values stay intact so owner-configurable tutorials can be re-enabled later. The legacy owner manager methods are
-  retained but dormant/unreachable. `Adminbot.csproj` copies `Assets\tutorials\**\*` to build and publish output as
+  retained but dormant/unreachable. `Adminbot.Host.csproj` copies `Assets\tutorials\**\*` to build and publish output as
   ordinary files (via `None Update`, not `Include`, to avoid duplicate SDK items); they are not embedded. Deployment
   refuses to release when the staged publish artifact is missing any of the three tutorial directories or when one
   contains no supported image (`assert_tutorial_assets` in `scripts/deploy-production.sh`, asserted by
@@ -1766,7 +1916,7 @@ provider-oriented external I/O (60 s per-attempt timeout x retry budget) and an 
   positive decimal identifiers (via `BigInteger`, so `0`, `-1`, `+1`, `00123`, whitespace and non-digits all fail), and
   duplicate JSON members inside `items`. A malformed asset fails startup instead of degrading at runtime. The file is
   copied to build and publish output and resolved from `AppContext.BaseDirectory`, so it does not depend on the
-  process working directory. `Adminbot.csproj` copies `Assets\telegram-ui\**\*` the same way as the tutorial images.
+  process working directory. `Adminbot.Host.csproj` copies `Assets\telegram-ui\**\*` the same way as the tutorial images.
 - `Domain/TelegramUi/` holds the infrastructure. `TelegramUiButtonFactory` renders `"{fallback} {label}"` with no
   `IconCustomEmojiId` and no `Style` in classic mode, and the bare label with the curated identifier plus the semantic
   tone in premium mode; a missing identifier degrades to the fallback prefix while still applying the tone.

@@ -435,7 +435,7 @@ public sealed class TelegramUpdateLatencyScope : IDisposable
     /// <summary>Completes exactly one owned stage slot and restores the newest remaining active owner.</summary>
     /// <param name="slot">Reusable metadata slot assigned at stage start.</param>
     /// <param name="id">Unique ownership id; duplicate/copy disposal is ignored.</param>
-    /// <remarks>Inclusive diagnostics are separate from exclusive wall-time accounting.</remarks>
+    /// <remarks>Capture one immutable event per interval; inclusive diagnostics do not alter exclusive wall time.</remarks>
     private void ExitStage(int slot, long id)
     {
         try
@@ -454,7 +454,7 @@ public sealed class TelegramUpdateLatencyScope : IDisposable
                 RemoveStage(slot, now);
             }
             if (_telemetry?.Enabled == true)
-                Record(CreateEvent("latency_stage_completed") with
+                Record(new LatencyTelemetryEvent("latency_stage_completed", this)
                 {
                     Stage = StageName(stage), DurationMs = elapsed, Outcome = "completed", TimingQuality = "inclusive_wall_time"
                 });
@@ -502,7 +502,7 @@ public sealed class TelegramUpdateLatencyScope : IDisposable
     /// <summary>Finalizes an unattributed interval with safe preceding/following stage labels.</summary>
     /// <param name="now">Monotonic gap end timestamp.</param>
     /// <param name="afterStage">Closed following stage or handler_end label.</param>
-    /// <remarks>Reports slow gaps as measured wall time, never CPU time, sleep time, or an inferred cause.</remarks>
+    /// <remarks>One detached sample per slow gap measures wall time, never an inferred CPU or sleep cause.</remarks>
     private void CloseGap(long now, string afterStage)
     {
         var elapsed = _timeProvider.GetElapsedTime(_gapStartedTimestamp, now).TotalMilliseconds;
@@ -514,7 +514,7 @@ public sealed class TelegramUpdateLatencyScope : IDisposable
             _maxGapBeforeStage = _gapBeforeStage; _maxGapAfterStage = afterStage;
         }
         if (_telemetry?.Enabled == true && elapsed >= StageThreshold.TotalMilliseconds)
-            Record(CreateEvent("unattributed_handler_time") with
+            Record(new LatencyTelemetryEvent("unattributed_handler_time", this)
             {
                 Stage = "unattributed", DurationMs = elapsed, MaxUnattributedGapMs = elapsed,
                 MaxGapStartedMs = start, MaxGapEndedMs = end, GapBeforeStage = _gapBeforeStage,
@@ -614,6 +614,7 @@ public sealed class TelegramUpdateLatencyScope : IDisposable
     /// <remarks>
     /// Called immediately around the decorator's single inner SendRequest await. The lock protects only metadata,
     /// never network work. Unique slot ownership prevents late or duplicate completion from removing a newer request.
+    /// The first visible response records its attempt timestamp once, before any completion event.
     /// </remarks>
     /// <example><code>var timer = scope.MeasureTelegramRequest(kind); // Complete once in the request's finally block.</code></example>
     internal TelegramRequestTimer MeasureTelegramRequest(TelegramForegroundRequestKind kind)
@@ -648,7 +649,7 @@ public sealed class TelegramUpdateLatencyScope : IDisposable
                     _firstResponseId = id;
                     _firstResponseAttemptMs = offset;
                     if (_telemetry?.Enabled == true)
-                        Record(CreateEvent("telegram_update_first_response_attempt") with
+                        Record(new LatencyTelemetryEvent("telegram_update_first_response_attempt", this)
                         {
                             TimestampUtc = AtOffset(offset), FirstResponseAttemptAtUtc = AtOffset(offset),
                             FirstResponseAttemptMs = offset, Category = RequestCategory(kind), Outcome = "attempted"
@@ -674,7 +675,7 @@ public sealed class TelegramUpdateLatencyScope : IDisposable
     /// <param name="id">Unique request ownership id, preventing stale timer completion.</param>
     /// <param name="outcome">Closed-vocabulary terminal result of the single attempt.</param>
     /// <param name="apiErrorCode">Numeric Telegram API error code, or null for a non-API result.</param>
-    /// <remarks>All instrumentation and recorder failures are swallowed; original delivery results remain unchanged.</remarks>
+    /// <remarks>Each observation is captured once. Recorder failures are swallowed; delivery results remain unchanged.</remarks>
     /// <example><code>CompleteTelegramRequest(slot, requestId, TelegramForegroundRequestOutcome.TelegramApiError, 403);</code></example>
     private void CompleteTelegramRequest(int slot, long id, TelegramForegroundRequestOutcome outcome, int? apiErrorCode)
     {
@@ -707,7 +708,7 @@ public sealed class TelegramUpdateLatencyScope : IDisposable
                 observation = new TelegramForegroundRequestObservation(
                     state.Kind, outcome, elapsed, offset, apiErrorCode, _requestCount, GetTotalTelegramElapsedMs(now));
                 if (_telemetry?.Enabled == true && id == _firstResponseId)
-                    Record(CreateEvent("telegram_update_first_response_completed") with
+                    Record(new LatencyTelemetryEvent("telegram_update_first_response_completed", this)
                     {
                         TimestampUtc = AtOffset(offset), FirstResponseCompletedAtUtc = AtOffset(offset),
                         FirstResponseAttemptMs = _firstResponseAttemptMs, FirstResponseCompletedMs = offset,
@@ -715,7 +716,7 @@ public sealed class TelegramUpdateLatencyScope : IDisposable
                         Category = RequestCategory(state.Kind), Outcome = RequestOutcome(outcome)
                     });
                 if (_telemetry?.Enabled == true && firstAcknowledged)
-                    Record(CreateEvent("telegram_update_first_response_acknowledged") with
+                    Record(new LatencyTelemetryEvent("telegram_update_first_response_acknowledged", this)
                     {
                         TimestampUtc = AtOffset(offset), FirstResponseAttemptMs = _firstResponseAttemptMs,
                         FirstResponseCompletedMs = _firstResponseCompletedMs, FirstResponseAcknowledgedMs = offset,
@@ -725,7 +726,7 @@ public sealed class TelegramUpdateLatencyScope : IDisposable
             if (Volatile.Read(ref _disposed) == 0)
             {
                 if (_telemetry?.Enabled == true)
-                    Record(CreateEvent("telegram_foreground_request_completed") with
+                    Record(new LatencyTelemetryEvent("telegram_foreground_request_completed", this)
                     {
                         Stage = observation.Kind == TelegramForegroundRequestKind.CallbackAcknowledgement
                             ? "telegram_callback_ack" : observation.Kind == TelegramForegroundRequestKind.MessageEdit
@@ -857,7 +858,7 @@ public sealed class TelegramUpdateLatencyScope : IDisposable
     /// One start-relative rounded endpoint is shared by HandlerMs, its terminal UTC milestone and the exclusive partition.
     /// Capacity overflow is explicit in TimingQuality. Gaps are measured waits or work with an unknown cause, not CPU.
     /// </remarks>
-    /// <example><code>var summary = scope.CaptureTelemetry() with { EventType = "telegram_update_handler_completed" };</code></example>
+    /// <example><code>var summary = scope.CaptureTelemetry();</code></example>
     public LatencyTelemetryEvent CaptureTelemetry()
     {
         lock (_stageGate)
@@ -899,7 +900,7 @@ public sealed class TelegramUpdateLatencyScope : IDisposable
             foreach (var pair in exclusive)
                 if (pair.Value > slowestMs) { slowest = pair.Key; slowestMs = pair.Value; }
             lock (_telegramRequestGate)
-                return CreateEvent("telegram_update_handler_completed") with
+                return new LatencyTelemetryEvent("telegram_update_handler_completed", this)
                 {
                     HandlerStartedAtUtc = _handlerStartedUtc,
                     HandlerCompletedAtUtc = _endedTimestamp == null ? null : AtOffset(_accountedElapsedMs),
@@ -919,14 +920,6 @@ public sealed class TelegramUpdateLatencyScope : IDisposable
                 };
         }
     }
-
-    /// <summary>Builds the common metadata envelope for one update observation.</summary>
-    /// <param name="eventType">Compile-time event family selected only by instrumentation code.</param>
-    /// <returns>A metadata-only record with opaque update identity, never customer identity or content.</returns>
-    private LatencyTelemetryEvent CreateEvent(string eventType) => new()
-    {
-        EventType = eventType, TraceId = TraceId, BotId = BotId, UpdateId = UpdateId, Sequence = Sequence > 0 ? Sequence : null
-    };
 
     /// <summary>Enqueues a diagnostic observation without allowing any writer failure to affect business work.</summary>
     /// <param name="observation">Detached payload-free observation assembled from controlled fields.</param>

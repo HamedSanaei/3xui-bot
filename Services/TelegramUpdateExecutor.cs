@@ -1,4 +1,5 @@
 using Adminbot.Domain;
+using Adminbot.Telegram.Routing;
 using Telegram.Bot.Types;
 using Adminbot.Services.Telemetry;
 using Adminbot.Services.TelegramEndpoints;
@@ -103,7 +104,7 @@ public sealed class TelegramUpdateExecutor : ITelegramUpdateExecutor
         using var actor = TelegramInteractionActor.Push(ResolveActor(item.Update));
         await TelegramCallbackAnswerPolicy.TryAnswerAsync(
             _clients.GetClient(item.Key.BotId), item.Update.CallbackQuery.Id,
-            text: "درخواست قبلی بررسی شد؛ نتیجه را در پیام ربات ببینید.",
+            text: RenewalSelectorCoalescer.AcknowledgedMessage,
             cancellationToken: cancellationToken, botId: item.Key.BotId);
     }
 
@@ -119,20 +120,6 @@ public sealed class TelegramUpdateExecutor : ITelegramUpdateExecutor
     /// The order mirrors how the update router resolves a customer identity, so the id recorded here matches the id the
     /// handler uses. No text, callback payload, username, or chat title is ever read.
     /// </remarks>
-    private static long? ResolveActor(Update update)
-    {
-        if (update == null)
-            return null;
-
-        return update.CallbackQuery?.From?.Id
-            ?? update.Message?.From?.Id
-            ?? update.EditedMessage?.From?.Id
-            ?? update.InlineQuery?.From?.Id
-            ?? update.ChosenInlineResult?.From?.Id
-            ?? update.PreCheckoutQuery?.From?.Id
-            ?? update.ShippingQuery?.From?.Id
-            ?? update.PollAnswer?.User?.Id
-            ?? update.MyChatMember?.From?.Id
-            ?? update.ChatMember?.From?.Id;
-    }
+    private static long? ResolveActor(Update update) =>
+        TelegramUpdateActorResolver.ResolveInteractionActorId(update);
 }

@@ -1,5 +1,7 @@
+using Adminbot.Application.ClientDownloads;
 using Adminbot.Domain;
 using Adminbot.Services;
+using Adminbot.Telegram.Downloads;
 using Telegram.Bot;
 using Telegram.Bot.Types;
 
@@ -30,7 +32,7 @@ public partial class TenantBotService
     /// conversation state must not consume it as purchase, duration, account, or receipt input.
     /// </returns>
     /// <remarks>
-    /// The live global switch is re-read here rather than trusting the keyboard the customer pressed, because a reply
+    /// The shared menu query rechecks the live global switch rather than trusting the keyboard, because a reply
     /// keyboard survives an administrator disabling the feature. When disabled the method answers and performs no provider
     /// lookup. It mutates no order, payment, wallet, tenant, or XUI state.
     /// </remarks>
@@ -42,17 +44,16 @@ public partial class TenantBotService
         if (message?.Text is null || !ClientDownloadFlow.IsMenuRequest(message.Text))
             return false;
 
-        if (!_clientDownloadAvailability.Snapshot.Enabled)
+        if (!await ClientDownloadFlow.TrySendMenuAsync(botClient, message.Chat.Id, ClientDownloadMenu.Platforms,
+            _clientDownloadAvailability, cancellationToken))
         {
             await botClient.SendMessage(
                 message.Chat.Id,
                 ClientDownloadCallbacks.DisabledMessage,
                 replyMarkup: await BuildCurrentTenantReplyKeyboardAsync(cancellationToken),
                 cancellationToken: cancellationToken);
-            return true;
         }
 
-        await ClientDownloadFlow.SendPlatformMenuAsync(botClient, message.Chat.Id, cancellationToken);
         return true;
     }
 
@@ -103,7 +104,7 @@ public partial class TenantBotService
     /// <param name="menu">Closed Happ or parent destination, not a tenant, repository or arbitrary URL.</param>
     /// <param name="cancellationToken">Current tenant callback lifetime for acknowledgement and one new menu message.</param>
     /// <returns>A task after the menu is sent, or a disabled-feature alert with no resolver/provider call.</returns>
-    /// <remarks>The global switch is rechecked after acknowledgement as well as before it. Existing tenant availability,
+    /// <remarks>The shared query rechecks the pre-acknowledgement switch after the await. Existing tenant availability,
     /// owner-block and customer-access routing remain dispatcher-owned; purchase/renewal state and financial data are unchanged.</remarks>
     private async Task HandleClientDownloadNavigationCallbackAsync(ITelegramBotClient botClient, CallbackQuery callbackQuery,
         ClientDownloadMenu menu, CancellationToken cancellationToken)
@@ -115,8 +116,8 @@ public partial class TenantBotService
             return;
         }
         await SafeAnswerCallbackQueryAsync(botClient, callbackQuery.Id, cancellationToken: cancellationToken);
-        if (!_clientDownloadAvailability.Snapshot.Enabled) return;
-        await ClientDownloadFlow.SendNavigationMenuAsync(botClient, callbackQuery.Message?.Chat.Id ?? callbackQuery.From.Id,
-            menu, cancellationToken);
+        // Query the live switch again after the await; a stale acknowledgement cannot authorize a menu.
+        await ClientDownloadFlow.TrySendMenuAsync(botClient, callbackQuery.Message?.Chat.Id ?? callbackQuery.From.Id,
+            menu, _clientDownloadAvailability, cancellationToken);
     }
 }

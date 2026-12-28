@@ -462,7 +462,9 @@ public static class XuiV3ClientUsageResolver
     /// <param name="client">Panel client that owns extension data.</param>
     /// <param name="keys">Ordered case-sensitive JSON aliases such as <c>updatedAt</c>; empty aliases are ignored.</param>
     /// <returns>Parsed value, or zero when unavailable.</returns>
-    private static long ReadLongExtra(XuiV3Client client, params string[] keys)
+    /// <remarks>Account proofs read only the creation marker, without parsing unrelated traffic or expiry metadata.</remarks>
+    /// <example><code>var created = XuiV3ClientUsageResolver.ReadLongExtra(client, "createdAt");</code></example>
+    internal static long ReadLongExtra(XuiV3Client client, params string[] keys)
     {
         if (client?.Extra == null || keys == null || keys.Length == 0)
             return 0;

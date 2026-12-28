@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Text;
+using Adminbot.Application.Pricing;
 using Adminbot.Domain;
+using Adminbot.Domain.Pricing;
 using Adminbot.Services;
 using Microsoft.EntityFrameworkCore;
 using Newtonsoft.Json;
@@ -203,7 +205,7 @@ public partial class TenantBotService
     /// <param name="state">Original bot/user-scoped conversation used by the owner dispatcher; the step is reread before applying input.</param>
     /// <param name="token">Cancellation of state, catalog and Telegram operations.</param>
     /// <returns>A task after an error prompt or updated owner-only draft is delivered.</returns>
-    /// <remarks>Invalid input retains the step. Changed catalog identities never assign a selected index to a new plan.</remarks>
+    /// <remarks>Uses checkout's colleague floor. Invalid input retains the step. A changed identity cannot redirect an index.</remarks>
     /// <example><code>await HandleOwnerPricingTextAsync(client, message, owner, state, token);</code></example>
     private async Task HandleOwnerPricingTextAsync(ITelegramBotClient client, Message message, CredUser owner,
         User state, CancellationToken token)
@@ -248,7 +250,7 @@ public partial class TenantBotService
         }
         var colleague = rate == "nd" ? service.GetPricePerDay(true) : rate == "ng" || rate == "ig"
             ? service.GetPricePerGb(true) : plan.Price.Colleague;
-        if (amount < colleague || amount == 0 && rate != "nd")
+        if (!PricePolicy.CoversCost(amount, colleague, allowZero: rate == "nd"))
         {
             await client.SendMessage(message.Chat.Id,
                 $"قیمت مشتری باید {(rate == "nd" && colleague == 0 ? "نامنفی" : "مثبت")} و حداقل قیمت همکار ({colleague:N0} تومان) باشد.", cancellationToken: token);
@@ -333,7 +335,7 @@ public partial class TenantBotService
     /// <param name="catalog">Fresh validated global catalog, never a callback-provided plan.</param>
     /// <param name="key">Fixed rate code or service/plan identity edited in this session.</param>
     /// <returns>A precise owner-facing error, or null when this edited value remains valid.</returns>
-    /// <remarks>Only newly edited fields are required for percent saves; old inactive stale values remain visible for later correction.</remarks>
+    /// <remarks>Rechecks edited fields with the checkout floor; percent saves may retain stale inactive values.</remarks>
     /// <example><code>var error = ValidateEditedPricingKey(draft, catalog, "ng");</code></example>
     private static string ValidateEditedPricingKey(OwnerPricingDraft draft, XuiV3ServicePlanCatalog catalog, string key)
     {
@@ -343,7 +345,7 @@ public partial class TenantBotService
             if (service == null || service.IsUnlimited) return "خدمت ویرایش‌شده دیگر فعال نیست؛ ویرایشگر را دوباره باز کنید.";
             var floor = key == "nd" ? service.GetPricePerDay(true) : service.GetPricePerGb(true);
             var amount = key == "ng" ? draft.NormalGb : key == "nd" ? draft.NormalDay : draft.NationalGb;
-            if (amount is null || amount < floor || amount == 0 && key != "nd")
+            if (!PricePolicy.CoversCost(amount, floor, allowZero: key == "nd"))
                 return $"نرخ {service.DisplayName} ({(key == "nd" ? "روز" : "GB")}) باید حداقل قیمت همکار {floor:N0} تومان باشد.";
             return null;
         }
@@ -352,7 +354,7 @@ public partial class TenantBotService
         var plan = PricingPlan(catalog, identity);
         if (plan == null) return $"پلن {identity.ServiceKey}/{identity.PlanKey} حذف یا پنهان شده است؛ ویرایشگر را دوباره باز کنید.";
         if (!draft.Unlimited.TryGetValue(identity.ServiceKey, out var prices) ||
-            !prices.TryGetValue(identity.PlanKey, out var amountPlan) || amountPlan <= 0 || amountPlan < plan.Price.Colleague)
+            !prices.TryGetValue(identity.PlanKey, out var amountPlan) || !PricePolicy.CoversCost(amountPlan, plan.Price.Colleague))
             return $"قیمت پلن {plan.DisplayName} باید حداقل قیمت همکار {plan.Price.Colleague:N0} تومان باشد.";
         return null;
     }
@@ -367,7 +369,8 @@ public partial class TenantBotService
     /// <param name="error">Optional owner-only validation failure displayed above prices.</param>
     /// <param name="token">Cancellation of Telegram delivery.</param>
     /// <returns>A task after displaying both colleague and customer amounts to the owner.</returns>
-    /// <remarks>Draft values are labelled as proposed manual prices. In percentage mode current customer amounts use public rates at zero and colleague markup otherwise.</remarks>
+    /// <remarks>Drafts show proposed manual rates separately. Positive markup uses shared unrounded unit rates
+    /// and rounded fixed-plan totals; zero shows the catalog's public rate as before. No draft activates a price.</remarks>
     /// <example><code>await ShowPricingDraftAsync(client, chat, null, store, draft, catalog, null, token);</code></example>
     private async Task ShowPricingDraftAsync(ITelegramBotClient client, long chat, int? messageId, BotInstance store,
         OwnerPricingDraft draft, XuiV3ServicePlanCatalog catalog, string error, CancellationToken token)
@@ -405,12 +408,12 @@ public partial class TenantBotService
                     : code == "nd" ? store.TenantNormalPricePerDayToman : store.TenantNationalPricePerGbToman)
                 : store.TenantPricingMode == TenantPricingModes.Percent
                     ? store.TenantPriceMarkupPercent == 0 ? PricingAmount(publicRate)
-                        : FormatTenantPriceAmount(colleague * (1M + store.TenantPriceMarkupPercent / 100M))
+                        : FormatTenantPriceAmount(TenantStorefrontPricing.EffectiveRate(store, service, day))
                     : "در دسترس نیست";
             text.Append(Html(service.DisplayName ?? label)).Append(" / ").Append(day ? "روز" : "GB")
                 .Append(": قیمت همکار ").Append(colleague.ToString("N0", CultureInfo.InvariantCulture))
                 .Append(" تومان | قیمت مشتری ").Append(currentText).Append(" | پیش‌نویس دستی ").Append(PricingAmount(staged));
-            if (staged.HasValue && (staged < colleague || staged == 0 && !day)) text.Append(" ⚠️ کمتر از قیمت همکار");
+            if (staged.HasValue && !PricePolicy.CoversCost(staged, colleague, day)) text.Append(" ⚠️ کمتر از قیمت همکار");
             text.Append('\n');
             rows.Add(new[] { PricingButton(store, label, $"p:r:{code}:{draft.Nonce}") });
         }
@@ -431,8 +434,9 @@ public partial class TenantBotService
             long? current = store.TenantPricingMode == TenantPricingModes.Manual
                 ? savedPlans != null && savedPlans.TryGetValue(identity.PlanKey, out var savedPrice) ? savedPrice : null
                 : store.TenantPricingMode == TenantPricingModes.Percent
-                    ? plan.TenantUsesUserPrice || store.TenantPriceMarkupPercent == 0
-                        ? plan.Price.User : (long)decimal.Ceiling(plan.Price.Colleague * (1M + store.TenantPriceMarkupPercent / 100M))
+                    ? store.TenantPriceMarkupPercent == 0 ? plan.Price.User
+                        : StorefrontQuote.Percentage(plan.Price.User, plan.Price.Colleague,
+                            store.TenantPriceMarkupPercent, plan.TenantUsesUserPrice).SalePriceToman
                     : null;
             text.Append(Html(PricingService(catalog, identity.ServiceKey)?.DisplayName ?? identity.ServiceKey)).Append(" / ")
                 .Append(Html(plan.DisplayName ?? identity.PlanKey)).Append(" / پلن: قیمت همکار ")

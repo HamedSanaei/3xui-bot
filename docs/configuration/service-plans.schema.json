@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Adminbot split service catalog",
+  "type": "object",
+  "required": ["inboundGroups", "planPolicies", "services"],
+  "properties": {
+    "version": { "type": "integer", "default": 1 },
+    "currency": { "type": "string", "default": "toman" },
+    "inboundGroups": {
+      "type": "object",
+      "additionalProperties": { "type": "array", "items": { "type": "integer", "minimum": 1 } }
+    },
+    "planPolicies": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "ownedColleagueOnly": { "type": "boolean", "default": false },
+          "tenantVisible": { "type": "boolean", "default": true },
+          "tenantUsesUserPrice": { "type": "boolean", "default": false }
+        }
+      }
+    },
+    "services": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/service" } }
+  },
+  "$defs": {
+    "name": { "type": "string", "minLength": 1 },
+    "rates": {
+      "type": "object",
+      "properties": {
+        "user": { "type": "integer", "minimum": 0 },
+        "colleague": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "service": {
+      "type": "object",
+      "required": ["key", "inboundGroup"],
+      "properties": {
+        "key": { "$ref": "#/$defs/name" },
+        "kind": { "enum": ["metered", "unlimited"], "default": "metered" },
+        "isEnabled": { "type": "boolean", "default": true },
+        "inboundIds": false,
+        "inboundGroup": { "$ref": "#/$defs/name" },
+        "pricePerGb": { "$ref": "#/$defs/rates" },
+        "pricePerDay": { "$ref": "#/$defs/rates" },
+        "durationOptions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["key"],
+            "properties": {
+              "key": { "$ref": "#/$defs/name" },
+              "days": { "type": "integer", "minimum": 0 },
+              "isEnabled": { "type": "boolean", "default": true }
+            }
+          }
+        },
+        "unlimitedPlans": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["key", "policy"],
+            "properties": {
+              "key": { "$ref": "#/$defs/name" },
+              "policy": { "$ref": "#/$defs/name" },
+              "isEnabled": { "type": "boolean", "default": true },
+              "price": { "$ref": "#/$defs/rates" },
+              "days": { "type": "integer" },
+              "fairUsageGb": { "type": "integer" },
+              "maxUsers": { "type": "integer", "default": 1 },
+              "ownedColleagueOnly": false,
+              "tenantVisible": false,
+              "tenantUsesUserPrice": false
+            }
+          }
+        }
+      }
+    }
+  }
+}

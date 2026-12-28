@@ -1,4 +1,5 @@
 using System.Net;
+using Adminbot.Workers;
 using System.Text;
 using Adminbot.Domain;
 using Adminbot.Services;
@@ -87,42 +88,20 @@ public sealed class XuiV3VolumeExpirationReminderService : BackgroundService
     /// <remarks>
     /// Configuration is rebound before every iteration so enablement and interval changes are picked up without a
     /// restart after the current delay. Disabled workers check once per minute and perform no panel request.
-    /// </remarks>
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-    {
-        while (!stoppingToken.IsCancellationRequested)
+    /// The non-overlapping loop backs off five minutes after scan or configuration failures.</remarks>
+    protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
+        WorkerLoop.RunAsync(async ct =>
         {
             var config = _configuration.Get<AppConfig>() ?? new AppConfig();
-            var delay = TimeSpan.FromMinutes(1);
-
-            if (config.VolumeExpirationReminderEnabled)
-            {
-                try
-                {
-                    delay = TimeSpan.FromMinutes(GetValidatedIntervalMinutes(config));
-                    await RunScanAsync(config, stoppingToken);
-                }
-                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-                {
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "XUI v3 volume reminder scan failed.");
-                    delay = TimeSpan.FromMinutes(5);
-                }
-            }
-
-            try
-            {
-                await Task.Delay(delay, stoppingToken);
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
-        }
-    }
+            if (!config.VolumeExpirationReminderEnabled) return TimeSpan.FromMinutes(1);
+            var delay = TimeSpan.FromMinutes(GetValidatedIntervalMinutes(config));
+            await RunScanAsync(config, ct);
+            return delay;
+        }, error =>
+        {
+            _logger.LogError("XUI v3 volume reminder scan failed. ErrorType={ErrorType}", error.GetType().Name);
+            return TimeSpan.FromMinutes(5);
+        }, stoppingToken);
 
     /// <summary>
     /// Fetches one complete panel list, reconciles durable cycles, and sends newly reached thresholds sequentially.
@@ -138,16 +117,17 @@ public sealed class XuiV3VolumeExpirationReminderService : BackgroundService
     /// A direct GET is allowed when all list expiry sources conflict with current metadata or when a newly due
     /// candidate needs its customer comment. Identity must match before either expiry or comment data can be used,
     /// and a successful expiry-verification response is reused rather than requested twice.
-    /// </remarks>
-    private async Task RunScanAsync(AppConfig config, CancellationToken cancellationToken)
+    /// Verified route and current owner checks precede the send claim. Once in flight only a definite rejection
+    /// is retryable; timeouts and server errors remain suppressed in the same cycle.</remarks>
+    /// <exception cref="OperationCanceledException">The host stopped the active scan.</exception>
+    /// <example><code>await worker.RunScanAsync(snapshot, stoppingToken);</code></example>
+    internal async Task RunScanAsync(AppConfig config, CancellationToken cancellationToken)
     {
         var serverInfo = BuildConfiguredPanelServerInfo(config);
         var response = await ApiServicev3.GetClientsAsync(serverInfo, _configuration, cancellationToken);
         if (!TryCaptureCompletePanelClientIds(response, out var currentPanelClientIds))
         {
-            _logger.LogWarning(
-                "XUI v3 volume reminder could not establish a successful complete client list. message={Message}",
-                response?.Msg ?? "unknown");
+            _logger.LogWarning("XUI v3 volume reminder could not establish a successful complete client list.");
             return;
         }
 
@@ -178,11 +158,8 @@ public sealed class XuiV3VolumeExpirationReminderService : BackgroundService
         var malformedClientCount = 0;
         var firstMalformedClientId = 0;
         Exception firstMalformedClientException = null;
-        foreach (var client in response.Obj ?? new List<XuiV3Client>())
+        foreach (var client in XuiV3ReminderCommentResolver.UniqueClients(response.Obj))
         {
-            if (client == null || client.Id <= 0)
-                continue;
-
             try
             {
                 if (!XuiV3ClientPlanEligibility.IsClientInActiveServiceInbounds(client, enabledServices))
@@ -223,10 +200,8 @@ public sealed class XuiV3VolumeExpirationReminderService : BackgroundService
         if (malformedClientCount > 0)
         {
             _logger.LogWarning(
-                firstMalformedClientException,
-                "XUI v3 volume reminder skipped malformed client rows. count={Count}, firstClientId={FirstClientId}",
-                malformedClientCount,
-                firstMalformedClientId);
+                "XUI v3 volume reminder skipped malformed client rows. count={Count}, firstClientId={FirstClientId}, errorType={ErrorType}",
+                malformedClientCount, firstMalformedClientId, firstMalformedClientException?.GetType().Name);
         }
 
         var dueProbeIds = await _stateStore.GetDueEligibilityProbeClientIdsAsync(
@@ -291,9 +266,7 @@ public sealed class XuiV3VolumeExpirationReminderService : BackgroundService
                      .ThenBy(x => x.TelegramUserId)
                      .ThenBy(x => x.Email, StringComparer.OrdinalIgnoreCase))
         {
-            if (!startedKeys.Contains(XuiV3VolumeReminderStateStore.BuildBotUserKey(
-                    candidate.BotId,
-                    candidate.TelegramUserId)))
+            if (!startedKeys.TryGetValue(candidate.TelegramUserId, out var startedBots))
             {
                 await _stateStore.MarkRecipientIneligibleAsync(
                     candidate,
@@ -312,20 +285,6 @@ public sealed class XuiV3VolumeExpirationReminderService : BackgroundService
                     candidate,
                     credUser == null ? "recipient_missing" : "recipient_blocked",
                     credUser == null ? "credentials=missing" : "credentials=blocked",
-                    DateTime.UtcNow,
-                    cancellationToken);
-                skipped++;
-                continue;
-            }
-
-            var bot = _botRegistry.GetById(candidate.BotId);
-            if (bot?.Enabled != true ||
-                !string.Equals(bot.Id, candidate.BotId, StringComparison.OrdinalIgnoreCase))
-            {
-                await _stateStore.MarkRecipientIneligibleAsync(
-                    candidate,
-                    "bot_unavailable",
-                    "originatingBot=missing_or_disabled",
                     DateTime.UtcNow,
                     cancellationToken);
                 skipped++;
@@ -376,13 +335,53 @@ public sealed class XuiV3VolumeExpirationReminderService : BackgroundService
                 continue;
             }
 
-            if (!await _stateStore.TryClaimAsync(candidate, DateTime.UtcNow, cancellationToken))
+            if (commentResolution.Provisional ||
+                (commentResolution.OwnerId > 0 && commentResolution.OwnerId != candidate.TelegramUserId))
             {
                 skipped++;
                 continue;
             }
 
-            var botClient = _botClientProvider.GetClient(bot.Id);
+            // A complete list can omit the original bot. The batched membership read already covers all
+            // bot keys for each candidate user, so correcting the origin requires no per-client DB lookup.
+            var origin = string.IsNullOrWhiteSpace(commentResolution.OriginBotId) ? candidate.BotId : commentResolution.OriginBotId;
+            if (!startedBots.Contains(origin))
+            {
+                await _stateStore.MarkRecipientIneligibleAsync(
+                    candidate,
+                    "recipient_not_started",
+                    "botScopedStart=missing",
+                    DateTime.UtcNow,
+                    cancellationToken);
+                skipped++;
+                continue;
+            }
+
+            var bot = _botRegistry.GetById(origin);
+            ITelegramBotClient botClient;
+            try
+            {
+                if (bot?.Enabled != true || !string.Equals(bot.Id, origin, StringComparison.OrdinalIgnoreCase) ||
+                    TelegramBotTokenIdentity.ExtractBotId(bot.Token) is not long identity)
+                    throw new BotTransportUnavailableException("bot_unavailable");
+                botClient = _botClientProvider.GetClient(bot.Id, identity);
+            }
+            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                await _stateStore.MarkRecipientIneligibleAsync(
+                    candidate,
+                    "bot_unavailable",
+                    "originatingBot=missing_or_disabled",
+                    DateTime.UtcNow,
+                    cancellationToken);
+                skipped++;
+                continue;
+            }
+            if (!await _stateStore.TryClaimAsync(candidate, DateTime.UtcNow, cancellationToken))
+            {
+                skipped++;
+                continue;
+            }
             try
             {
                 Message delivered;
@@ -390,7 +389,8 @@ public sealed class XuiV3VolumeExpirationReminderService : BackgroundService
                 {
                     delivered = await SendWithRateLimitAsync(
                         botClient,
-                        chatId,
+                    bot.Id,
+                    chatId,
                         candidate,
                         commentResolution.UserComment,
                         cancellationToken);
@@ -409,16 +409,15 @@ public sealed class XuiV3VolumeExpirationReminderService : BackgroundService
                         await _stateStore.MarkAmbiguousAsync(
                             candidate,
                             delivered.MessageId,
-                            persistenceException.Message,
+                        persistenceException.GetType().Name,
                             DateTime.UtcNow,
                             CancellationToken.None);
                     }
                     catch (Exception ambiguousException)
                     {
                         _logger.LogError(
-                            ambiguousException,
-                            "XUI volume reminder was delivered but its terminal state could not be persisted. clientId={ClientId}, cycle={Cycle}, threshold={Threshold}",
-                            candidate.ClientId,
+                        "XUI volume reminder acknowledgement not persisted. errorType={ErrorType}, clientId={ClientId}, cycle={Cycle}, threshold={Threshold}",
+                        ambiguousException.GetType().Name, candidate.ClientId,
                             candidate.CycleNumber,
                             candidate.Threshold);
                     }
@@ -435,11 +434,11 @@ public sealed class XuiV3VolumeExpirationReminderService : BackgroundService
                     CancellationToken.None);
                 skipped++;
             }
-            catch (ApiRequestException ex)
+            catch (ApiRequestException ex) when (ex.ErrorCode is >= 400 and < 500 and not 408)
             {
                 await _stateStore.MarkFailedAsync(
                     candidate,
-                    $"Telegram API error {ex.ErrorCode}: {ex.Message}",
+                    $"telegram_{ex.ErrorCode}",
                     DateTime.UtcNow,
                     CancellationToken.None);
                 failed++;
@@ -455,13 +454,12 @@ public sealed class XuiV3VolumeExpirationReminderService : BackgroundService
                 await _stateStore.MarkAmbiguousAsync(
                     candidate,
                     telegramMessageId: null,
-                    ex.Message,
+                    ex.GetType().Name,
                     DateTime.UtcNow,
                     CancellationToken.None);
                 _logger.LogWarning(
-                    ex,
-                    "XUI volume reminder delivery became ambiguous and was suppressed. clientId={ClientId}, cycle={Cycle}, threshold={Threshold}",
-                    candidate.ClientId,
+                    "XUI volume reminder delivery became ambiguous and was suppressed. errorType={ErrorType}, clientId={ClientId}, cycle={Cycle}, threshold={Threshold}",
+                    ex.GetType().Name, candidate.ClientId,
                     candidate.CycleNumber,
                     candidate.Threshold);
                 failed++;
@@ -681,6 +679,7 @@ public sealed class XuiV3VolumeExpirationReminderService : BackgroundService
     /// Sends one separate account reminder while respecting Telegram per-chat/global pacing and 429 retry guidance.
     /// </summary>
     /// <param name="botClient">Originating owned or tenant Telegram client.</param>
+    /// <param name="origin">Exact internal bot id after detail resolution; used with the private chat for rate limits.</param>
     /// <param name="chatId">Private Telegram chat id of the verified account owner.</param>
     /// <param name="candidate">Claimed client/cycle/threshold whose message is being sent.</param>
     /// <param name="userComment">
@@ -690,11 +689,14 @@ public sealed class XuiV3VolumeExpirationReminderService : BackgroundService
     /// <param name="cancellationToken">Host shutdown token for pacing, retry delay, and Telegram transport.</param>
     /// <returns>The concrete Telegram message accepted by the bot API.</returns>
     /// <remarks>
-    /// At most three attempts are made for explicit HTTP 429 responses, using Telegram's <c>RetryAfter</c>. Other
+    /// At most three attempts are made for bounded, explicit HTTP 429 waits. Other
     /// failures are classified by the caller so the durable claim can be retried or suppressed appropriately.
     /// </remarks>
+    /// <exception cref="ApiRequestException">Telegram explicitly rejected a request or exceeded the inline retry budget.</exception>
+    /// <example><code>await SendWithRateLimitAsync(client, botId, chat, candidate, comment, token);</code></example>
     private async Task<Message> SendWithRateLimitAsync(
         ITelegramBotClient botClient,
+        string origin,
         long chatId,
         XuiV3VolumeReminderCandidate candidate,
         string userComment,
@@ -702,7 +704,7 @@ public sealed class XuiV3VolumeExpirationReminderService : BackgroundService
     {
         for (var attempt = 1; ; attempt++)
         {
-            await WaitForSendSlotAsync(candidate.BotId, chatId, cancellationToken);
+            await WaitForSendSlotAsync(origin, chatId, cancellationToken);
             try
             {
                 var message = await botClient.SendMessage(
@@ -713,12 +715,12 @@ public sealed class XuiV3VolumeExpirationReminderService : BackgroundService
                     cancellationToken: cancellationToken);
                 var sentAtUtc = DateTime.UtcNow;
                 _lastGlobalSendUtc = sentAtUtc;
-                _lastSendByChat[BuildChatRateKey(candidate.BotId, chatId)] = sentAtUtc;
+                _lastSendByChat[BuildChatRateKey(origin, chatId)] = sentAtUtc;
                 return message;
             }
             catch (ApiRequestException ex) when (
                 ex.ErrorCode == 429 &&
-                ex.Parameters?.RetryAfter != null &&
+                ex.Parameters?.RetryAfter is >= 0 and < 60 &&
                 attempt < 3)
             {
                 await Task.Delay(TimeSpan.FromSeconds(ex.Parameters.RetryAfter.Value + 1), cancellationToken);

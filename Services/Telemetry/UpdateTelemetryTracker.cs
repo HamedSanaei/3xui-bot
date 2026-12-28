@@ -202,6 +202,8 @@ public sealed class UpdateTelemetryTracker
         private int _completed;
         private int _disposed;
         private int _claimed;
+        // Promote the already immutable milestone as the next state. Channel continuations are asynchronous,
+        // so TryRecord never calls writer code or waits for I/O under the timeline lock.
         private LatencyTelemetryEvent _state;
 
         /// <summary>Initializes a new receiver or reconstructed execution's metadata.</summary>
@@ -241,16 +243,17 @@ public sealed class UpdateTelemetryTracker
         internal bool IsClaimed => Volatile.Read(ref _claimed) != 0;
 
         /// <summary>Marks admission entry independently of receiver-side admin routing.</summary>
-        /// <remarks>Measured after receiver control-path checks; capacity backpressure belongs to admission, not queue waiting.</remarks>
+        /// <remarks>Measured after receiver control-path checks; capacity backpressure belongs to admission, not queue waiting. The immutable milestone is queued under the timeline lock.</remarks>
         public void BeginAdmission()
         {
             lock (_gate)
             {
                 _admissionTick = Stopwatch.GetTimestamp();
-                _state = _state with { AdmissionStartedAtUtc = DateTime.UtcNow,
+                _state = _state with { EventType = "telegram_update_admission_started", TimestampUtc = DateTime.UtcNow,
+                    AdmissionStartedAtUtc = DateTime.UtcNow,
                     ReceiverToAdmissionMs = Stopwatch.GetElapsedTime(_receivedTick, _admissionTick).TotalMilliseconds };
+                _telemetry.TryRecord(_state);
             }
-            Emit("telegram_update_admission_started");
         }
 
         /// <summary>Starts one durable admission attempt, including SQLite retries but excluding capacity sleeps.</summary>
@@ -272,7 +275,7 @@ public sealed class UpdateTelemetryTracker
         /// <param name="sequence">Existing internal SQLite receipt sequence.</param>
         /// <param name="acceptedAtUtc">Existing persisted pre-commit acceptance timestamp, preserved exactly.</param>
         /// <remarks>Timing is metadata-only and precedes NotifyReady. An early periodic claim retains receiver origin;
-        /// the unavailable post-commit-to-claim queue interval is null rather than a fabricated duration.</remarks>
+        /// the unavailable post-commit-to-claim queue interval is null rather than a fabricated duration. The immutable milestone is queued under the timeline lock.</remarks>
         internal void MarkPersisted(long sequence, DateTime acceptedAtUtc)
         {
             lock (_gate)
@@ -281,11 +284,12 @@ public sealed class UpdateTelemetryTracker
                 if (_attemptTick != 0) _persistenceAttemptsMs += Stopwatch.GetElapsedTime(_attemptTick, _persistedTick).TotalMilliseconds;
                 _attemptTick = 0;
                 var utc = DateTime.UtcNow;
-                _state = _state with { Sequence = sequence, InboxAcceptedAtUtc = AsUtc(acceptedAtUtc), PersistedAtUtc = utc,
+                _state = _state with { EventType = "telegram_update_persisted", TimestampUtc = DateTime.UtcNow,
+                    Sequence = sequence, InboxAcceptedAtUtc = AsUtc(acceptedAtUtc), PersistedAtUtc = utc,
                     SchedulerWaitingAtUtc = IsClaimed ? null : utc, AdmissionMs = _admissionTick == 0 ? null : Stopwatch.GetElapsedTime(_admissionTick, _persistedTick).TotalMilliseconds,
                     AdmissionPersistenceMs = _persistenceAttemptsMs };
+                _telemetry.TryRecord(_state);
             }
-            Emit("telegram_update_persisted");
             if (!IsClaimed) Emit("telegram_update_waiting");
         }
 
@@ -311,20 +315,24 @@ public sealed class UpdateTelemetryTracker
         /// <summary>Emits one terminal summary for delivery paths with no scheduled handler.</summary>
         /// <param name="outcome">Closed internal result classification.</param>
         /// <param name="quality">Closed explanation of unavailable scheduled timing.</param>
-        /// <remarks>No inbox row, handler, or notification is created.</remarks>
+        /// <remarks>No inbox row, handler, or notification is created. The immutable milestone is queued under the timeline lock.</remarks>
         private void CompleteWithoutInbox(string outcome, string quality)
         {
             if (Interlocked.Exchange(ref _completed, 1) != 0) return;
-            lock (_gate) _state = _state with { Outcome = outcome, TimingQuality = quality,
-                ApplicationMs = Stopwatch.GetElapsedTime(_receivedTick).TotalMilliseconds };
-            Emit("telegram_update_completed");
+            lock (_gate)
+            {
+                _state = _state with { EventType = "telegram_update_completed", TimestampUtc = DateTime.UtcNow,
+                    Outcome = outcome, TimingQuality = quality,
+                    ApplicationMs = Stopwatch.GetElapsedTime(_receivedTick).TotalMilliseconds };
+                _telemetry.TryRecord(_state);
+            }
         }
 
         /// <summary>Marks the observed completion of an unchanged durable claim.</summary>
         /// <param name="item">Claimed detached work item; its private update is never retained in metadata.</param>
         /// <param name="claimStarted">Stopwatch timestamp before ClaimAsync.</param>
         /// <param name="readyObserved">Stopwatch timestamp after ready-query completion.</param>
-        /// <remarks>Queue timing excludes claim duration in-process; recovered UTC queue estimates end at the existing stored claim time.</remarks>
+        /// <remarks>Queue timing excludes claim duration in-process; recovered UTC queue estimates end at the existing stored claim time. The immutable milestone is queued under the timeline lock.</remarks>
         internal void MarkClaimed(TelegramUpdateWorkItem item, long claimStarted, long readyObserved)
         {
             lock (_gate)
@@ -332,41 +340,44 @@ public sealed class UpdateTelemetryTracker
                 var now = Stopwatch.GetTimestamp();
                 _claimEndTick = now;
                 Volatile.Write(ref _claimed, 1);
-                _state = _state with { Sequence = item.Sequence, InboxAcceptedAtUtc = AsUtc(item.AcceptedAtUtc), ClaimedAtUtc = DateTime.UtcNow,
+                _state = _state with { EventType = "telegram_update_claimed", TimestampUtc = DateTime.UtcNow,
+                    Sequence = item.Sequence, InboxAcceptedAtUtc = AsUtc(item.AcceptedAtUtc), ClaimedAtUtc = DateTime.UtcNow,
                     ClaimMs = Stopwatch.GetElapsedTime(claimStarted, now).TotalMilliseconds,
                     DispatchDelayMs = readyObserved == 0 ? null : Stopwatch.GetElapsedTime(readyObserved, claimStarted).TotalMilliseconds,
                     TimingQuality = _persistedTick == 0 && _state.Recovered != true ? "commit_observation_after_claim" : _state.TimingQuality,
                     QueueWaitMs = _persistedTick == 0
                         ? _state.Recovered == true ? Math.Max(0, (item.StartedAtUtc - item.AcceptedAtUtc).TotalMilliseconds) : null
                         : claimStarted < _persistedTick ? null : Stopwatch.GetElapsedTime(_persistedTick, claimStarted).TotalMilliseconds };
+                _telemetry.TryRecord(_state);
             }
-            Emit("telegram_update_claimed");
         }
 
         /// <summary>Marks the actual handler invocation after optional queue diagnostics.</summary>
         /// <param name="scopeStartedAtUtc">Optional UTC anchor from the authoritative latency scope; null uses the current UTC instant.</param>
-        /// <remarks>The scope owns stage clocks; no claim or queue time is included in handler duration.</remarks>
+        /// <remarks>The scope owns stage clocks; no claim or queue time is included in handler duration. The immutable milestone is queued under the timeline lock.</remarks>
         public void HandlerStarted(DateTime? scopeStartedAtUtc = null)
         {
             lock (_gate)
             {
                 _handlerTick = Stopwatch.GetTimestamp();
-                _state = _state with { HandlerStartedAtUtc = scopeStartedAtUtc ?? DateTime.UtcNow,
+                _state = _state with { EventType = "telegram_update_handler_started", TimestampUtc = DateTime.UtcNow,
+                    HandlerStartedAtUtc = scopeStartedAtUtc ?? DateTime.UtcNow,
                     ClaimedToHandlerMs = _claimEndTick == 0 ? null : Stopwatch.GetElapsedTime(_claimEndTick, _handlerTick).TotalMilliseconds };
+                _telemetry.TryRecord(_state);
             }
-            Emit("telegram_update_handler_started");
         }
 
         /// <summary>Combines measured stage and response metadata with a precise handler endpoint.</summary>
         /// <param name="snapshot">Optional frozen latency-scope snapshot, never a payload.</param>
         /// <param name="completedTimestamp">Optional Stopwatch endpoint captured immediately after the executor await, before diagnostic snapshot construction.</param>
-        /// <remarks>This runs when ExecuteAsync exits, including exceptions; post-handler business-review reads are measured separately.</remarks>
+        /// <remarks>This runs when ExecuteAsync exits, including exceptions; post-handler business-review reads are measured separately. The immutable milestone is queued under the timeline lock.</remarks>
         public void HandlerCompleted(LatencyTelemetryEvent snapshot, long? completedTimestamp = null)
         {
             lock (_gate)
             {
                 _handlerEndTick = completedTimestamp ?? Stopwatch.GetTimestamp();
-                _state = _state with { HandlerStartedAtUtc = snapshot?.HandlerStartedAtUtc ?? _state.HandlerStartedAtUtc,
+                _state = _state with { EventType = "telegram_update_handler_completed", TimestampUtc = DateTime.UtcNow,
+                    HandlerStartedAtUtc = snapshot?.HandlerStartedAtUtc ?? _state.HandlerStartedAtUtc,
                     HandlerCompletedAtUtc = snapshot?.HandlerCompletedAtUtc ?? DateTime.UtcNow,
                     HandlerMs = snapshot?.HandlerMs ?? (_handlerTick == 0 ? null : Stopwatch.GetElapsedTime(_handlerTick, _handlerEndTick).TotalMilliseconds),
                     TimingQuality = snapshot?.TimingQuality == "metadata_capacity_exceeded" ? "metadata_capacity_exceeded" : _state.TimingQuality,
@@ -381,15 +392,15 @@ public sealed class UpdateTelemetryTracker
                     CallbackAckAcknowledgedMs = snapshot?.CallbackAckAcknowledgedMs, TotalTelegramMs = snapshot?.TotalTelegramMs,
                     TelegramRequestCount = snapshot?.TelegramRequestCount, ForegroundTimeoutCount = snapshot?.ForegroundTimeoutCount,
                     BusyRetryCount = snapshot?.BusyRetryCount, BusyWaitMs = snapshot?.BusyWaitMs };
+                _telemetry.TryRecord(_state);
             }
-            Emit("telegram_update_handler_completed");
         }
 
         /// <summary>Emits the terminal summary after the independent final receipt-persistence attempt.</summary>
         /// <param name="failure">Existing closed scheduler failure code, or null for a completed handler.</param>
         /// <param name="persistenceStarted">Stopwatch timestamp before the existing FinishAsync await.</param>
         /// <param name="persistenceSucceeded">True when the running receipt transitioned; false for a persistence failure; null when no running claim remained and no transition occurred.</param>
-        /// <remarks>No database change is retried by telemetry. One compact summary is emitted even for a fast successful update.</remarks>
+        /// <remarks>No database change is retried by telemetry. One compact summary is emitted even for a fast successful update. The immutable milestone is queued under the timeline lock.</remarks>
         public void Completed(string failure, long persistenceStarted, bool? persistenceSucceeded)
         {
             try
@@ -398,14 +409,15 @@ public sealed class UpdateTelemetryTracker
                 lock (_gate)
                 {
                     var now = Stopwatch.GetTimestamp();
-                    _state = _state with { Outcome = failure ?? "completed",
+                    _state = _state with { EventType = "telegram_update_inbox_completed", TimestampUtc = DateTime.UtcNow,
+                        Outcome = failure ?? "completed",
                         PersistenceOutcome = persistenceSucceeded == true ? "completed" : persistenceSucceeded == false ? "failed" : "no_running_claim",
                         InboxCompletedAtUtc = persistenceSucceeded == true ? DateTime.UtcNow : null,
                         FinalPersistenceMs = Stopwatch.GetElapsedTime(persistenceStarted, now).TotalMilliseconds,
                         PostHandlerMs = _handlerEndTick == 0 ? null : Stopwatch.GetElapsedTime(_handlerEndTick, persistenceStarted).TotalMilliseconds,
                         ApplicationMs = _state.Recovered == true ? null : Stopwatch.GetElapsedTime(_receivedTick, now).TotalMilliseconds };
+                    _telemetry.TryRecord(_state);
                 }
-                Emit("telegram_update_inbox_completed");
                 Emit("telegram_update_completed");
             }
             finally { _owner.ForgetExecution(this); }
@@ -414,15 +426,18 @@ public sealed class UpdateTelemetryTracker
         /// <summary>Emits one durable terminal summary when shutdown recovery wins a race with live handler unwinding.</summary>
         /// <param name="assignedAtUtc">Existing recovery's assigned UTC terminal timestamp; not an invented handler endpoint.</param>
         /// <remarks>The still-running handler's total duration, final-persistence attempt and stage snapshot remain null.
-        /// Later real handler completion can emit detail but cannot emit another terminal summary or replay delivery.</remarks>
+        /// Later real handler completion can emit detail but cannot emit another terminal summary or replay delivery. The immutable milestone is queued under the timeline lock.</remarks>
         internal void Interrupted(DateTime assignedAtUtc)
         {
             if (Interlocked.Exchange(ref _completed, 1) != 0) return;
             lock (_gate)
-                _state = _state with { Outcome = "process_interrupted", PersistenceOutcome = "recovered_during_shutdown",
+            {
+                _state = _state with { EventType = "telegram_update_inbox_completed", TimestampUtc = DateTime.UtcNow,
+                    Outcome = "process_interrupted", PersistenceOutcome = "recovered_during_shutdown",
                     TimingQuality = "live_handler_interrupted_timing_incomplete", InboxCompletedAtUtc = AsUtc(assignedAtUtc),
                     ApplicationMs = _state.Recovered == true ? null : Stopwatch.GetElapsedTime(_receivedTick).TotalMilliseconds };
-            Emit("telegram_update_inbox_completed");
+                _telemetry.TryRecord(_state);
+            }
             Emit("telegram_update_completed");
         }
 

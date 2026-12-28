@@ -285,18 +285,18 @@ public sealed class AdminPanelRoutingTests
     /// <summary>Builds the probe with the injected allow-list and an optional missing-plans path.</summary>
     /// <param name="fixture">Database fixture.</param>
     /// <param name="admins">Configured super-admin ids; the empty list denies everyone.</param>
-    /// <param name="plansPath">Service-plan path; a missing file must never block the panel.</param>
+    /// <param name="plansPath">Absolute synthetic path or null for the checked-in public catalog; panel admission cannot depend on reading it.</param>
     /// <param name="credentials">Optional real credentials store.</param>
     /// <returns>A probe whose panel sends are captured and whose external collaborators are null.</returns>
     private static ProbeTelegramBotService BuildProbe(
         Fixture fixture,
         IReadOnlyList<long> admins,
-        string plansPath = "./Data/xui-v3-service-plans.json",
+        string? plansPath = null,
         CredentialsStore? credentials = null)
     {
         var values = new Dictionary<string, string?>
         {
-            ["XuiV3ServicePlansPath"] = plansPath,
+            ["XuiV3ServicePlansPath"] = plansPath ?? Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../Data/xui-v3-service-plans.json")),
             ["XuiApiVersionMode"] = "v3"
         };
         for (var i = 0; i < admins.Count; i++)
@@ -508,7 +508,7 @@ public sealed class AdminPanelRoutingTests
         var accessor = new BotContextAccessor();
         var plansPath = missingPlans
             ? Path.Combine(Path.GetTempPath(), "Adminbot-plans-missing-" + Guid.NewGuid().ToString("N"), "xui-v3-service-plans.json")
-            : "./Data/xui-v3-service-plans.json";
+            : Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../Data/xui-v3-service-plans.json"));
         var probe = BuildProbe(fixture, new[] { SuperAdminId }, plansPath: plansPath);
         var field = typeof(TelegramBotService).GetField("_botContextAccessor", BindingFlags.Instance | BindingFlags.NonPublic)!;
         field.SetValue(probe, accessor);

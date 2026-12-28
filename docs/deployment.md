@@ -1,5 +1,19 @@
 # Immutable production deployment
 
+The [current workflow](../.github/workflows/deploy-production.yml) is verification-only on pushes,
+open PRs and dispatches. Only an [owner-approved merge](architecture/release-lifecycle.md) to main can
+activate the exact tested artifact. This document describes the new path, not proof of server provisioning.
+
+The only build/startup project is `src/Adminbot.Host/Adminbot.Host.csproj`. Publish the existing
+`Adminbot` executable into a fresh release; do not move shared files to a source or build directory.
+Run `python3 -B scripts/host-handover.tests.py /path/to/publish/Adminbot [compatible-previous-executable]`
+on isolated release binaries. This tests the legacy and split layouts using public fixtures only, never
+starts receivers and must leave both input files unchanged. The verification workflow probes the candidate
+before exposing the approved archive digest. The running Host keeps exclusive `*.db.host.lock` sidecars
+beside each database until application shutdown. Never remove or replace those files while a host may run.
+The lease is local to a filesystem, not a distributed election; stop all older services first.
+
+
 ## Incident finding
 
 The outage could not be reproduced from either known clean commit. At the start of this repair,
@@ -15,59 +29,53 @@ test suite passes, both EF contexts have no pending model changes, real historic
 published executable passes migration preflight against fresh databases and online-backup copies of production-shaped
 databases.
 
-Release artifacts live under `/opt/vpnetiran/releases/<commit-sha>/`. Persistent state lives under
-`/opt/vpnetiran/shared/Data/`, and every release's `Data` entry is a symlink to that directory. Persistent state includes
-`users.db`, `credentials.db`, `telegram-log-outbox.db`, `configuration.json`, production certificates, and the runtime
-`xui-v3-service-plans.json`. These files are excluded from publish and must never be populated or overwritten from its
-output. Compiled binaries, runtime libraries, and static application assets are immutable release artifacts.
+## Bootstrap and recovery boundary
 
-Prepare the service once with `WorkingDirectory=/opt/vpnetiran/current` and
-`ExecStart=/opt/vpnetiran/current/Adminbot`. Use `Restart=on-failure`, `RestartSec=10`, `StartLimitIntervalSec=300`, and
-`StartLimitBurst=3` so a programming error cannot restart indefinitely. Keep `/opt/vpnetiran/previous` and do not delete
-the prior known-good release during activation. Before using the automated deploy script for the first time, bootstrap
-`current` to the already running known-good release; activation refuses to stop systemd without a valid rollback target.
+The legacy in-place publish tree is **not** a safe fallback. The first compatible baseline requires
+a supervised maintenance window; never switch a running legacy checkout in place. Before enabling
+automatic activation, have the owner:
 
-From a clean clone at the requested SHA, run:
+1. Protect main and the Production environment. Verify CI and the exact artifact ID and checksum.
+   Keep a tested backup and the previous binary. Review additive migrations, the SQLite writer
+   boundary, open payments, receipts, Telegram inbox, XUI operations and compatibility with both
+   binaries. A missing proof or incompatible epoch needs supervised forward recovery.
+2. Provision root-owned `/root/vpnetiran/{releases,shared}` on Linux with .NET 10 ASP.NET runtime,
+   Python 3.10+, Git with read-only access to the canonical HTTPS origin, GNU timeout/flock, systemd
+   and pinned SSH/SCP access. Fence the former service and all manual instances before relocating
+   its persistent Data **as a unit**, including databases, WAL, SHM, certificates, configuration,
+   catalog and tokens. Keep one authoritative `shared/Data` directory and no copies in releases.
+3. Extract the verified archive with `scripts/release-artifact.py verify ARCHIVE SHA CHECKSUM --extract
+   /root/vpnetiran/releases/SHA-RUN-ATTEMPT` into a fresh path. Link only its `Data` to `shared/Data`.
+   Run `Adminbot --release-preflight` from that directory and `Adminbot --migration-check --users-source
+   /root/vpnetiran/shared/Data/users.db --credentials-source /root/vpnetiran/shared/Data/credentials.db`.
+   Only the normal serving host applies approved migrations to live Data.
+4. Use one `vpnetiranbot.service` with `WorkingDirectory=/root/vpnetiran/current`,
+   `ExecStart=/root/vpnetiran/current/Adminbot`, `KillMode=control-group` and `TimeoutStopSec=700`.
+   Point `current` at the verified baseline. Keep release bytes immutable; writes belong under Data.
+   After independently checking archive provenance and the serving binary, run
+   `python3 -B scripts/activate_release.py --certify-current 9>/var/lock/vpnetiran-deploy.lock`
+   as the operator. This verifies identity, configuration, receivers, databases and scheduler
+   under the same lock without starting, stopping or switching any service.
+   The sibling `releases/SHA-RUN-ATTEMPT.healthy` must contain the exact `fingerprint` from
+   `scripts/activate_release.py`. Never invent a marker to skip health verification.
+5. Keep old binaries and their health records, restrict access to private Data, and monitor storage.
+   A missing seal or incompatible release must not stop the serving host. Never use
+   `deploy-release.sh` / `activate-release.sh`, a Git checkout or a manual dispatch to bypass this gate.
 
-```bash
-bash scripts/deploy-release.sh /path/to/clean/clone <40-character-commit-sha> /opt/vpnetiran vpnetiranbot.service
-```
+## Verified production gate
 
-The script refuses a dirty or mismatched checkout, restores the pinned EF tool, builds, runs all tests and both pending
-model checks, publishes into a new staging directory, runs the published executable's fresh and production-copy
-preflights, then creates the immutable release. Only after every validation succeeds does it stop the healthy service,
-atomically switch `current`, and restart. A failed preflight never calls systemd or changes `current`; a failed health
-check restores `current` to the previous validated release and restarts it.
-
-The application logs `[Build] Commit=<sha>` and `[Build] Configuration=Release` from assembly metadata. The migration
-preflight starts no web server, Telegram receiver, hosted worker, or remote logger:
-
-```bash
-/opt/vpnetiran/releases/<sha>/Adminbot --migration-check \
-  --users-source /opt/vpnetiran/shared/Data/users.db \
-  --credentials-source /opt/vpnetiran/shared/Data/credentials.db
-```
-
-## Synchronized-deployment gate (`scripts/deploy-production.sh`)
-
-The workflow verifies every push, pull request and manual dispatch on an isolated Linux Actions runner.
-Production activation is **automatic after a successful push verification on `main`**. Every other branch and pull
-request still verifies without receiving production secrets or running SSH/systemd. Manual dispatch on `main` also
-deploys by default; select `verify_only=true` for an explicit verification-only run. The deployment job still needs
-successful verification and the exact checksummed artifact from that run; failed tests never produce an approved
-deployment. Any protection rules configured on the GitHub `production` environment still apply.
-
-`scripts/deploy-workflow.tests.py` checks main pushes (including absent dispatch inputs), manual deploy/dry-run,
-feature branches, tags and pull requests against the actual workflow condition, plus the required verification,
-artifact and concurrency gates. It runs before the existing shell deployment regressions without secrets or SSH.
+`scripts/deploy-workflow.tests.py` exercises the actual Actions condition, exact owner approval,
+supersession and artifact gates. `scripts/activation.tests.py` exercises real temporary symlinks and
+mock service supervision. Both run before the shell archive and timeout tests. No staging environment.
 The telemetry restart regression retains its full record/byte-preservation assertions and uses the unchanged
 five-second production shutdown budget; the previous one-second test-only deadline could discard the second writer's
 tail under parallel runner load. Both lifetimes now explicitly assert zero drops and writer failures. There is no
 automatic test retry, skipped test, or change to production telemetry settings.
 
 `scripts/verify-release.sh <40-character-sha> <fresh-output-directory-outside-checkout>` rejects dirty or mismatched
-source and runs the complete gate: pinned EF tool restore, solution restore/build, full test discovery and execution,
-explicit completed TRX validation, both EF pending-model checks, application-only `linux-x64` publish, tutorial-asset
+source and runs the complete gate: pinned EF tool restore, solution restore/build, Release project graph validation,
+discovery, execution and completed TRX validation for each suite, both EF pending-model checks,
+application-only `linux-x64` publish with both core libraries and no additional runtime manifests, tutorial-asset
 validation, and the exact published executable's fresh-database `--migration-check`.
 Every discovered test must execute and pass; a failed, empty, skipped, incomplete or aborted run cannot approve an
 artifact even if its command returns zero. The failure-propagation fix from `45fc9c5` remains in the bounded command
@@ -78,29 +86,28 @@ SHA-256, size and executable-mode checks. It rejects Data/configuration/database
 source files, links and unsafe archive paths. Actions uses the immutable artifact ID and independent archive checksum,
 not a mutable artifact name or a production build. The verification job downloads that exact ID and revalidates its
 checksum/manifest, exercising the Actions transport even on feature branches without Production access.
-Discovery and TRX evidence are retained for seven days, including failed gates. A failed verification job prevents
+The suite inventory (`suites.txt`), discovery and TRX evidence (`test-results/<project path>/`)
+are retained for seven days, including failed gates. A failed verification job prevents
 the deployment job from starting.
 
-Production receives fixed files over bounded SCP/SSH, verifies the archive and manifest again, and runs only the
-published executable's **copy-only** preflight against online backups of the live
-`/root/vpnetiran/bin/Release/net10.0/linux-x64/publish/Data/users.db` and `credentials.db`.
-No SDK, build, test or source-tree synchronization occurs on Production. Before preflight and synchronization succeed,
-systemd is untouched. Runtime synchronization preserves Data, configurations, token/key files and databases/WAL,
-including historical files outside Data. Service and canonical runtime paths remain unchanged.
+Production receives only the artifact and verification/activation scripts via bounded SCP/SSH.
+`scripts/deploy-production.sh` locks, re-verifies and extracts into a fresh directory. It checks
+online SQLite backup copies, not the live schema. `scripts/activate_release.py` checks shared Data,
+prior runtime seal, configuration and catalog, exact identity, EF histories and pending-workflow
+contract. A changed schema or workflow contract requires separate reviewed provisioning. There is no
+server SDK, source sync, in-place overwrite, automatic database restore or duplicate receiver.
 
-Production prerequisites: the .NET/ASP.NET runtime used by `Adminbot`, Python 3, GNU `timeout`, `rsync`, `flock`,
-coreutils, systemd and working SCP/SFTP. Commands have process-group deadlines: restore 3–5 minutes, build/publish
-15 minutes each, full tests 30 minutes with a five-minute hang detector, EF/migration preflights three minutes each,
-artifact validation two minutes, deployment lock one minute and remote activation fifteen minutes.
-The deploy job is bounded at twenty minutes. Archive or preflight failure never reaches synchronization/restart;
-failed synchronization never reaches restart.
+The controller verifies the serving generation, rechecks main under lock before and after drain,
+requires inactive systemd and zero MainPID, then uses an atomic symlink replacement and one start.
+An application challenge binds a fresh nonce to the PID, executable, SHA, build and version, scheduler,
+storage queries, background service failures, enabled owned bots and previously active receiver set.
+A failed switch fences the attempted instance, verifies the fallback seal and contract again and
+only then restarts the previous binary. If the fence, pointer or fallback proof fails, investigate
+service status and durable work manually; do not start another host. The workflow still fails on
+a successful rollback. A hard host failure during the stop/start window requires operator recovery.
 
-`bash scripts/deploy-production.tests.sh` exercises fail-closed gate orchestration, aborted/empty test proof,
-artifact tampering/traversal/link rejection, real timeout and rsync preservation behavior without Production access.
-Before pushing or merging into `main`, review branch verification, take the normal verified production backup and
-confirm the prerequisites: the resulting main push automatically deploys after its own complete verification gate.
-For a deliberate manual activation, run the workflow on `main` with `verify_only=false`; any configured production-environment approval still applies. Keep the previous known-good runtime artifact
-for rollback. Do not bulk-reset inbox, payment, order or uncertain-delivery rows.
+Run `python3 -B scripts/deploy-workflow.tests.py`, `python3 -B scripts/activation.tests.py` and
+`bash scripts/deploy-production.tests.sh` on Linux before changing automation.
 
 ## SQLite scan contention and receipt acknowledgement recovery
 
@@ -209,9 +216,12 @@ certificate verification, guess a TLS downgrade, or replay a business POST to di
 
 ## Configuration change safety
 
-`Data/configuration.json` is persistent runtime state, not a build artifact. It is excluded from publish and from
-release synchronization, it is the only file that carries real panel credentials and deployment-specific values, and
-no script in this repository writes, prunes, or regenerates it.
+`Data/configuration.json` is persistent runtime state, not a build artifact. It stays authoritative with its
+configured catalog until a separate operator cutover. For the opt-in layout follow the
+[configuration runbook](configuration/README.md). Protect the entire Data directory including the original pair,
+the mode marker and the split private store. Both binaries must prove split support before automatic switching.
+Deployments must never rewrite these files. Legacy path references below refer to the equivalent owning module
+after cutover; edit only one layout.
 
 An outage was caused by a human pruning this file against a `configuration.example.json` taken from a different branch.
 That procedure is now explicitly forbidden:

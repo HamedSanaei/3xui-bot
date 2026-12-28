@@ -35,8 +35,11 @@ def allowed(name):
     base = parts[-1]
     require(not any(p in ('data', 'telemetry', 'adminbot.tests', '.git', '.ssh', 'scripts', 'obj') for p in parts),
             'protected or non-runtime content in artifact')
-    require(not any('test' in p and (p.endswith('.dll') or p.endswith('.pdb')) for p in parts),
+    require(not any('test' in p and (p.endswith('.dll') or p.endswith('.pdb')) for p in parts)
+            and not base.startswith(('xunit.', 'nunit.', 'coverlet.', 'nsubstitute.')),
             'test assembly in artifact')
+    require(not base.endswith(('.runtimeconfig.json', '.deps.json')) or
+            name in ('Adminbot.runtimeconfig.json', 'Adminbot.deps.json'), 'additional runtime in artifact')
     require(not any(p.startswith('.env') or 'token' in p or 'secret' in p for p in parts),
             'secret-bearing path in artifact')
     require(not (base.startswith(('configuration', 'appsettings')) or

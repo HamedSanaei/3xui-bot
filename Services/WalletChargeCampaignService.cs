@@ -28,20 +28,9 @@ internal static class WalletChargeCampaignService
     /// <param name="principal">Positive proposed wallet principal in whole toman; gateway fees are excluded.</param>
     /// <returns>Frozen-name/rate/amount values when valid, otherwise a zero-bonus preview.</returns>
     /// <remarks>Decimal arithmetic avoids long overflow during multiplication and floors fractions to whole toman.</remarks>
-    internal static WalletChargeBonus Quote(WalletChargeCampaign settings, long principal)
-    {
-        var result = new WalletChargeBonus { PrincipalToman = principal, Name = string.Empty };
-        if (settings is not { Enabled: true, Percent: >= 1 and <= 100 } ||
-            string.IsNullOrWhiteSpace(settings.Name) || principal <= 0)
-            return result;
-        var bonus = (long)decimal.Floor((decimal)principal * settings.Percent / 100);
-        if (bonus <= 0 || principal > long.MaxValue - bonus)
-            return result;
-        result.Name = settings.Name;
-        result.Percent = settings.Percent;
-        result.BonusToman = bonus;
-        return result;
-    }
+    /// <example><code>var preview = Quote(settings, principal);</code></example>
+    internal static WalletChargeBonus Quote(WalletChargeCampaign settings, long principal) =>
+        ChargeBonusPolicy.Quote(settings, principal);
 
     /// <summary>Formats the frozen or previewed campaign name, rate and all three amounts for Telegram.</summary>
     /// <param name="bonus">Invoice promise or preview; null/zero returns an empty string.</param>
@@ -124,11 +113,10 @@ internal static class WalletChargeCampaignService
     /// <param name="botId">Expected exact internal owned origin.</param>
     /// <param name="confirmedProvisional">Whether this exact provisional payment received recorded official confirmation.</param>
     /// <returns>True only for the original exact charge with official or explicitly confirmed provisional authority.</returns>
+    /// <remarks>Uses the same exact proof checks for first delivery and restart; this lookup cannot credit the wallet.</remarks>
+    /// <example><code>if (MatchesPrincipal(promise, receipt, botId, false)) Schedule(promise);</code></example>
     internal static bool MatchesPrincipal(WalletChargeBonus bonus, WalletOperation receipt, string botId, bool confirmedProvisional) =>
-        receipt != null && bonus.BotId == botId && receipt.BotId == botId &&
-        receipt.OperationKey == $"payment:{bonus.Provider}:{bonus.PaymentId}:credit" &&
-        receipt.TelegramUserId == bonus.TelegramUserId && receipt.AmountToman == bonus.PrincipalToman &&
-        receipt.ApprovalKind == (confirmedProvisional ? "provisional" : "official");
+        ChargeBonusPolicy.MatchesPrincipal(bonus, receipt, botId, confirmedProvisional);
 
     /// <summary>Builds an administrator payment audit from the original and committed gift receipts.</summary>
     /// <param name="bonus">Validated invoice snapshot identifying the internal provider payment and frozen campaign.</param>

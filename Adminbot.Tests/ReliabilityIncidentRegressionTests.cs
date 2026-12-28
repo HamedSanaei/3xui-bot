@@ -498,12 +498,18 @@ public sealed partial class ConcurrencyTests
         };
     }
 
+    /// <summary>Builds the incident fixture from public example data, independent of the test runner's current directory.</summary>
+    /// <returns>Isolated settings with synthetic bot identities and an absolute path to the checked-in plan catalog.</returns>
+    /// <remarks>Unlike production this fixture bypasses the validated runtime provider. The Host no longer copies
+    /// any Data files to build outputs; never fall back to an operator's configuration or a stale test artifact.</remarks>
+    /// <example><code>var configuration = IncidentConfiguration();</code></example>
     private static IConfiguration IncidentConfiguration()
     {
         return new ConfigurationBuilder()
             .AddJsonFile(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../Data/configuration.example.json")))
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
+                ["XuiV3ServicePlansPath"] = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../Data/xui-v3-service-plans.json")),
                 ["bots:0:id"] = "main",
                 ["bots:0:username"] = "main_bot",
                 ["bots:0:token"] = Token(10001),

@@ -68,13 +68,7 @@ public sealed class XuiV3RenewalRecoveryService : BackgroundService
         {
             try
             {
-                var operations = await _operationStore.ClaimDueReconciliationAsync(10, stoppingToken);
-                foreach (var operation in operations)
-                    await RecoverOneAsync(operation, stoppingToken);
-
-                // Announce manual reviews that were escalated by an earlier process or already existed before this
-                // deployment. The durable notification marker makes the sweep safe to run on every scan.
-                await AnnounceUnnotifiedManualReviewsAsync(stoppingToken);
+                await RunOnceAsync(stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -88,6 +82,21 @@ public sealed class XuiV3RenewalRecoveryService : BackgroundService
             await Task.Delay(PollInterval, stoppingToken);
         }
     }
+    /// <summary>Claims one bounded page and performs GET-only recovery plus the independent one-shot operator sweep.</summary>
+    /// <param name="token">Host shutdown or test cancellation. It never authorizes a second mutation.</param>
+    /// <returns>Number of eligible operations claimed, not the number of successful settlements or announcements.</returns>
+    /// <remarks>Multiple hosts can contend for the same database; durable per-operation leases protect the recovery boundary.
+    /// Historical quarantined rows may be announced to an operator but are never automatically debited.</remarks>
+    /// <example><code>var attempts = await worker.RunOnceAsync(stoppingToken);</code></example>
+    internal async Task<int> RunOnceAsync(CancellationToken token)
+    {
+        var operations = await _operationStore.ClaimDueReconciliationAsync(10, token);
+        foreach (var operation in operations)
+            await RecoverOneAsync(operation, token);
+        await AnnounceUnnotifiedManualReviewsAsync(token);
+        return operations.Count;
+    }
+
 
     /// <summary>
     /// Reconciles one claimed mutation by GET or settles one already-applied operation.
@@ -112,13 +121,13 @@ public sealed class XuiV3RenewalRecoveryService : BackgroundService
                     BuildConfiguredPanelServerInfo(),
                     _configuration,
                     cancellationToken);
-                if (comparison.Outcome != XuiV3RenewalOperationStore.RecoveryOutcome.Applied)
+                if (comparison.Outcome != Adminbot.Domain.Renewals.RecoveryOutcome.Applied)
                 {
                     var disposition = await _operationStore.PersistReconciliationResultAsync(
                         operation,
                         comparison,
                         cancellationToken);
-                    if (disposition == XuiV3RenewalOperationStore.ReconciliationDisposition.ManualReview)
+                    if (disposition == Adminbot.Domain.Renewals.ReconciliationDisposition.ManualReview)
                     {
                         _logger.LogError(
                             "XUI v3 renewal moved to locked manual review. renewalOperationId={RenewalOperationId}, outcome={Outcome}, mismatchSummary={MismatchSummary}",
@@ -131,7 +140,7 @@ public sealed class XuiV3RenewalRecoveryService : BackgroundService
                         if (await _operationStore.TryClaimManualReviewNotificationAsync(operation, cancellationToken))
                             LogManualReviewOperatorAlert(operation);
                     }
-                    else if (disposition == XuiV3RenewalOperationStore.ReconciliationDisposition.DefinitivelyFailed)
+                    else if (disposition == Adminbot.Domain.Renewals.ReconciliationDisposition.DefinitivelyFailed)
                     {
                         _logger.LogWarning(
                             "XUI v3 renewal was proven not applied and its account lock was released without settlement. renewalOperationId={RenewalOperationId}, mismatchSummary={MismatchSummary}",
@@ -187,9 +196,9 @@ public sealed class XuiV3RenewalRecoveryService : BackgroundService
             {
                 await _operationStore.PersistReconciliationResultAsync(
                     operation,
-                    new XuiV3RenewalOperationStore.RenewalComparisonResult
+                    new Adminbot.Domain.Renewals.RenewalComparisonResult
                     {
-                        Outcome = XuiV3RenewalOperationStore.RecoveryOutcome.Unavailable,
+                        Outcome = Adminbot.Domain.Renewals.RecoveryOutcome.Unavailable,
                         Summary = "identity=unavailable;read=unexpected-failure"
                     },
                     cancellationToken);

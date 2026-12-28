@@ -1,3 +1,4 @@
+using Adminbot.Domain.Orders;
 using System.Globalization;
 using Adminbot.Domain;
 using Microsoft.EntityFrameworkCore;
@@ -248,7 +249,7 @@ public sealed class TenantProvisioningAttemptCoordinator
     /// State rules: no attempt allocates the base key; Reserved may compete for its single POST; PostStarted and
     /// Ambiguous reuse only for read-back/reconciliation; Applied resumes idempotent settlement; only
     /// DefinitiveRejected plus a NEW explicit authorization advances to <c>retry:(highestGeneration + 1)</c>.
-    /// Replaying the same authorization that already granted an attempt never advances again.
+    /// Replaying the same authorization or reading an unrecognized outcome never advances again.
     /// </remarks>
     public async Task<TenantPurchaseAttemptResolution> ResolvePurchaseAttemptAsync(
         int orderId,
@@ -289,8 +290,9 @@ public sealed class TenantProvisioningAttemptCoordinator
             if (attempts[i].Generation > highest.Generation)
                 highest = attempts[i];
 
-        if (highest.Outcome is not (XuiV3CreationOutcome.Reserved or XuiV3CreationOutcome.PostStarted
-            or XuiV3CreationOutcome.Ambiguous or XuiV3CreationOutcome.Applied))
+        if (!Enum.IsDefined(highest.Outcome))
+            return TenantPurchaseAttemptResolution.CreateRefused("Unknown provisioning evidence requires review.");
+        if (PurchaseBatch.Classify(highest.Outcome) == PurchaseItemResult.Rejected)
         {
             // The latest attempt is terminally rejected. Only an explicit, previously unused authorization may open
             // the next generation; automatic callbacks, reconciliation, startup, and ordinary re-entry cannot.

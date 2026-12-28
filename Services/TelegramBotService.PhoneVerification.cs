@@ -1,4 +1,5 @@
 using Adminbot.Domain;
+using Adminbot.Domain.Access;
 using Telegram.Bot;
 using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
@@ -51,9 +52,16 @@ public partial class TelegramBotService
     {
         if (callback.Data?.StartsWith(PhoneVerificationCallbackPrefix, StringComparison.Ordinal) != true)
             return false;
-        if (!string.Equals(BotContextAccessor.CurrentBotType, BotInstanceTypes.Owned, StringComparison.OrdinalIgnoreCase) ||
-            !IsSuperAdminUser(callback.From.Id) ||
-            callback.Message is not { Chat.Type: ChatType.Private } panel || panel.Chat.Id != callback.From.Id)
+        var callbackBotKind = BotOwnershipKindParser.TryParse(BotContextAccessor.CurrentBotType, out var parsedBotKind)
+            ? parsedBotKind
+            : BotOwnershipKind.Tenant;
+        if (callback.Message is not { } panel ||
+            !TelegramAccessPolicy.CanAccessPrivateOwnedSuperAdminControl(
+                callbackBotKind,
+                panel.Chat.Type == ChatType.Private,
+                panel.Chat.Id,
+                callback.From.Id,
+                _appConfig.AdminsUserIds))
         {
             await SafeAnswerCallbackQueryAsync(client, callback.Id, "این بخش فقط برای سوپرادمین‌هاست.",
                 showAlert: true, cancellationToken: cancellationToken);
@@ -108,7 +116,7 @@ public partial class TelegramBotService
     /// <remarks>Call only in the owned customer handler, after tenant and administrator routing.</remarks>
     /// <example><code>if (NeedsOwnedPhoneVerification(profile)) return;</code></example>
     private bool NeedsOwnedPhoneVerification(CredUser profile) =>
-        _phoneVerification.Snapshot.Enabled && string.IsNullOrWhiteSpace(profile?.PhoneNumber);
+        TelegramAccessPolicy.NeedsOwnedPhoneVerification(_phoneVerification.Snapshot.Enabled, profile?.PhoneNumber);
 
     /// <summary>Prompts an unverified owned customer for their own contact before opening the main menu.</summary>
     /// <param name="client">Telegram transport for the active owned bot.</param>

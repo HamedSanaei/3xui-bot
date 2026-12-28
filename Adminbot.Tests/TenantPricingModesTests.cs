@@ -233,9 +233,9 @@ public sealed partial class ConcurrencyTests
         }
     }
 
-    /// <summary>Legacy percent pricing preserves the public zero-rate and fixed-public unlimited precedence.</summary>
-    /// <returns>A task after real customer previews show 65000, 60000 and the unchanged 319000 plan price.</returns>
-    /// <remarks>The manual-mode cutover must not change existing tenant percentage orders or TenantUsesUserPrice plans.</remarks>
+    /// <summary>Locks public, marked-up, fixed-public and fractional lifetime pricing to actual customer previews.</summary>
+    /// <returns>Completes after verifying displayed sales and the stored lifetime quote before a discount.</returns>
+    /// <remarks>Only the temporary catalog changes. Wholesale rounding precedes markup; a reduction floors the resulting gross.</remarks>
     [Fact]
     public async Task Storefront_percent_mode_retains_zero_markup_and_user_price_override()
     {
@@ -246,6 +246,9 @@ public sealed partial class ConcurrencyTests
         var unlimited = (JObject)plans.Single(s => (string?)s["key"] == "unlimited");
         ((JObject)((JArray)unlimited["unlimitedPlans"]!).Single(p => (string?)p["key"] == "u2-m1"))["tenantUsesUserPrice"] = true;
         var path = Path.Combine(databases.DirectoryPath, "percent-catalog.json");
+        var national = plans.Single(s => (string?)s["key"] == "national");
+        national["pricePerGb"]!["colleague"] = 96_001;
+        national["lifetimePriceMultiplier"] = 1.125;
         File.WriteAllText(path, catalog.ToString(), Encoding.UTF8);
         await using var provider = StorefrontProvider(databases, catalogPath: path);
         var tenant = new BotInstance { Id = "tenant-price-percent", Type = BotInstanceTypes.Tenant,
@@ -284,6 +287,20 @@ public sealed partial class ConcurrencyTests
             Assert.Contains(60_000L.FormatCurrency(), client.Texts.Last());
             await Press("TN:upl:unlimited:u2-m1");
             Assert.Contains(319_000L.FormatCurrency(), client.Texts.Last());
+            // Percentage stores persist message-bound quotes only once a purchase code is active.
+            var saved = await provider.GetRequiredService<TenantDiscountService>().SaveCodeAsync(tenant.Id, 711,
+                new TenantDiscountCodeInput("fraction", TenantDiscountKinds.Percent, TenantDiscountScopes.Both,
+                    null, 10, null, 0, 1, true));
+            Assert.True(saved.Success);
+            // 108001.125 -> 108002 wholesale, then 129602.4 -> 129603. One ceiling alone gives 129602.
+            await Press("TN:dur:national:1:life");
+            Assert.Contains(129_603L.FormatCurrency(), client.Texts.Last());
+            await using var quotes = databases.Users.CreateDbContext();
+            var lifetime = await quotes.TenantDiscountQuotes.AsNoTracking().SingleAsync(x => x.BaseCostToman == 108_002);
+            Assert.Equal(129_603, lifetime.GrossToman);
+            var reduction = TenantDiscountService.Quote(await quotes.TenantDiscountCodes.AsNoTracking().SingleAsync(),
+                lifetime.GrossToman, lifetime.BaseCostToman, TenantDiscountScopes.Purchase);
+            Assert.Equal(new TenantDiscountPrice(129_603, 108_002, 12_960, 116_643), reduction.Value);
         }
     }
 

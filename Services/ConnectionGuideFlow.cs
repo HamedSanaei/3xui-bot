@@ -1,4 +1,5 @@
 using Adminbot.Domain;
+using Adminbot.Telegram.Guides;
 using Telegram.Bot;
 using Telegram.Bot.Types;
 using Telegram.Bot.Types.ReplyMarkups;
@@ -6,23 +7,21 @@ using Telegram.Bot.Types.ReplyMarkups;
 namespace Adminbot.Services;
 
 /// <summary>Shows the same device chooser, download actions and installation albums in owned and tenant bots.</summary>
-/// <remarks>All navigation sends a new message. It leaves the purchase message, conversation state and payment untouched.</remarks>
+/// <remarks>
+/// Delegates message, keyboard, and callback construction to <see cref="ConnectionGuidePresenter"/> inside
+/// <c>Adminbot.Telegram</c> while retaining local album resolution and Telegram transport sends. All navigation sends
+/// a new message and leaves the purchase message, conversation state, and payment untouched.
+/// </remarks>
 internal static class ConnectionGuideFlow
 {
     /// <summary>Reply action available from both customer home menus even when downloads are disabled.</summary>
-    internal const string MenuCommand = "📲 راهنمای اتصال";
+    internal const string MenuCommand = ConnectionGuidePresenter.MenuCommand;
 
     /// <summary>New navigation within the owned tutorial callback dispatcher.</summary>
-    internal const string OwnedPrefix = "owned:tutorial:guide:";
+    internal const string OwnedPrefix = ConnectionGuidePresenter.OwnedPrefix;
 
     /// <summary>New navigation within the tenant customer callback dispatcher.</summary>
-    internal const string TenantPrefix = "TN:guide:";
-
-    /// <summary>Opens the platform chooser from an existing purchase message or a platform submenu.</summary>
-    private const string OpenAction = "open";
-
-    /// <summary>Opens the built-in album for an exact platform kind.</summary>
-    private const string LessonPrefix = "lesson:";
+    internal const string TenantPrefix = ConnectionGuidePresenter.TenantPrefix;
 
     /// <summary>Builds the connection guide and optional direct download action on one row of a purchase delivery.</summary>
     /// <param name="callbackPrefix">Fixed <see cref="OwnedPrefix"/> or <see cref="TenantPrefix"/> chosen by the sender.</param>
@@ -31,14 +30,8 @@ internal static class ConnectionGuideFlow
     /// <remarks>Only successful new purchases use this markup. The guide always opens the chooser; the existing
     /// download-menu handler rechecks live permission when the customer clicks. This builder performs no I/O.</remarks>
     /// <example><code>var markup = ConnectionGuideFlow.BuildPurchaseMarkup(ConnectionGuideFlow.OwnedPrefix, downloadsEnabled);</code></example>
-    internal static InlineKeyboardMarkup BuildPurchaseMarkup(string callbackPrefix, bool downloadsEnabled)
-    {
-        var guide = InlineKeyboardButton.WithCallbackData(MenuCommand, callbackPrefix + OpenAction);
-        var row = downloadsEnabled
-            ? new[] { guide, InlineKeyboardButton.WithCallbackData("📥 دانلود آخرین نسخه", ClientDownloadCallbacks.PlatformMenuCallback) }
-            : new[] { guide };
-        return new InlineKeyboardMarkup(new[] { row });
-    }
+    internal static InlineKeyboardMarkup BuildPurchaseMarkup(string callbackPrefix, bool downloadsEnabled) =>
+        ConnectionGuidePresenter.BuildPurchaseMarkup(callbackPrefix, downloadsEnabled);
 
     /// <summary>Selects guide markup for messages sent to the buyer from a fulfilled tenant order.</summary>
     /// <param name="order">Stored tenant order used by the buyer's delivery or resend path.</param>
@@ -62,14 +55,11 @@ internal static class ConnectionGuideFlow
     internal static Task SendPlatformMenuAsync(ITelegramBotClient botClient, ChatId chatId, string callbackPrefix,
         CancellationToken cancellationToken, InlineKeyboardButton backButton = null)
     {
-        var rows = TenantTutorialKinds.All.Select(kind => new[]
-        {
-            InlineKeyboardButton.WithCallbackData(ClientDownloadCallbacks.GetButtonLabel(GetPlatform(kind)), callbackPrefix + kind)
-        });
-        if (backButton != null)
-            rows = rows.Append(new[] { backButton });
-        return botClient.SendMessage(chatId, "📲 راهنمای اتصال\n\nسیستم‌عامل یا نرم‌افزار موردنظر خود را انتخاب کنید:",
-            replyMarkup: new InlineKeyboardMarkup(rows), cancellationToken: cancellationToken);
+        var content = ConnectionGuidePresenter.BuildPlatformMenu(callbackPrefix, backButton);
+        return botClient.SendMessage(chatId, content.Text,
+            parseMode: content.ParseMode,
+            replyMarkup: content.ReplyMarkup,
+            cancellationToken: cancellationToken);
     }
 
     /// <summary>Routes a recognized guide callback to the platform chooser, available actions or built-in photo album.</summary>
@@ -86,54 +76,38 @@ internal static class ConnectionGuideFlow
     internal static async Task SendActionAsync(ITelegramBotClient botClient, ChatId chatId, string callbackPrefix,
         string action, bool downloadsEnabled, ILogger logger, CancellationToken cancellationToken)
     {
-        if (action == OpenAction)
+        if (!ConnectionGuidePresenter.TryParseAction(action, out var parsed))
+            return;
+
+        switch (parsed)
         {
-            await SendPlatformMenuAsync(botClient, chatId, callbackPrefix, cancellationToken);
-            return;
+            case ConnectionGuideAction.Open:
+                await SendPlatformMenuAsync(botClient, chatId, callbackPrefix, cancellationToken);
+                return;
+
+            case ConnectionGuideAction.Platform platformAction:
+                var content = ConnectionGuidePresenter.BuildPlatformActions(
+                    callbackPrefix, platformAction.Kind, platformAction.PlatformValue, downloadsEnabled);
+                await botClient.SendMessage(chatId, content.Text,
+                    parseMode: content.ParseMode,
+                    replyMarkup: content.ReplyMarkup,
+                    cancellationToken: cancellationToken);
+                return;
+
+            case ConnectionGuideAction.Lesson lessonAction:
+                // Callback data may select only an installed platform, never a directory or a download destination.
+                var assets = TenantTutorialAssetService.Resolve(lessonAction.Kind);
+                if (assets.IsAvailable)
+                {
+                    await TenantTutorialAlbumSender.SendAsync(botClient, chatId, assets, logger, cancellationToken);
+                    return;
+                }
+
+                logger.LogWarning("Connection guide assets unavailable. kind={TutorialKind}, dir={RelativeDirectory}, status={AssetStatus}",
+                    lessonAction.Kind, assets.RelativeDirectory, assets.Status);
+                await botClient.SendMessage(chatId, ConnectionGuidePresenter.AssetsUnavailableMessage,
+                    cancellationToken: cancellationToken);
+                return;
         }
-
-        if (TenantTutorialKinds.IsSupported(action))
-        {
-            var platform = GetPlatform(action);
-            var rows = new List<InlineKeyboardButton[]>();
-            if (downloadsEnabled)
-                rows.Add(new[] { InlineKeyboardButton.WithCallbackData("دانلود آخرین نسخه", ClientDownloadCallbacks.Build(platform)) });
-            rows.Add(new[] { InlineKeyboardButton.WithCallbackData("آموزش اتصال", callbackPrefix + LessonPrefix + action) });
-            rows.Add(new[] { InlineKeyboardButton.WithCallbackData("↩️ بازگشت", callbackPrefix + OpenAction) });
-            await botClient.SendMessage(chatId, ClientDownloadCallbacks.GetButtonLabel(platform),
-                replyMarkup: new InlineKeyboardMarkup(rows), cancellationToken: cancellationToken);
-            return;
-        }
-
-        if (!action.StartsWith(LessonPrefix, StringComparison.Ordinal))
-            return;
-
-        var kind = action[LessonPrefix.Length..];
-        // Callback data may select only an installed platform, never a directory or a download destination.
-        if (!TenantTutorialKinds.IsSupported(kind))
-            return;
-        var assets = TenantTutorialAssetService.Resolve(kind);
-        if (assets.IsAvailable)
-        {
-            await TenantTutorialAlbumSender.SendAsync(botClient, chatId, assets, logger, cancellationToken);
-            return;
-        }
-
-        logger.LogWarning("Connection guide assets unavailable. kind={TutorialKind}, dir={RelativeDirectory}, status={AssetStatus}",
-            kind, assets.RelativeDirectory, assets.Status);
-        await botClient.SendMessage(chatId, "در حال حاضر فایل‌های آموزش در دسترس نیستند. لطفاً کمی بعد دوباره تلاش کنید.",
-            cancellationToken: cancellationToken);
     }
-
-    /// <summary>Pairs one installed tutorial kind with its existing official software download.</summary>
-    /// <param name="kind">Exact supported platform kind from <see cref="TenantTutorialKinds"/>.</param>
-    /// <returns>The release resolver platform for the same client covered by the tutorial.</returns>
-    /// <exception cref="ArgumentOutOfRangeException">The tutorial kind does not identify a supported client.</exception>
-    private static ClientDownloadPlatform GetPlatform(string kind) => kind switch
-    {
-        TenantTutorialKinds.Android => ClientDownloadPlatform.Android,
-        TenantTutorialKinds.Ios => ClientDownloadPlatform.Ios,
-        TenantTutorialKinds.Windows => ClientDownloadPlatform.Windows,
-        _ => throw new ArgumentOutOfRangeException(nameof(kind))
-    };
 }

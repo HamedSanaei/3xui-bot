@@ -1,5 +1,7 @@
+using Adminbot.Services.Renewals;
 using Adminbot.Domain;
 using Adminbot.Domain.Logging;
+using Adminbot.Domain.Pricing;
 using Adminbot.Utils;
 using Microsoft.EntityFrameworkCore;
 using Newtonsoft.Json;
@@ -1153,7 +1155,8 @@ public partial class XuiV3AdminFlowService
     /// <returns>A task that completes after cancellation, failure, or the confirmed renewal and its audit side effects.</returns>
     /// <remarks>
     /// The method mutates the XUI client only after the explicit <c>Yes Renew!</c> confirmation. After the panel update
-    /// and any required counter reset succeed, it advances the volume-reminder cycle best-effort. Reminder persistence
+    /// and any required counter reset succeed, it advances the volume-reminder cycle best-effort. A timeout permits
+    /// only a read of the exact target; activation and reset are reserved for direct acknowledgements. Reminder persistence
     /// never changes the panel outcome and has no wallet, payment, order, or ledger effect. Terminal failure and
     /// success audits include accumulated panel API time and end-to-end execution time.
     /// The optional website mirror is a durable deferred draft after panel success; no website lookup or send runs
@@ -1207,13 +1210,11 @@ public partial class XuiV3AdminFlowService
         var addTrafficGb = int.TryParse(currentUser.TotoalGB, out var parsedTraffic) ? parsedTraffic : 0;
         var addDays = int.TryParse(currentUser.SelectedPeriod, out var parsedDays) ? parsedDays : 0;
         var service = TryFindService(currentUser.SelectedCountry) ?? ResolveServiceForClient(client);
-        var currentExpiryBeforeRenew = GetExpiryTime(client);
         var renewal = XuiV3RenewalPolicy.CalculateAdmin(client, service, addTrafficGb, addDays, "admin-renew", message.From.Id);
         var updatedClient = renewal.Payload;
-        Console.WriteLine(
-            $"[XUIv3] admin renew payload actor={message.From.Id}, email={client.Email}, durationDays={addDays}, currentExpiry={currentExpiryBeforeRenew}, newExpiry={updatedClient.ExpiryTime}, currentExpiryText={FormatExpiry(currentExpiryBeforeRenew)}, newExpiryText={FormatExpiry(updatedClient.ExpiryTime)}, resetTraffic={renewal.ShouldResetTraffic}, totalBytesAfter={renewal.TotalBytesAfterRenew}, targetAvailableBytes={renewal.TargetAvailableTrafficBytes}");
 
         var updateSucceeded = false;
+        var directAcknowledgement = false;
         try
         {
             // The admin renewal mutation is sent exactly once with the absolute target; it is never blindly retried.
@@ -1224,7 +1225,7 @@ public partial class XuiV3AdminFlowService
                 updatedClient,
                 cancellationToken,
                 XuiV3RequestRetryMode.NoAutomaticRetry);
-            updateSucceeded = updateResponse.Success;
+            directAcknowledgement = updateSucceeded = updateResponse.Success;
             if (!updateSucceeded)
             {
                 _logger.LogTelegramHtml(BuildAdminOperationFailureLogMessage(
@@ -1233,7 +1234,7 @@ public partial class XuiV3AdminFlowService
                     "پنل تمدید را رد کرد",
                     operationTiming.Snapshot(),
                     client.Email));
-                await FinishWithMessageAsync(botClient, message.Chat.Id, currentUser, mainMenu, $"تمدید ناموفق بود.\n{updateResponse.Msg}", cancellationToken);
+                await FinishWithMessageAsync(botClient, message.Chat.Id, currentUser, mainMenu, "پنل درخواست تمدید را نپذیرفت.", cancellationToken);
                 return;
             }
         }
@@ -1249,9 +1250,8 @@ public partial class XuiV3AdminFlowService
                     true,
                     new Dictionary<string, object>
                     {
-                        ["accountEmail"] = client.Email,
                         ["serviceKey"] = service?.Key ?? string.Empty,
-                        ["error"] = ex.Message ?? string.Empty
+                        ["errorType"] = ex.GetType().Name
                     },
                     cancellationToken);
                 throw;
@@ -1259,27 +1259,30 @@ public partial class XuiV3AdminFlowService
 
             client = recovery;
             updateSucceeded = true;
-            Console.WriteLine(
-                $"[XUIv3] admin renew recovered after ambiguous timeout. actor={message.From.Id}, email={client.Email}, totalBytes={client.TotalGB}");
+            _logger.LogInformation("Admin renewal verified by GET only. ActorId={ActorId}", message.From.Id);
         }
 
         if (!updateSucceeded)
             return;
 
-        var trafficResetApplied = await ResetRenewedTrafficIfNeededAsync(serverInfo, client.Email, renewal, cancellationToken);
+        var trafficResetApplied = directAcknowledgement &&
+            await RenewalFollowUp.ResetAsync(serverInfo, _configuration, renewal, _logger, cancellationToken);
 
-        // The reset above is the last panel write of this renewal, so the enable state is checked and repaired after it.
-        // The step is a no-op when the panel already reports the client enabled, and it never runs at all when the
-        // renewal itself failed, because a rejected renewal must never switch an account on.
-        var clientActivation = await XuiV3RenewalClientActivation.EnsureClientEnabledAfterRenewalAsync(
+        // A timeout never authorizes another write, even after the account becomes visible via GET.
+        var clientActivation = !directAcknowledgement
+            ? new XuiV3RenewalActivationResult(XuiV3RenewalActivationStatus.AlreadyEnabled, client.Email, true, false)
+            : await XuiV3RenewalClientActivation.EnsureClientEnabledAfterRenewalAsync(
             new XuiV3RenewalActivationRequest(
                 serverInfo,
                 _configuration,
                 client.Email,
-                RenewalApplied: updateSucceeded,
+                updatedClient.Uuid,
+                updatedClient.TotalGB,
+                updatedClient.ExpiryTime,
+                RenewalApplied: directAcknowledgement,
                 RenewalKind: "admin-renew",
                 ActorTelegramUserId: message.From.Id,
-                Logger: _logger));
+                Logger: _logger), cancellationToken);
 
         await _volumeReminderStateStore.TryBeginNewCycleAfterRenewalAsync(
             serverInfo,
@@ -1375,7 +1378,7 @@ public partial class XuiV3AdminFlowService
     /// <param name="updatedClient">Absolute replacement payload whose target values are compared.</param>
     /// <param name="cancellationToken">Token that cancels the read-only panel request.</param>
     /// <returns>
-    /// The fresh panel client when its quota and expiry already match or exceed the intended target; otherwise
+    /// The fresh panel client for the same email and UUID with exactly the intended quota, expiry and enabled state, or
     /// <c>null</c>. A null result means the admin renewal must be treated as ambiguous and never re-sent.
     /// </returns>
     /// <remarks>
@@ -1391,20 +1394,14 @@ public partial class XuiV3AdminFlowService
     {
         try
         {
-            var response = await ApiServicev3.GetClientAsync(serverInfo, _configuration, email, cancellationToken);
-            if (!response.Success || response.Obj == null)
-                return null;
-
-            var current = response.Obj;
-            var currentTotal = current.TotalGB > 0 ? current.TotalGB : current.Traffic?.TotalGB ?? 0;
-            var currentExpiry = current.ExpiryTime != 0 ? current.ExpiryTime : current.Traffic?.ExpiryTime ?? 0;
-            var targetReached = currentTotal >= updatedClient.TotalGB &&
-                                (updatedClient.ExpiryTime < 0
-                                    ? currentExpiry == updatedClient.ExpiryTime
-                                    : updatedClient.ExpiryTime == 0 || currentExpiry >= updatedClient.ExpiryTime);
-            return targetReached ? current : null;
+            var response = await ApiServicev3.GetClientAsync(serverInfo, _configuration, email, cancellationToken,
+                suppressIdentifierBearingRetryLogs: true);
+            return response.Success && RenewalFollowUp.Matches(response.Obj, updatedClient.Email, updatedClient.Uuid,
+                       updatedClient.TotalGB, updatedClient.ExpiryTime) && response.Obj.Enable == updatedClient.Enable
+                ? response.Obj
+                : null;
         }
-        catch
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
         {
             return null;
         }
@@ -1546,28 +1543,6 @@ public partial class XuiV3AdminFlowService
         return true;
     }
 
-    private async Task<bool> ResetRenewedTrafficIfNeededAsync(
-        ServerInfo serverInfo,
-        string email,
-        XuiV3RenewalCalculation renewal,
-        CancellationToken cancellationToken)
-    {
-        if (renewal?.ShouldResetTraffic != true)
-            return false;
-
-        var resetResponse = await ApiServicev3.ResetClientTrafficAsync(serverInfo, _configuration, email, cancellationToken);
-        if (resetResponse.Success)
-            return true;
-
-        Console.WriteLine($"[XUIv3] admin renew traffic reset failed email={email}, msg={resetResponse.Msg}. Trying updateTraffic fallback.");
-        var fallbackResponse = await ApiServicev3.UpdateClientTrafficAsync(serverInfo, _configuration, email, 0, 0, cancellationToken);
-        if (fallbackResponse.Success)
-            return true;
-
-        Console.WriteLine($"[XUIv3] admin renew traffic reset fallback failed email={email}, msg={fallbackResponse.Msg}");
-        return false;
-    }
-
     private async Task HandleGetAccountInfoAsync(
         ITelegramBotClient botClient,
         Message message,
@@ -1633,7 +1608,11 @@ public partial class XuiV3AdminFlowService
     /// UniquePay is checked by explicit <c>UP:&lt;id&gt;</c>, Hash ID, or Ref ID. A lookup is never payment proof: the
     /// service obtains a fresh official response and permits provisional OWNED credit only through the separate
     /// two-stage callback flow.
+    /// Direct crypto orders are checked by the scoped storefront service. Wallet observations must
+    /// agree with the saved merchant id, payment and currency quote before updating users.db.
     /// </remarks>
+    /// <example><code>await HandleNowPaymentStatusAsync(client, message, user, menu, token);</code></example>
+    /// <exception cref="OperationCanceledException">The administrator update is cancelled.</exception>
     private async Task HandleNowPaymentStatusAsync(
         ITelegramBotClient botClient,
         Message message,
@@ -1694,6 +1673,15 @@ public partial class XuiV3AdminFlowService
             return;
         }
 
+        if (payment.TenantBotOrderId.HasValue ||
+            !Adminbot.Domain.Payments.PaymentPurposePolicy.CanSettleAsWalletCharge(payment.PaymentPurpose))
+        {
+            if (!await TryHandleTenantOrderManualConfirmationAsync(botClient, message, currentUser, mainMenu, payment.OrderId, cancellationToken))
+                await FinishWithMessageAsync(botClient, message.Chat.Id, currentUser, mainMenu,
+                    "سفارش فروشگاه با این فاکتور تطبیق نداشت.", cancellationToken);
+            return;
+        }
+
         var data = payment.GetNowPaymentsData();
         var isManualOrderConfirmation = string.Equals(payment.OrderId, input, StringComparison.OrdinalIgnoreCase);
         NowPaymentsSettlementResult settlement = null;
@@ -1718,9 +1706,14 @@ public partial class XuiV3AdminFlowService
             if (!skipRemoteRefresh && !string.IsNullOrWhiteSpace(paymentId))
             {
                 var status = await _nowPayments.GetPaymentStatusAsync(paymentId, cancellationToken);
-                data.Apply(status);
-                payment.SetNowPaymentsData(data);
-                await _workflow.SaveAsync(cancellationToken);
+                var proof = await _workflow.RecordCryptoWalletAsync(payment, status, cancellationToken);
+                if (!proof.IsVerified && proof.ErrorCode != "provider_not_paid")
+                {
+                    await FinishWithMessageAsync(botClient, message.Chat.Id, currentUser, mainMenu,
+                        "اطلاعات پرداخت با فاکتور تطبیق نداشت. کیف پول شارژ نشد.", cancellationToken);
+                    return;
+                }
+                data = payment.GetNowPaymentsData();
             }
 
             if (NowPaymentsStatuses.IsPaid(data.PaymentStatus ?? payment.PaymentStatus))
@@ -1786,7 +1779,9 @@ public partial class XuiV3AdminFlowService
     /// <remarks>
     /// The saved pay id is always re-inquired. Tenant orders can only use official paid settlement. Pending owned
     /// wallet charges may expose the first stage of the separate two-step provisional approval flow.
+    /// A mismatched inquiry cannot alter the saved provider status or permit a provisional approval.
     /// </remarks>
+    /// <example><code>await TryHandleTetraminatorStatusAsync(client, message, user, menu, input, token);</code></example>
     private async Task<bool> TryHandleTetraminatorStatusAsync(
         ITelegramBotClient botClient,
         Message message,
@@ -1822,17 +1817,9 @@ public partial class XuiV3AdminFlowService
         try
         {
             var inquiry = await _tetraminator.InquiryAsync(payment.PayId, cancellationToken);
-            payment.RawResponseJson = JsonConvert.SerializeObject(inquiry);
-            payment.Apply(inquiry);
-            var verified = TetraminatorPaymentVerifier.IsVerifiedPaid(payment, inquiry, out verificationError);
-            payment.ErrorCode = verificationError;
-            payment.ErrorMessage = verified ? null : verificationError;
-            if (verified)
-            {
-                payment.PaymentStatus = TetraminatorStatuses.Paid;
-                payment.PaidAtUtc ??= DateTime.UtcNow;
-            }
-            await _workflow.SaveAsync(cancellationToken);
+            var result = await _workflow.RecordTetraminatorAsync(payment, inquiry, cancellationToken);
+            var verified = result.IsVerified;
+            verificationError = result.ErrorCode;
 
             if (verified)
             {
@@ -1846,13 +1833,10 @@ public partial class XuiV3AdminFlowService
                         cancellationToken);
             }
         }
-        catch (Exception ex)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (TetraminatorApiException ex)
         {
-            payment.ErrorCode = "provider_inquiry_failed";
-            payment.ErrorMessage = ex.Message;
-            payment.UpdatedAtUtc = DateTime.UtcNow;
-            await _workflow.SaveAsync(cancellationToken);
-            _logger.LogError(ex, "Tetraminator super-admin inquiry failed. paymentId={PaymentId}, orderId={OrderId}", payment.Id, payment.OrderId);
+            _logger.LogError("Tetraminator super-admin inquiry failed. paymentId={PaymentId}, type={ErrorType}", payment.Id, ex.GetType().Name);
             await FinishWithMessageAsync(
                 botClient,
                 message.Chat.Id,
@@ -1872,9 +1856,8 @@ public partial class XuiV3AdminFlowService
             new Dictionary<string, object>
             {
                 ["orderId"] = payment.OrderId ?? string.Empty,
-                ["payId"] = payment.PayId ?? string.Empty,
                 ["paymentStatus"] = payment.PaymentStatus ?? string.Empty,
-                ["verificationError"] = payment.ErrorCode ?? string.Empty,
+                ["verificationError"] = verificationError ?? string.Empty,
                 ["settlementStatus"] = settlement?.Status.ToString() ?? "not-applied",
                 ["amountToman"] = payment.AmountToman,
                 ["isTenantOrder"] = string.Equals(payment.PaymentPurpose, TenantBotPaymentPurposes.TenantOrder, StringComparison.OrdinalIgnoreCase)
@@ -1882,7 +1865,7 @@ public partial class XuiV3AdminFlowService
             cancellationToken);
 
         if (settlement == null &&
-            string.Equals(payment.ErrorCode, "provider_not_paid", StringComparison.Ordinal) &&
+            string.Equals(verificationError, "provider_not_paid", StringComparison.Ordinal) &&
             CanProvisionallyApproveTetraminator(payment))
         {
             await _state.ClearUserStatus(currentUser);
@@ -1917,6 +1900,7 @@ public partial class XuiV3AdminFlowService
     /// Paid tenant-order rows are settled through <see cref="TenantBotService"/> to create the account
     /// and credit only the colleague owner's profit. A still-pending wallet charge may show the first stage of the
     /// two-step provisional-credit control; terminal failures and tenant orders never receive that control.
+    /// A fresh GET and Verify must agree with the pinned invoice terms before either financial path.
     /// </remarks>
     /// <param name="botClient">Telegram client used to answer the admin.</param>
     /// <param name="message">Admin message that contains the payment identifier.</param>
@@ -1925,6 +1909,8 @@ public partial class XuiV3AdminFlowService
     /// <param name="input">Payment id, order id, or invoice uid supplied by the admin.</param>
     /// <param name="cancellationToken">Cancellation token for API, database, and Telegram calls.</param>
     /// <returns><c>true</c> when a HooshPay row was found and handled; otherwise <c>false</c>.</returns>
+    /// <example><code>await TryHandleHooshPayStatusAsync(client, message, user, menu, input, token);</code></example>
+    /// <exception cref="OperationCanceledException">The operator update was cancelled.</exception>
     private async Task<bool> TryHandleHooshPayStatusAsync(
         ITelegramBotClient botClient,
         Message message,
@@ -1945,8 +1931,6 @@ public partial class XuiV3AdminFlowService
             return false;
 
         NowPaymentsSettlementResult settlement = null;
-        HooshPayInvoiceResponse invoice = null;
-        HooshPayVerifyResponse verify = null;
 
         if (string.IsNullOrWhiteSpace(payment.InvoiceUid))
         {
@@ -1961,44 +1945,17 @@ public partial class XuiV3AdminFlowService
             return true;
         }
 
-        try
+        var verification = await _workflow.CheckHooshPayAsync(_hooshPay, payment, cancellationToken);
+        if (!verification.IsVerified && verification.ErrorCode != "provider_not_paid")
         {
-            invoice = await _hooshPay.GetInvoiceAsync(payment.InvoiceUid, cancellationToken);
-            payment.Apply(invoice?.data);
-
-            verify = await _hooshPay.VerifyInvoiceAsync(payment.InvoiceUid, cancellationToken);
-            payment.Apply(verify?.data);
-            if (!string.IsNullOrWhiteSpace(verify?.status))
-                payment.PaymentStatus = verify.status;
-
-            payment.RawResponseJson = JsonConvert.SerializeObject(new
-            {
-                invoice,
-                verify
-            });
-            await _workflow.SaveAsync(cancellationToken);
-        }
-        catch (Exception ex)
-        {
-            payment.ErrorMessage = ex.Message;
-            payment.UpdatedAtUtc = DateTime.UtcNow;
-            await _workflow.SaveAsync(cancellationToken);
-
-            await FinishWithMessageAsync(
-                botClient,
-                message.Chat.Id,
-                currentUser,
-                mainMenu,
-                $"خطا در بررسی وضعیت HooshPay:\n<code>{Html(ex.Message)}</code>\n\n" + BuildHooshPayPaymentInfo(payment, settlement),
-                cancellationToken,
-                ParseMode.Html);
+            await FinishWithMessageAsync(botClient, message.Chat.Id, currentUser, mainMenu,
+                "اطلاعات فاکتور هوش‌پی تأیید نشد. تسویه یا تأیید موقت انجام نشد.\n\n" + BuildHooshPayPaymentInfo(payment, settlement),
+                cancellationToken, ParseMode.Html);
             return true;
         }
 
-        if (verify?.paid == true || HooshPayStatuses.IsPaid(payment.PaymentStatus))
+        if (verification.IsVerified)
         {
-            payment.PaymentStatus = HooshPayStatuses.Paid;
-            await _workflow.SaveAsync(cancellationToken);
             // Admin manual checks must respect payment purpose to avoid charging tenant customers' wallets.
             var isTenantOrder = string.Equals(payment.PaymentPurpose, TenantBotPaymentPurposes.TenantOrder, StringComparison.OrdinalIgnoreCase);
             if (!isTenantOrder)
@@ -2764,6 +2721,8 @@ public partial class XuiV3AdminFlowService
     /// <param name="payment">Tracked Tetraminator owned-wallet payment selected by internal id.</param>
     /// <param name="mainMenu">Super-admin keyboard restored after processing.</param>
     /// <param name="cancellationToken">Cancellation token for provider, wallet, ledger, users.db, and Telegram work.</param>
+    /// <remarks>Only a matching, pending inquiry may fall through to provisional credit; a mismatch cannot alter paid status.</remarks>
+    /// <example><code>await ConfirmProvisionalTetraminatorAsync(client, callback, payment, menu, token);</code></example>
     /// <returns>A task completing after a safe official, provisional, or rejected outcome.</returns>
     private async Task ConfirmProvisionalTetraminatorAsync(
         ITelegramBotClient botClient,
@@ -2778,17 +2737,9 @@ public partial class XuiV3AdminFlowService
                 throw new InvalidOperationException("این پرداخت در وضعیت قابل تایید موقت نیست.");
 
             var inquiry = await _tetraminator.InquiryAsync(payment.PayId, cancellationToken);
-            payment.RawResponseJson = JsonConvert.SerializeObject(inquiry);
-            payment.Apply(inquiry);
-            var verified = TetraminatorPaymentVerifier.IsVerifiedPaid(payment, inquiry, out var errorCode);
-            payment.ErrorCode = errorCode;
-            payment.ErrorMessage = verified ? null : errorCode;
-            if (verified)
-            {
-                payment.PaymentStatus = TetraminatorStatuses.Paid;
-                payment.PaidAtUtc ??= DateTime.UtcNow;
-            }
-            await _workflow.SaveAsync(cancellationToken);
+            var result = await _workflow.RecordTetraminatorAsync(payment, inquiry, cancellationToken);
+            var verified = result.IsVerified;
+            var errorCode = result.ErrorCode;
 
             if (verified)
             {
@@ -3006,7 +2957,9 @@ public partial class XuiV3AdminFlowService
     /// The provider is refreshed a second time immediately before the financial decision. If it became paid meanwhile,
     /// normal official settlement is used. Otherwise only a non-final wallet-charge row may receive the documented
     /// provisional credit. Tenant orders are never eligible for this exception.
+    /// GET and Verify must both agree with the original terms; missing or conflicting evidence rejects both routes.
     /// </remarks>
+    /// <example><code>await ConfirmProvisionalHooshPayAsync(client, callback, payment, menu, token);</code></example>
     private async Task ConfirmProvisionalHooshPayAsync(
         ITelegramBotClient botClient,
         CallbackQuery callbackQuery,
@@ -3019,19 +2972,17 @@ public partial class XuiV3AdminFlowService
             if (string.IsNullOrWhiteSpace(payment.InvoiceUid))
                 throw new InvalidOperationException("شناسه فاکتور HooshPay برای این پرداخت ثبت نشده است.");
 
-            var invoice = await _hooshPay.GetInvoiceAsync(payment.InvoiceUid, cancellationToken);
-            payment.Apply(invoice?.data);
-            var verify = await _hooshPay.VerifyInvoiceAsync(payment.InvoiceUid, cancellationToken);
-            payment.Apply(verify?.data);
-            if (!string.IsNullOrWhiteSpace(verify?.status))
-                payment.PaymentStatus = verify.status;
-            payment.RawResponseJson = JsonConvert.SerializeObject(new { invoice, verify });
-            await _workflow.SaveAsync(cancellationToken);
-
-            if (verify?.paid == true || HooshPayStatuses.IsPaid(payment.PaymentStatus))
+            var proof = await _workflow.CheckHooshPayAsync(_hooshPay, payment, cancellationToken);
+            if (!proof.IsVerified && proof.ErrorCode != "provider_not_paid")
             {
-                payment.PaymentStatus = HooshPayStatuses.Paid;
-                await _workflow.SaveAsync(cancellationToken);
+                await EditProvisionalMessageAsync(botClient, callbackQuery,
+                    "اطلاعات فاکتور هوش‌پی تأیید نشد. شارژ موقت انجام نشد.", null, cancellationToken);
+                await AnswerCallbackSafelyAsync(botClient, callbackQuery, "اطلاعات پرداخت تأیید نشد.", true, cancellationToken);
+                return;
+            }
+
+            if (proof.IsVerified)
+            {
                 await _hooshPaySettlementService.RecordProviderConfirmationAfterProvisionalAsync(
                     payment,
                     "admin-provisional-confirm-refresh",
@@ -4390,12 +4341,14 @@ public partial class XuiV3AdminFlowService
     /// <remarks>Recipient and colleague roles do not grant the exemption. Other catalog validation remains active.</remarks>
     /// <exception cref="UnauthorizedAccessException">The sender is not a configured super-admin.</exception>
     /// <exception cref="InvalidOperationException">The selected service or plan limits are invalid.</exception>
+    /// <exception cref="OverflowException">The requested quantity times the public unit price exceeds signed 64-bit toman.</exception>
+    /// <example><code>var html = BuildCreateSummary(state, senderId);</code></example>
     private string BuildCreateSummary(User user, long actorTelegramUserId)
     {
         var selection = BuildCreateSelection(user);
         var resolved = _purchaseService.ResolvePurchase(selection, false, actorTelegramUserId);
         var accountCount = XuiV3PurchaseService.NormalizeAccountCount(user.PendingAccountCount);
-        var totalPrice = resolved.PriceToman * accountCount;
+        var totalPrice = PricePolicy.ForAccounts(resolved.PriceToman, accountCount);
         var durationText = resolved.DurationDays <= 0 ? "نامحدود / لایف‌تایم" : $"{resolved.DurationDays} روز";
         var planText = resolved.IsUnlimited
             ? resolved.UnlimitedPlan?.DisplayName

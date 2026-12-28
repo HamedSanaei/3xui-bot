@@ -9,12 +9,13 @@ sha=1111111111111111111111111111111111111111
 verifier="$script_dir/release-artifact.py"
 export TEST_ROOT="$test_root" TEST_SHA="$sha"
 mkdir -p "$test_root/mock-bin" "$test_root/source" "$test_root/fixtures"
-real_rsync="$(command -v rsync)"
-export REAL_RSYNC="$real_rsync"
-
-# These command fixtures drive the real orchestration/timeout/archive/rsync paths without .NET or production access.
+# Exercise the orchestration, timeouts and archive verifier without .NET or production access.
 cat > "$test_root/mock-bin/git" <<'SH'
 #!/usr/bin/env bash
+if [[ "$1" == ls-files ]]; then
+  if [[ "${MOCK_FAIL:-}" == omitted ]]; then printf 'tests/Omitted.csproj\0'; fi
+  exit 0
+fi
 case "${*: -2}" in
   'rev-parse HEAD') printf '%s\n' "$TEST_SHA" ;;
   *) [[ "${MOCK_DIRTY:-}" != yes ]] || printf ' M tracked.cs\n' ;;
@@ -31,10 +32,50 @@ fi
 if [[ "$1" == test && "$*" == *--list-tests* ]]; then step=discovery; fi
 printf '%s\n' "$step" >> "$TEST_ROOT/gate.log"
 [[ "${MOCK_FAIL:-}" != "$step" ]] || exit 23
-if [[ "$step" == discovery ]]; then
+if [[ "$step" == sln ]]; then
+  printf '%s\n' src/Adminbot.Host/Adminbot.Host.csproj src/Adminbot.Domain/Adminbot.Domain.csproj src/Adminbot.Application/Adminbot.Application.csproj \
+    src/Adminbot.Telegram/Adminbot.Telegram.csproj src/Adminbot.Infrastructure/Adminbot.Infrastructure.csproj \
+    src/Adminbot.Persistence/Adminbot.Persistence.csproj src/Adminbot.Workers/Adminbot.Workers.csproj \
+    src/Adminbot.Web/Adminbot.Web.csproj \
+    Adminbot.Tests/Adminbot.Tests.csproj tests/Secondary/Secondary.csproj
+elif [[ "$step" == msbuild ]]; then
+  kind=Library
+  test_project=false
+  references=''
+  packages=''
+  sources=''
+  case "$2" in
+    src/Adminbot.Host/Adminbot.Host.csproj) kind=Exe ;;
+    Adminbot.Tests/*|tests/*) test_project=true ;;
+    src/Adminbot.Domain/*)
+      if [[ "${MOCK_FAIL:-}" == outward ]]; then references='{"FullPath":"src/Adminbot.Host/Adminbot.Host.csproj"}'; fi
+      if [[ "${MOCK_FAIL:-}" == domain-sdk ]]; then packages='{"Identity":"Telegram.Bot"}'; fi ;;
+    src/Adminbot.Infrastructure/*)
+      if [[ "${MOCK_FAIL:-}" == infrastructure-host ]]; then references='{"FullPath":"src/Adminbot.Host/Adminbot.Host.csproj"}'; fi
+      if [[ "${MOCK_FAIL:-}" == infrastructure-telegram ]]; then references='{"FullPath":"src/Adminbot.Telegram/Adminbot.Telegram.csproj"}'; fi
+      if [[ "${MOCK_FAIL:-}" == infrastructure-sdk ]]; then packages='{"Identity":"Telegram.Bot"}'; fi ;;
+    src/Adminbot.Persistence/*)
+      if [[ "${MOCK_FAIL:-}" == persistence-host ]]; then references='{"FullPath":"src/Adminbot.Host/Adminbot.Host.csproj"}'; fi
+      if [[ "${MOCK_FAIL:-}" == persistence-sdk ]]; then packages='{"Identity":"Telegram.Bot"}'; fi ;;
+    src/Adminbot.Web/*)
+      if [[ "${MOCK_FAIL:-}" == web-storage ]]; then references='{"FullPath":"src/Adminbot.Persistence/Adminbot.Persistence.csproj"}'; fi
+      if [[ "${MOCK_FAIL:-}" == web-sdk ]]; then packages='{"Identity":"Telegram.Bot"}'; fi ;;
+    src/Adminbot.Workers/*)
+      if [[ "${MOCK_FAIL:-}" == worker-transport ]]; then references='{"FullPath":"src/Adminbot.Telegram/Adminbot.Telegram.csproj"}'; fi
+      if [[ "${MOCK_FAIL:-}" == worker-sdk ]]; then packages='{"Identity":"Telegram.Bot"}'; fi ;;
+    src/Adminbot.Telegram/*)
+      if [[ "${MOCK_FAIL:-}" == telegram-outward ]]; then references='{"FullPath":"src/Adminbot.Host/Adminbot.Host.csproj"}'; fi
+      if [[ "${MOCK_FAIL:-}" == telegram-domain ]]; then references='{"FullPath":"src/Adminbot.Domain/Adminbot.Domain.csproj"}'; fi
+      if [[ "${MOCK_FAIL:-}" == telegram-ef ]]; then packages='{"Identity":"Microsoft.EntityFrameworkCore"}'; fi ;;
+  esac
+  if [[ "${MOCK_FAIL:-}" == duplicate && "$2" == src/* ]]; then sources='{"FullPath":"shared.cs"}'; fi
+  printf '{"Properties":{"OutputType":"%s","IsTestProject":"%s","IsPublishable":"false"},"Items":{"Compile":[%s],"ProjectReference":[%s],"PackageReference":[%s],"FrameworkReference":[],"Content":[],"None":[],"EmbeddedResource":[]}}\n' \
+    "$kind" "$test_project" "$sources" "$references" "$packages"
+elif [[ "$step" == discovery ]]; then
   printf 'The following Tests are available:\n'
   [[ "${MOCK_FAIL:-}" == emptytests ]] || printf '    Test.One\n'
 elif [[ "$step" == test ]]; then
+  if [[ "$2" == tests/* && "${MOCK_FAIL:-}" == second-suite ]]; then exit 23; fi
   while [[ "$#" -gt 0 ]]; do
     if [[ "$1" == --results-directory ]]; then results="$2"; break; fi
     shift
@@ -53,18 +94,15 @@ elif [[ "$step" == publish ]]; then
   mkdir -p "$output"
   cp -r "$TEST_ROOT/fixtures/publish/." "$output/"
   [[ "${MOCK_FAIL:-}" != missingexec ]] || rm "$output/Adminbot"
+  [[ "${MOCK_FAIL:-}" != missinglib ]] || rm "$output/Adminbot.Domain.dll"
+  [[ "${MOCK_FAIL:-}" != missingtelegramlib ]] || rm "$output/Adminbot.Telegram.dll"
+  [[ "${MOCK_FAIL:-}" != missinginfra ]] || rm "$output/Adminbot.Infrastructure.dll"
+  [[ "${MOCK_FAIL:-}" != missingpersistence ]] || rm "$output/Adminbot.Persistence.dll"
+  [[ "${MOCK_FAIL:-}" != missingworker ]] || rm "$output/Adminbot.Workers.dll"
+  [[ "${MOCK_FAIL:-}" != missingweb ]] || rm "$output/Adminbot.Web.dll"
+  [[ "${MOCK_FAIL:-}" != extrahost ]] || touch "$output/Second.runtimeconfig.json"
+  [[ "${MOCK_FAIL:-}" != testdep ]] || touch "$output/xunit.core.dll"
 fi
-SH
-cat > "$test_root/mock-bin/systemctl" <<'SH'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >> "$TEST_ROOT/service.log"
-[[ "${MOCK_SERVICE_FAIL:-}" != yes ]]
-SH
-cat > "$test_root/mock-bin/rsync" <<'SH'
-#!/usr/bin/env bash
-printf 'sync\n' >> "$TEST_ROOT/sync.log"
-[[ "${MOCK_SYNC_FAIL:-}" != yes ]] || exit 23
-exec "$REAL_RSYNC" "$@"
 SH
 chmod +x "$test_root/mock-bin/"*
 export PATH="$test_root/mock-bin:$PATH"
@@ -78,6 +116,11 @@ cat > "$test_root/fixtures/publish/Adminbot" <<'SH'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 [[ ! -e /proc/self/fd/9 ]] || exit 31
+if [[ "$1" == --release-info ]]; then
+  [[ "${MOCK_FAIL:-}" != identity ]] || exit 24
+  printf '%s %s %s workflows1-%064d\n' "$TEST_SHA" "${GITHUB_RUN_NUMBER:-1}.${GITHUB_RUN_ATTEMPT:-1}" 1.2.0 0
+  exit 0
+fi
 printf '%s\n' "$*" >> "$TEST_ROOT/migration.log"
 [[ "${MOCK_FAIL:-}" != fresh-migration && "${MOCK_LIVE_FAIL:-}" != yes ]] || exit 24
 if [[ "$#" -gt 1 ]]; then
@@ -86,7 +129,7 @@ if [[ "$#" -gt 1 ]]; then
 fi
 SH
 chmod +x "$test_root/fixtures/publish/Adminbot"
-for file in Adminbot.dll Adminbot.deps.json Adminbot.runtimeconfig.json; do
+for file in Adminbot.dll Adminbot.deps.json Adminbot.runtimeconfig.json Adminbot.Domain.dll Adminbot.Application.dll Adminbot.Telegram.dll Adminbot.Infrastructure.dll Adminbot.Persistence.dll Adminbot.Workers.dll Adminbot.Web.dll; do
   printf 'runtime\n' > "$test_root/fixtures/publish/$file"
 done
 cat > "$test_root/fixtures/complete.trx" <<'XML'
@@ -97,7 +140,8 @@ cat > "$test_root/fixtures/incomplete.trx" <<'XML'
 XML
 
 # Deliberately call under an OR-list, reproducing the Bash errexit suppression behind failed run 37996826248.
-for step in tool restore build discovery test incomplete emptytests user-ef credentials-ef publish missingexec fresh-migration; do
+for step in tool restore build sln omitted msbuild outward domain-sdk telegram-outward telegram-domain telegram-ef duplicate discovery test second-suite incomplete emptytests \
+            infrastructure-host infrastructure-telegram infrastructure-sdk persistence-host persistence-sdk worker-transport worker-sdk web-storage web-sdk user-ef credentials-ef publish missingexec missinglib missingtelegramlib missinginfra missingpersistence missingworker missingweb extrahost testdep fresh-migration identity; do
   : > "$test_root/gate.log"
   export MOCK_FAIL="$step"
   if ( verify_release "$sha" "$test_root/output-$step" "$test_root/source" ) > "$test_root/failure.log" 2>&1; then
@@ -115,6 +159,8 @@ if ( verify_release "$sha" "$test_root/dirty-output" "$test_root/source" ) >/dev
 unset MOCK_DIRTY
 [[ ! -e "$test_root/dirty-output" ]]
 verify_release "$sha" "$test_root/approved" "$test_root/source"
+[[ -s "$test_root/approved/test-results/Adminbot.Tests/Adminbot.Tests.csproj/release.trx" ]]
+[[ -s "$test_root/approved/test-results/tests/Secondary/Secondary.csproj/release.trx" ]]
 archive="$test_root/approved/release.tar.gz"
 checksum="$(cat "$test_root/approved/release.sha256")"
 [[ "$(cat "$test_root/gate.log")" == *credentials-ef* ]]
@@ -152,8 +198,8 @@ for refusal in checksum commit migration; do
   [[ "$refusal" != checksum ]] || rejected_checksum="${checksum:1}${checksum:0:1}"
   [[ "$refusal" != commit ]] || rejected_sha=2222222222222222222222222222222222222222
   if [[ "$refusal" == migration ]]; then export MOCK_LIVE_FAIL=yes; fi
-  if ( install_verified_release "$archive" "$rejected_sha" "$rejected_checksum" "$test_root/refused-$refusal" \
-       "$live_publish" "$EXPECTED_SERVICE_NAME" "$verifier" ) >/dev/null 2>&1; then exit 1; fi
+  if ( prepare_verified_release "$archive" "$rejected_sha" "$rejected_checksum" "$test_root/refused-$refusal" \
+       "$live_publish" "$verifier" ) >/dev/null 2>&1; then exit 1; fi
   unset MOCK_LIVE_FAIL
   [[ ! -e "$test_root/sync.log" && ! -e "$test_root/service.log" ]]
   [[ "$(cat "$live_publish/Adminbot.dll")" == old ]]
@@ -192,8 +238,8 @@ for attack in ('traversal', 'absolute', 'symlink', 'hardlink', 'duplicate', 'tam
     path.with_suffix('.sha256').write_text(hashlib.sha256(path.read_bytes()).hexdigest())
 PY
 for attack in traversal absolute symlink hardlink duplicate tamper data tests configuration token; do
-  if ( install_verified_release "$test_root/$attack.tar.gz" "$sha" "$(cat "$test_root/$attack.tar.sha256")" \
-       "$test_root/extract-$attack" "$live_publish" "$EXPECTED_SERVICE_NAME" "$verifier" ) >/dev/null 2>&1; then
+  if ( prepare_verified_release "$test_root/$attack.tar.gz" "$sha" "$(cat "$test_root/$attack.tar.sha256")" \
+       "$test_root/extract-$attack" "$live_publish" "$verifier" ) >/dev/null 2>&1; then
     printf 'Expected malicious archive refusal: %s\n' "$attack" >&2; exit 1
   fi
   [[ ! -e "$test_root/extract-$attack" && ! -e "$test_root/sync.log" && ! -e "$test_root/service.log" ]]
@@ -211,26 +257,18 @@ for forbidden in Data/users.db Adminbot.Tests.dll configuration.json token.txt; 
   if python3 "$verifier" pack "$candidate" "$sha" "$candidate.tar.gz" >/dev/null 2>&1; then exit 1; fi
 done
 
-# Tutorial loss after publish and a synchronization failure both block service restart.
+# An isolated installation must reject missing tutorials and preserve every old runtime and Data byte.
 cp -r "$test_root/fixtures/publish" "$test_root/missing-tutorial"
 rm -rf "$test_root/missing-tutorial/Assets/tutorials/android_v2rayng"
 if ( assert_tutorial_assets "$test_root/missing-tutorial" ) >/dev/null 2>&1; then exit 1; fi
-export MOCK_SYNC_FAIL=yes
-if install_verified_release "$archive" "$sha" "$checksum" "$test_root/sync-failure" \
-   "$live_publish" "$EXPECTED_SERVICE_NAME" "$verifier" >/dev/null 2>&1; then exit 1; fi
-unset MOCK_SYNC_FAIL
-[[ ! -e "$test_root/service.log" ]]
-install_verified_release "$archive" "$sha" "$checksum" "$test_root/installed" \
-  "$live_publish" "$EXPECTED_SERVICE_NAME" "$verifier"
-[[ "$(cat "$live_publish/Adminbot.dll")" == runtime && ! -e "$live_publish/obsolete.dll" ]]
-[[ "$(cat "$live_publish/Data/users.db")" == live-db ]]
-[[ "$(cat "$live_publish/Data/credentials.db")" == live-credentials ]]
-[[ "$(cat "$live_publish/Data/configuration.json")" == live-config ]]
-[[ "$(cat "$live_publish/Data/Telemetry/live.jsonl")" == live-telemetry ]]
-[[ "$(cat "$live_publish/token.txt")" == live-token ]]
-[[ "$(cat "$live_publish/configuration.json")" == root-config ]]
+prepare_verified_release "$archive" "$sha" "$checksum" "$test_root/installed" "$live_publish" "$verifier"
+[[ "$(cat "$test_root/installed/Adminbot.dll")" == runtime && "$(cat "$live_publish/Adminbot.dll")" == old ]]
+[[ -f "$live_publish/obsolete.dll" && ! -e "$test_root/service.log" ]]
+[[ "$(realpath "$test_root/installed/Data")" == "$live_publish/Data" ]]
+[[ "$(cat "$live_publish/Data/users.db")" == live-db && "$(cat "$live_publish/Data/credentials.db")" == live-credentials ]]
+[[ "$(cat "$live_publish/Data/configuration.json")" == live-config && "$(cat "$live_publish/Data/Telemetry/live.jsonl")" == live-telemetry ]]
+[[ "$(cat "$live_publish/token.txt")" == live-token && "$(cat "$live_publish/configuration.json")" == root-config ]]
 [[ "$(cat "$live_publish/legacy.db")" == root-db && "$(cat "$live_publish/legacy.db-wal")" == wal ]]
-[[ "$(cat "$test_root/service.log")" == "restart $EXPECTED_SERVICE_NAME" ]]
 [[ "$(cat "$test_root/migration.log")" == *"--users-source $live_publish/Data/users.db --credentials-source $live_publish/Data/credentials.db"* ]]
 assert_data_unchanged
-printf 'Copy-only preflight, restart blocking and real Data/config/token/database preservation: PASS\n'
+printf 'Copy-only preflight, separate runtime and Data/config/token/database preservation: PASS\n'

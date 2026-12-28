@@ -97,6 +97,9 @@ public sealed partial class ConcurrencyTests
         var method = typeof(TelegramBotService).GetMethod("TryHandleTrialAccountLoggingCallbackAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
         Assert.True(await (Task<bool>)method.Invoke(service, new object[] { client, callback, CancellationToken.None })!);
     }
+    /// <summary>Checks that an unchanged gateway panel is acknowledged without an alert or customer menu.</summary>
+    /// <returns>A task asserting one edit, one acknowledgement and no setting changes.</returns>
+    /// <remarks>Simulates Telegram's unchanged-message response with an in-memory client.</remarks>
     [Fact]
     public async Task Super_admin_gateway_refresh_message_not_modified_is_noop_and_never_shows_customer_menu()
     {
@@ -114,11 +117,14 @@ public sealed partial class ConcurrencyTests
         Assert.Equal(0, gateway.SetCalls);
         Assert.Single(client.EditAttempts);
         Assert.Single(client.Answers);
-        Assert.NotEqual(true, client.Answers[0].ShowAlert);
+        Assert.False(client.Answers[0].ShowAlert);
         Assert.False(string.IsNullOrWhiteSpace(client.Answers[0].Text));
         Assert.Empty(client.Sends);
     }
 
+    /// <summary>Checks that refreshing gateway status edits the existing admin panel in place.</summary>
+    /// <returns>A task checking non-null formatted text, controls and a single acknowledgement.</returns>
+    /// <remarks>No invoice or gateway setting is changed.</remarks>
     [Fact]
     public async Task Super_admin_gateway_refresh_success_acknowledges_once_without_extra_message()
     {
@@ -133,6 +139,7 @@ public sealed partial class ConcurrencyTests
         Assert.Equal(before, gateway.Snapshot);
         Assert.Equal(0, gateway.SetCalls);
         var edit = Assert.Single(client.EditAttempts);
+        Assert.NotNull(edit.Text);
         Assert.StartsWith("<b>", edit.Text.Replace("⚙️ ", string.Empty));
         Assert.NotNull(edit.ReplyMarkup);
         Assert.Single(client.Answers);
@@ -279,13 +286,21 @@ public sealed partial class ConcurrencyTests
         public int SetCalls { get; private set; }
         public bool IsConfigured(PaymentGateway gateway) => true;
 
+        /// <summary>Simulates the gateway switch with the current production acknowledgement text.</summary>
+        /// <param name="gateway">Global gateway selected in the simulated admin panel.</param>
+        /// <param name="enabled">Requested state of that gateway.</param>
+        /// <param name="expectedRevision">Revision from the synthetic button; stale revisions must not change the snapshot.</param>
+        /// <param name="cancellationToken">Unused because this test double performs no I/O.</param>
+        /// <returns>Current snapshot and a stale or applied acknowledgement, without touching real settings.</returns>
+        /// <remarks>Only the fixture's invocation count and in-memory snapshot can change. No invoice is created.</remarks>
         public Task<PaymentGatewayToggleResult> SetEnabledAsync(
             PaymentGateway gateway, bool enabled, long expectedRevision, CancellationToken cancellationToken = default)
         {
             SetCalls++;
             var current = Snapshot;
             if (expectedRevision != current.Revision)
-                return Task.FromResult(new PaymentGatewayToggleResult(false, current, "Ø§ÛŒÙ† Ù¾Ù†Ù„ Ù‚Ø¯ÛŒÙ…ÛŒ Ø´Ø¯Ù‡ Ø§Ø³ØªØ› ÙˆØ¶Ø¹ÛŒØª Ø¬Ø¯ÛŒØ¯ Ù†Ù…Ø§ÛŒØ´ Ø¯Ø§Ø¯Ù‡ Ø´Ø¯."));
+                return Task.FromResult(new PaymentGatewayToggleResult(false, current,
+                    "این پنل قدیمی شده است؛ وضعیت جدید نمایش داده شد."));
             Snapshot = current with
             {
                 HooshPayEnabled = gateway == PaymentGateway.HooshPay ? enabled : current.HooshPayEnabled,
@@ -295,7 +310,8 @@ public sealed partial class ConcurrencyTests
                 NowPaymentsEnabled = gateway == PaymentGateway.NowPayments ? enabled : current.NowPaymentsEnabled,
                 Revision = current.Revision + 1
             };
-            return Task.FromResult(new PaymentGatewayToggleResult(true, Snapshot, "ÙˆØ¶Ø¹ÛŒØª Ø¯Ø±Ú¯Ø§Ù‡ ØªØºÛŒÛŒØ± Ú©Ø±Ø¯."));
+            return Task.FromResult(new PaymentGatewayToggleResult(true, Snapshot,
+                enabled ? "درگاه روشن شد و تغییر در کانفیگ ذخیره شد." : "درگاه خاموش شد و تغییر در کانفیگ ذخیره شد."));
         }
     }
 
@@ -303,6 +319,8 @@ public sealed partial class ConcurrencyTests
     {
         public List<EditMessageTextRequest> EditAttempts { get; } = new();
         public List<AnswerCallbackQueryRequest> Answers { get; } = new();
+        /// <summary>Optional synchronous hook simulating a switch change before acknowledgement returns.</summary>
+        public Action? OnAnswer { get; init; }
         public List<SendMessageRequest> Sends { get; } = new();
         public List<SendDocumentRequest> Documents { get; } = new();
         public Exception? EditException { get; set; }
@@ -317,7 +335,19 @@ public sealed partial class ConcurrencyTests
         public Task DownloadFile(Telegram.Bot.Types.TGFile file, Stream destination, CancellationToken cancellationToken = default)
             => DownloadFile(file.FilePath!, destination, cancellationToken);
 
+        /// <summary>Satisfies the Telegram download contract without reading a file or contacting the network.</summary>
+        /// <param name="filePath">Unused remote path supplied by the test client.</param>
+        /// <param name="destination">Caller-owned output stream, left unchanged.</param>
+        /// <param name="cancellationToken">Unused SDK token; the stub completes synchronously.</param>
+        /// <returns>An already completed task with no downloaded bytes.</returns>
         public Task DownloadFile(string filePath, Stream destination, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        /// <summary>Captures one Telegram request and simulates its response without an external send.</summary>
+        /// <typeparam name="TResponse">Result type declared by the Telegram request.</typeparam>
+        /// <param name="request">Required synthetic request from the handler under test.</param>
+        /// <param name="cancellationToken">Unused SDK cancellation token; responses are synchronous.</param>
+        /// <returns>A completed task containing the synthetic response for the current bot.</returns>
+        /// <remarks>Runs the optional acknowledgement hook after capture but before returning to the handler.</remarks>
+        /// <exception cref="InvalidOperationException">The test made an unexpected request.</exception>
         public Task<TResponse> SendRequest<TResponse>(IRequest<TResponse> request, CancellationToken cancellationToken = default)
         {
             if (request is EditMessageTextRequest edit)
@@ -330,6 +360,7 @@ public sealed partial class ConcurrencyTests
             if (request is AnswerCallbackQueryRequest answer)
             {
                 Answers.Add(answer);
+                OnAnswer?.Invoke();
                 return Task.FromResult((TResponse)(object)true);
             }
             if (request is SendMessageRequest send)

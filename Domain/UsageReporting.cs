@@ -27,7 +27,7 @@ public sealed class UsageReportDispatch
     /// <summary>Number of global processing claims or tenant durable send-start transitions.</summary>
     public int AttemptCount { get; set; }
 
-    /// <summary>UTC global processing lease expiry; tenant SendStarted rows never use or reclaim this lease.</summary>
+    /// <summary>UTC preparation deadline or earliest retry after explicit flood refusal. Send barriers never expire.</summary>
     public DateTime? LeaseUntilUtc { get; set; }
 
     /// <summary>Last sanitized generation or Telegram delivery error; never contains bot tokens or API secrets.</summary>
@@ -60,10 +60,10 @@ public static class UsageReportDispatchStatuses
     /// <summary>Generation or a definite pre-delivery failure occurred and the report may be retried.</summary>
     public const string Failed = "failed";
 
-    /// <summary>The tenant send boundary is durable; never reclaimed, including after a crash or shutdown.</summary>
+    /// <summary>The global or tenant send boundary is durable; never reclaim it after a crash or shutdown.</summary>
     public const string SendStarted = "send_started";
 
-    /// <summary>Telegram may have accepted the tenant photo; operator reconciliation is required before any resend.</summary>
+    /// <summary>Telegram may have accepted this photo; an operator must review evidence before any resend.</summary>
     public const string DeliveryUncertain = "delivery_uncertain";
 
     /// <summary>Telegram definitively rejected delivery permanently; automatic retries are disabled.</summary>

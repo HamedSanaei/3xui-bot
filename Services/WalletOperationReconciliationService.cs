@@ -1,4 +1,6 @@
+using Adminbot.Application.Wallets;
 using Adminbot.Domain;
+using Adminbot.Services.Orders;
 using Microsoft.EntityFrameworkCore;
 
 /// <summary>Repairs committed wallet audit metadata and exact paid-test refunds after a cross-database crash.</summary>
@@ -14,7 +16,16 @@ public sealed partial class WalletOperationReconciliationService : BackgroundSer
     private readonly WalletLedgerService _ledger;
     private readonly TenantWalletOwnerTopUpMirrorService _ownerTopUpMirror;
     private readonly ILogger<WalletOperationReconciliationService> _logger;
-    private readonly HashSet<string> _reportedPendingReceipts = new(StringComparer.Ordinal);
+    /// <summary>Suppresses repeated operator alerts for unresolved receipt keys without logging a key or exception text.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _reportedPendingReceipts = new(StringComparer.Ordinal);
+
+    /// <summary>Last bounded page position, not proof of reconciliation. Restarting simply scans from the oldest unresolved receipt.</summary>
+    private ScanPosition _after;
+
+    /// <summary>Orders a page consistently when multiple journal operations commit at the same timestamp.</summary>
+    /// <param name="Created">Original UTC commit timestamp, not the projection time.</param>
+    /// <param name="Key">Internal unique operation key used only for ordering, never logged.</param>
+    private sealed record ScanPosition(DateTime Created, string Key);
 
     /// <summary>Creates a recovery worker retaining factories and stateless services only.</summary>
     /// <param name="credentials">Global balance/receipt database factory.</param>
@@ -52,8 +63,13 @@ public sealed partial class WalletOperationReconciliationService : BackgroundSer
     /// <returns>Number of repaired wallet receipts, exact paid-test refunds and completed charge bonuses.</returns>
     /// <remarks>Receipts and refund recovery candidates younger than one minute remain with their active caller. No history is inferred from current balances.
     /// Confirmed website debt transfers first repair their idempotent local credit; no website mutation is retried.
+    /// Payment origin, principal and approval must agree before projection. An absent payment permits only an
+    /// unattributed audit of the committed receipt, never a provider marker, customer message or tenant mirror.
+    /// Stable pages wrap at the tail so unresolved older receipts cannot monopolize the first batch.
     /// Tenant customer receipts reconstruct exact order-linked debit/refund metadata; charge origin comes from persisted
     /// provider rows so a background worker cannot mislabel tenant credit as owned or redirect its notification.
+    /// A tenant provisional principal waits for the original provider's recorded confirmation before mirroring to its owner.
+    /// Sealed owned purchases recover their order-linked ledger and settlement marker without debit or delivery authority.
     /// Owned paid-test receipts rebuild their grant-linked purchase/refund audit without starting panel work.
     /// Rejected or durably proven-absent paid tests receive the exact original debit-linked refund once, independently
     /// of cleared Telegram conversation state. Ambiguous/Applied creations never authorize compensation.
@@ -78,11 +94,26 @@ public sealed partial class WalletOperationReconciliationService : BackgroundSer
         await using (var db = _credentials.CreateDbContext())
         {
             var cutoff = DateTime.UtcNow.AddMinutes(-1);
-            receipts = await db.WalletOperations.AsNoTracking().Where(x => x.ReconciledAtUtc == null && x.CreatedAtUtc <= cutoff &&
-                    !x.OperationKey.StartsWith(WalletChargeCampaignService.BonusOperationPrefix))
-                .OrderBy(x => x.CreatedAtUtc).Take(100).ToListAsync(token);
+            const int pageSize = 100;
+            var remaining = db.WalletOperations.AsNoTracking().Where(x => x.ReconciledAtUtc == null && x.CreatedAtUtc <= cutoff &&
+                !x.OperationKey.StartsWith(WalletChargeCampaignService.BonusOperationPrefix));
+            var after = _after;
+            if (after != null)
+                remaining = remaining.Where(x => x.CreatedAtUtc > after.Created ||
+                    (x.CreatedAtUtc == after.Created && string.Compare(x.OperationKey, after.Key) > 0));
+
+            // A moving queue cannot be paged with Skip: successful rows leave the eligible set.
+            receipts = await remaining.OrderBy(x => x.CreatedAtUtc).ThenBy(x => x.OperationKey)
+                .Take(pageSize + 1).ToListAsync(token);
+            _after = null;
+            if (receipts.Count > pageSize)
+            {
+                receipts.RemoveAt(pageSize);
+                _after = new ScanPosition(receipts[^1].CreatedAtUtc, receipts[^1].OperationKey);
+            }
         }
         var repaired = 0;
+        var purchases = new OwnedPurchaseProjection(_users, _ledger);
         foreach (var receipt in receipts)
         {
             try
@@ -155,28 +186,35 @@ public sealed partial class WalletOperationReconciliationService : BackgroundSer
                         botId: grant.BotId, botType: BotInstanceTypes.Owned,
                         idempotencyKey: receipt.OperationKey, cancellationToken: token);
                 }
-                else
+                else if (receipt.OperationKey.StartsWith("referral-reward:", StringComparison.Ordinal))
                 {
-                    var origin = await ReadChargeOriginAsync(receipt.OperationKey, token);
-                    // A receipt's key links directly to the order/payment or referral event even when notification failed.
+                    var reward = await RecoverRewardAsync(receipt, token);
+                    await _ledger.RecordReferralAsync(reward, token);
+                }
+                else if (!await purchases.TryRecoverAsync(receipt, token))
+                {
+                    var payment = receipt.OperationKey.StartsWith("payment:", StringComparison.Ordinal);
+                    var origin = payment ? await RepairSettlementAsync(receipt, token) : null;
+                    // Even an orphan has a real committed balance change. Preserve a single receipt-only audit
+                    // while withholding every settlement projection until its original invoice is found.
                     await _ledger.RecordAsync(receipt.TelegramUserId, credit ? WalletLedgerDirections.Credit : WalletLedgerDirections.Debit,
                         Math.Abs(receipt.AmountToman), receipt.BeforeBalance, receipt.AfterBalance,
-                        ResolveReason(receipt.OperationKey), provider: origin?.Provider ?? "wallet-reconciliation", referenceType: nameof(WalletOperation),
+                        payment && origin == null ? "wallet_recovery" : ResolveReason(receipt.OperationKey),
+                        provider: origin?.Provider ?? "wallet-reconciliation", referenceType: nameof(WalletOperation),
                         referenceId: receipt.OperationKey, description: "Recovered committed wallet operation",
                         botId: receipt.BotId, botUsername: origin?.Username, botType: origin?.BotType, idempotencyKey: receipt.OperationKey, cancellationToken: token);
-                    await RepairSettlementAsync(receipt, token);
-                    var paymentParts = receipt.OperationKey.Split(':');
-                    if (_ownerTopUpMirror != null &&
-                        credit &&
-                        origin != null &&
-                        string.Equals(origin.BotType, BotInstanceTypes.Tenant, StringComparison.OrdinalIgnoreCase) &&
-                        paymentParts.Length == 4 &&
-                        paymentParts[0] == "payment" &&
-                        int.TryParse(paymentParts[2], out var providerPaymentId))
+                    if (payment && origin == null)
+                        throw new InvalidOperationException("Payment target is missing; settlement remains pending.");
+                    if (_ownerTopUpMirror != null && origin != null &&
+                        string.Equals(origin.BotType, BotInstanceTypes.Tenant, StringComparison.OrdinalIgnoreCase))
                     {
+                        // A provisional customer advance is not provider revenue. Keep the receipt pending
+                        // until the gateway-specific confirmation commits; then the same key can repair a missed mirror.
+                        if (receipt.ApprovalKind == "provisional" && !origin.ConfirmedAfterProvisional)
+                            continue;
                         await _ownerTopUpMirror.EnsureAsync(
                             origin.Provider,
-                            providerPaymentId,
+                            origin.PaymentId,
                             receipt.BotId,
                             origin.Username,
                             origin.BotType,
@@ -192,22 +230,20 @@ public sealed partial class WalletOperationReconciliationService : BackgroundSer
                     return await db.WalletOperations.Where(x => x.OperationKey == receipt.OperationKey && x.ReconciledAtUtc == null)
                         .ExecuteUpdateAsync(set => set.SetProperty(x => x.ReconciledAtUtc, DateTime.UtcNow), ct);
                 }, token);
-                _reportedPendingReceipts.Remove(receipt.OperationKey);
+                _reportedPendingReceipts.TryRemove(receipt.OperationKey, out _);
                 repaired++;
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
             catch (InvalidOperationException ex)
             {
-                if (_reportedPendingReceipts.Add(receipt.OperationKey))
+                if (_reportedPendingReceipts.TryAdd(receipt.OperationKey, 0))
                     _logger.LogError(
-                        "Wallet receipt remains pending. OperationKey={OperationKey} ErrorType={ErrorType} Error={Error}",
-                        receipt.OperationKey, ex.GetType().Name, ex.Message);
+                        "Wallet receipt requires review. ErrorType={ErrorType}", ex.GetType().Name);
             }
             catch (Exception ex)
             {
                 _logger.LogError(
-                    "Wallet receipt remains pending. OperationKey={OperationKey} ErrorType={ErrorType}",
-                    receipt.OperationKey, ex.GetType().Name);
+                    "Wallet projection deferred. ErrorType={ErrorType}", ex.GetType().Name);
             }
         }
         return repaired + recoveredTrialRefunds +
@@ -292,161 +328,194 @@ public sealed partial class WalletOperationReconciliationService : BackgroundSer
     /// <param name="Provider">Stable existing provider key from the wallet receipt.</param>
     /// <param name="Username">Nullable originating bot username saved at invoice creation.</param>
     /// <param name="BotType">Persisted owned/tenant origin; never inferred from a recovery worker's ambient context.</param>
-    private sealed record ChargeOrigin(string Provider, string Username, string BotType, long? OwnerTelegramUserId);
+    /// <param name="OwnerTelegramUserId">Optional global tenant owner eligible for a distinct top-up mirror, not the payer.</param>
+    /// <param name="PaymentId">Original local payment row ID used for idempotent tenant mirroring.</param>
+    /// <param name="ConfirmedAfterProvisional">True only with persisted official confirmation of a previous administrator exception.</param>
+    private sealed record ChargeOrigin(string Provider, string Username, string BotType, long? OwnerTelegramUserId,
+        int PaymentId, bool ConfirmedAfterProvisional = false);
 
-    /// <summary>Reads saved payment origin instead of inferring it from the worker's ambient owned bot.</summary>
-    /// <param name="key">Stable credentials receipt key.</param>
-    /// <param name="token">Cancellation of the detached users.db read.</param>
-    /// <returns>Payment origin for supported central charges, or null for other financial event families.</returns>
-    private async Task<ChargeOrigin> ReadChargeOriginAsync(string key, CancellationToken token)
+    /// <summary>Restores an interrupted referral projection without paying the beneficiary twice.</summary>
+    /// <param name="receipt">Committed global reward receipt with the original signed amount in whole toman.</param>
+    /// <param name="token">Cancellation of this local read and optional short users database transaction.</param>
+    /// <returns>Detached credited or already applied reward carrying its immutable source payment and balances for audit.</returns>
+    /// <exception cref="InvalidOperationException">The beneficiary, amount or receipt does not match a unique reward.</exception>
+    /// <remarks>The original owned bot is recorded on the reward; recovery has no ambient bot. The referral worker completes notification.</remarks>
+    /// <example><code>var credited = await RecoverRewardAsync(receipt, token);</code></example>
+    private async Task<ReferralReward> RecoverRewardAsync(WalletOperation receipt, CancellationToken token)
     {
-        var parts = key.Split(':');
-        if (parts.Length != 4 || parts[0] != "payment" || !int.TryParse(parts[2], out var id)) return null;
-        await using var db = _users.CreateDbContext();
-        return parts[1] switch
+        return await SqliteOperation.RunAsync(async ct =>
         {
-            "hooshpay" => await db.HooshPayPaymentInfos.Where(x => x.Id == id).Select(x => new ChargeOrigin("hooshpay", x.BotUsername, x.WalletOriginBotType, x.TenantOwnerTelegramUserId)).SingleOrDefaultAsync(token),
-            "tetraminator" => await db.TetraminatorPaymentInfos.Where(x => x.Id == id).Select(x => new ChargeOrigin("tetraminator", x.BotUsername, x.WalletOriginBotType, x.TenantOwnerTelegramUserId)).SingleOrDefaultAsync(token),
-            "uniquepay" => await db.UniquePayPaymentInfos.Where(x => x.Id == id).Select(x => new ChargeOrigin("uniquepay", x.BotUsername, x.WalletOriginBotType, x.TenantOwnerTelegramUserId)).SingleOrDefaultAsync(token),
-            "atlaspay" => await db.AtlasPayPaymentInfos.Where(x => x.Id == id).Select(x => new ChargeOrigin("atlaspay", x.BotUsername, x.WalletOriginBotType, x.TenantOwnerTelegramUserId)).SingleOrDefaultAsync(token),
-            "nowpayments" => await db.SwapinoPaymentInfos.Where(x => x.Id == id).Select(x => new ChargeOrigin("nowpayments", x.BotUsername, x.WalletOriginBotType, x.TenantOwnerTelegramUserId)).SingleOrDefaultAsync(token),
-            _ => null
-        };
+            await using var db = _users.CreateDbContext();
+            await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            var reward = await db.ReferralRewards.SingleAsync(x => x.WalletMutationKey == receipt.OperationKey, ct);
+            if (receipt.AmountToman <= 0 || receipt.AmountToman != reward.RewardAmountToman ||
+                receipt.TelegramUserId != reward.BeneficiaryTelegramUserId ||
+                (decimal)receipt.BeforeBalance + receipt.AmountToman != receipt.AfterBalance)
+                throw new InvalidOperationException("Referral receipt conflicts with the original reward.");
+            if (reward.Status != ReferralProcessingStatuses.Applied)
+            {
+                reward.Status = ReferralProcessingStatuses.Credited;
+                reward.BalanceBefore = receipt.BeforeBalance;
+                reward.BalanceAfter = receipt.AfterBalance;
+                reward.LastError = null;
+                reward.UpdatedAtUtc = DateTime.UtcNow;
+                await db.SaveChangesAsync(ct);
+            }
+            await transaction.CommitAsync(ct);
+            return reward;
+        }, token);
     }
 
-    /// <summary>Completes local payment/referral metadata using the receipt without repeating the financial event.</summary>
+    /// <summary>Completes the original payment marker and notice without repeating the financial event.</summary>
     /// <param name="receipt">Detached proof of a committed balance change.</param>
     /// <param name="token">Cancellation of the short users.db transaction.</param>
-    /// <returns>A task completing after all supported local settlement fields commit.</returns>
+    /// <returns>Validated charge origin after commit; null for a missing local payment, allowing only an orphan receipt audit.</returns>
+    /// <exception cref="InvalidOperationException">The receipt, provider row or prior projection conflicts. No financial mutation is attempted.</exception>
     /// <remarks>Tenant order fulfillment and XUI delivery remain with their existing sagas; a wallet receipt alone does not prove delivery.
-    /// A missing or mismatched payment target throws and leaves the receipt pending for operator review.
+    /// Missing and mismatched targets both leave the receipt pending. Neither grants any benefit or sends a notification.
     /// A missing first-credit notice is restored once with the receipt's post-credit balance and purchase/renewal
     /// guidance, or schedules a matching campaign promise using official receipt evidence. It never treats wallet
     /// funding as account activation, promotes a provisional credit, or replaces an existing notice.</remarks>
     /// <example><code>await RepairSettlementAsync(committedReceipt, token);</code></example>
-    private async Task RepairSettlementAsync(WalletOperation receipt, CancellationToken token)
+    private async Task<ChargeOrigin> RepairSettlementAsync(WalletOperation receipt, CancellationToken token)
     {
-        await SqliteOperation.RunAsync(async ct =>
+        var (provider, id) = WalletCreditTarget.Parse(receipt.OperationKey);
+        if (receipt.TelegramUserId <= 0 || receipt.AmountToman <= 0 ||
+            (decimal)receipt.BeforeBalance + receipt.AmountToman != receipt.AfterBalance)
+            throw new InvalidOperationException("Payment journal entry is inconsistent.");
+        return await SqliteOperation.RunAsync(async ct =>
         {
             await using var db = _users.CreateDbContext();
             await using var transaction = await db.Database.BeginTransactionAsync(ct);
-            var parts = receipt.OperationKey.Split(':');
-            if (parts.Length == 4 && parts[0] == "payment" && int.TryParse(parts[2], out var id))
+            ChargeOrigin origin = null;
+            // Validate prior projections inside the same users.db writer boundary as the provider marker and outbox.
+            var audit = await db.WalletLedgerEntries.AsNoTracking().SingleOrDefaultAsync(x => x.IdempotencyKey == receipt.OperationKey, ct);
+            if (audit != null && (audit.TelegramUserId != receipt.TelegramUserId ||
+                audit.Direction != WalletLedgerDirections.Credit || audit.AmountToman != receipt.AmountToman ||
+                audit.BalanceBefore != receipt.BeforeBalance || audit.BalanceAfter != receipt.AfterBalance))
+                throw new InvalidOperationException("Ledger conflicts with committed payment receipt.");
+            string botId = null; long chatId = 0; string botType = BotInstanceTypes.Owned; long? walletOriginTelegramBotId = null;
+            switch (provider)
             {
-                string botId = null; long chatId = 0; string botType = BotInstanceTypes.Owned; long? walletOriginTelegramBotId = null;
-                switch (parts[1])
-                {
-                    case "hooshpay":
-                        var hoosh = await db.HooshPayPaymentInfos.SingleOrDefaultAsync(x => x.Id == id, ct);
-                        if (hoosh == null || hoosh.TelegramUserId != receipt.TelegramUserId || receipt.AmountToman <= 0)
-                            throw new InvalidOperationException("Committed wallet receipt has no matching payment target; operator review is required.");
-                        if (hoosh != null && !hoosh.IsAddedToBalance)
+                case "hooshpay":
+                    var hoosh = await db.HooshPayPaymentInfos.SingleOrDefaultAsync(x => x.Id == id, ct);
+                    if (hoosh == null)
+                        return null;
+                    WalletCreditTargets.From(hoosh).RequireMatch(receipt);
+                    origin = new ChargeOrigin(provider, hoosh.BotUsername, hoosh.WalletOriginBotType, hoosh.TenantOwnerTelegramUserId, id,
+                        hoosh.ProviderConfirmedAfterProvisionalAtUtc.HasValue);
+                    if (!hoosh.IsAddedToBalance)
+                    {
+                        hoosh.IsAddedToBalance = true; hoosh.BalanceBefore = receipt.BeforeBalance; hoosh.BalanceAfter = receipt.AfterBalance;
+                        hoosh.SettledAtUtc ??= receipt.CreatedAtUtc; botId = hoosh.BotId; chatId = hoosh.ChatId; botType = hoosh.WalletOriginBotType; walletOriginTelegramBotId = hoosh.WalletOriginTelegramBotId;
+                        if (receipt.ApprovalKind == "provisional")
                         {
-                            hoosh.IsAddedToBalance = true; hoosh.BalanceBefore = receipt.BeforeBalance; hoosh.BalanceAfter = receipt.AfterBalance;
-                            hoosh.SettledAtUtc ??= receipt.CreatedAtUtc; botId = hoosh.BotId; chatId = hoosh.ChatId; botType = hoosh.WalletOriginBotType; walletOriginTelegramBotId = hoosh.WalletOriginTelegramBotId;
-                            if (receipt.ApprovalKind == "provisional")
-                            {
-                                hoosh.IsProvisionallyApproved = true; hoosh.ProvisionalApprovedAtUtc = receipt.CreatedAtUtc;
-                                hoosh.ProvisionalApprovedByTelegramUserId = receipt.ApprovedByTelegramUserId;
-                            }
+                            hoosh.IsProvisionallyApproved = true; hoosh.ProvisionalApprovedAtUtc = receipt.CreatedAtUtc;
+                            hoosh.ProvisionalApprovedByTelegramUserId = receipt.ApprovedByTelegramUserId;
                         }
-                        break;
-                    case "nowpayments":
-                        var now = await db.SwapinoPaymentInfos.SingleOrDefaultAsync(x => x.Id == id, ct);
-                        if (now == null || now.TelegramUserId != receipt.TelegramUserId || receipt.AmountToman <= 0)
-                            throw new InvalidOperationException("Committed wallet receipt has no matching payment target; operator review is required.");
-                        if (now != null && !now.IsAddedToBalance)
+                    }
+                    break;
+                case "nowpayments":
+                    var now = await db.SwapinoPaymentInfos.SingleOrDefaultAsync(x => x.Id == id, ct);
+                    if (now == null)
+                        return null;
+                    WalletCreditTargets.From(now).RequireMatch(receipt);
+                    origin = new ChargeOrigin(provider, now.BotUsername, now.WalletOriginBotType, now.TenantOwnerTelegramUserId, id);
+                    if (!now.IsAddedToBalance)
+                    {
+                        now.IsAddedToBalance = true; now.BalanceBefore = receipt.BeforeBalance; now.BalanceAfter = receipt.AfterBalance;
+                        now.SettledAtUtc ??= receipt.CreatedAtUtc; botId = now.BotId; chatId = now.ChatId; botType = now.WalletOriginBotType; walletOriginTelegramBotId = now.WalletOriginTelegramBotId;
+                        if (receipt.ApprovalKind == "partial")
                         {
-                            now.IsAddedToBalance = true; now.BalanceBefore = receipt.BeforeBalance; now.BalanceAfter = receipt.AfterBalance;
-                            now.SettledAtUtc ??= receipt.CreatedAtUtc; botId = now.BotId; chatId = now.ChatId; botType = now.WalletOriginBotType; walletOriginTelegramBotId = now.WalletOriginTelegramBotId;
-                            if (receipt.ApprovalKind == "partial")
-                            {
-                                now.AmountToman = receipt.AmountToman; now.ErrorCode = "partial_settlement";
-                                now.ErrorMessage = "Partial crypto credit recovered from its durable wallet receipt.";
-                            }
+                            now.AmountToman = receipt.AmountToman; now.ErrorCode = "partial_settlement";
+                            now.ErrorMessage = "Partial crypto credit recovered from its durable wallet receipt.";
                         }
-                        break;
-                    case "tetraminator":
-                        var tetra = await db.TetraminatorPaymentInfos.SingleOrDefaultAsync(x => x.Id == id, ct);
-                        if (tetra == null || tetra.TelegramUserId != receipt.TelegramUserId || receipt.AmountToman <= 0)
-                            throw new InvalidOperationException("Committed wallet receipt has no matching payment target; operator review is required.");
-                        if (tetra != null && !tetra.IsAddedToBalance)
+                    }
+                    break;
+                case "tetraminator":
+                    var tetra = await db.TetraminatorPaymentInfos.SingleOrDefaultAsync(x => x.Id == id, ct);
+                    if (tetra == null)
+                        return null;
+                    WalletCreditTargets.From(tetra).RequireMatch(receipt);
+                    origin = new ChargeOrigin(provider, tetra.BotUsername, tetra.WalletOriginBotType, tetra.TenantOwnerTelegramUserId, id,
+                        tetra.ProviderConfirmedAfterProvisionalAtUtc.HasValue);
+                    if (!tetra.IsAddedToBalance)
+                    {
+                        tetra.IsAddedToBalance = true; tetra.BalanceBefore = receipt.BeforeBalance; tetra.BalanceAfter = receipt.AfterBalance;
+                        tetra.SettledAtUtc ??= receipt.CreatedAtUtc; botId = tetra.BotId; chatId = tetra.ChatId; botType = tetra.WalletOriginBotType; walletOriginTelegramBotId = tetra.WalletOriginTelegramBotId;
+                        if (receipt.ApprovalKind == "provisional")
                         {
-                            tetra.IsAddedToBalance = true; tetra.BalanceBefore = receipt.BeforeBalance; tetra.BalanceAfter = receipt.AfterBalance;
-                            tetra.SettledAtUtc ??= receipt.CreatedAtUtc; botId = tetra.BotId; chatId = tetra.ChatId; botType = tetra.WalletOriginBotType; walletOriginTelegramBotId = tetra.WalletOriginTelegramBotId;
-                            if (receipt.ApprovalKind == "provisional")
-                            {
-                                tetra.IsProvisionallyApproved = true; tetra.ProvisionalApprovedAtUtc = receipt.CreatedAtUtc;
-                                tetra.ProvisionalApprovedByTelegramUserId = receipt.ApprovedByTelegramUserId;
-                            }
+                            tetra.IsProvisionallyApproved = true; tetra.ProvisionalApprovedAtUtc = receipt.CreatedAtUtc;
+                            tetra.ProvisionalApprovedByTelegramUserId = receipt.ApprovedByTelegramUserId;
                         }
-                        break;
-                    case "uniquepay":
-                        var unique = await db.UniquePayPaymentInfos.SingleOrDefaultAsync(x => x.Id == id, ct);
-                        if (unique == null || unique.TelegramUserId != receipt.TelegramUserId || receipt.AmountToman <= 0)
-                            throw new InvalidOperationException("Committed wallet receipt has no matching payment target; operator review is required.");
-                        if (unique != null && !unique.IsAddedToBalance)
+                    }
+                    break;
+                case "uniquepay":
+                    var unique = await db.UniquePayPaymentInfos.SingleOrDefaultAsync(x => x.Id == id, ct);
+                    if (unique == null)
+                        return null;
+                    WalletCreditTargets.From(unique).RequireMatch(receipt);
+                    origin = new ChargeOrigin(provider, unique.BotUsername, unique.WalletOriginBotType, unique.TenantOwnerTelegramUserId, id,
+                        unique.ProviderConfirmedAfterProvisionalAtUtc.HasValue);
+                    if (!unique.IsAddedToBalance)
+                    {
+                        unique.IsAddedToBalance = true; unique.BalanceBefore = receipt.BeforeBalance; unique.BalanceAfter = receipt.AfterBalance;
+                        unique.SettledAtUtc ??= receipt.CreatedAtUtc; unique.SettlementState = UniquePaySettlementStates.Settled;
+                        unique.SettlementAttemptId = null; unique.SettlementStartedAtUtc = null;
+                        botId = unique.BotId; chatId = unique.ChatId; botType = unique.WalletOriginBotType; walletOriginTelegramBotId = unique.WalletOriginTelegramBotId;
+                        if (receipt.ApprovalKind == "provisional")
                         {
-                            unique.IsAddedToBalance = true; unique.BalanceBefore = receipt.BeforeBalance; unique.BalanceAfter = receipt.AfterBalance;
-                            unique.SettledAtUtc ??= receipt.CreatedAtUtc; unique.SettlementState = UniquePaySettlementStates.Settled;
-                            unique.SettlementAttemptId = null; unique.SettlementStartedAtUtc = null;
-                            botId = unique.BotId; chatId = unique.ChatId; botType = unique.WalletOriginBotType; walletOriginTelegramBotId = unique.WalletOriginTelegramBotId;
-                            if (receipt.ApprovalKind == "provisional")
-                            {
-                                unique.IsProvisionallyApproved = true; unique.ProvisionalApprovedAtUtc = receipt.CreatedAtUtc;
-                                unique.ProvisionalApprovedByTelegramUserId = receipt.ApprovedByTelegramUserId;
-                            }
+                            unique.IsProvisionallyApproved = true; unique.ProvisionalApprovedAtUtc = receipt.CreatedAtUtc;
+                            unique.ProvisionalApprovedByTelegramUserId = receipt.ApprovedByTelegramUserId;
                         }
-                        break;
-                    case "zibal":
-                        var zibal = await db.ZibalPaymentInfos.SingleOrDefaultAsync(x => x.Id == id, ct);
-                        if (zibal == null || zibal.TelegramUserId != receipt.TelegramUserId || receipt.AmountToman <= 0)
-                            throw new InvalidOperationException("Committed wallet receipt has no matching payment target; operator review is required.");
-                        if (zibal != null) zibal.IsAddedToBallance = true;
-                        break;
-                    case "atlaspay":
-                        var atlas = await db.AtlasPayPaymentInfos.SingleOrDefaultAsync(x => x.Id == id, ct);
-                        if (atlas == null || atlas.TelegramUserId != receipt.TelegramUserId || receipt.AmountToman != atlas.BaseAmountToman)
-                            throw new InvalidOperationException("Committed wallet receipt has no matching payment target.");
-                        if (!atlas.IsAddedToBalance)
+                    }
+                    break;
+                case "zibal":
+                    var zibal = await db.ZibalPaymentInfos.SingleOrDefaultAsync(x => x.Id == id, ct);
+                    if (zibal == null)
+                        return null;
+                    WalletCreditTargets.From(zibal).RequireMatch(receipt);
+                    origin = new ChargeOrigin(provider, zibal.BotUsername, BotInstanceTypes.Owned, null, id);
+                    zibal.IsAddedToBallance = true;
+                    break;
+                case "atlaspay":
+                    var atlas = await db.AtlasPayPaymentInfos.SingleOrDefaultAsync(x => x.Id == id, ct);
+                    if (atlas == null)
+                        return null;
+                    WalletCreditTargets.From(atlas).RequireMatch(receipt);
+                    origin = new ChargeOrigin(provider, atlas.BotUsername, atlas.WalletOriginBotType, atlas.TenantOwnerTelegramUserId, id,
+                        atlas.ProviderConfirmedAfterProvisionalAtUtc.HasValue);
+                    if (!atlas.IsAddedToBalance)
+                    {
+                        atlas.IsAddedToBalance = true; atlas.BalanceBefore = receipt.BeforeBalance; atlas.BalanceAfter = receipt.AfterBalance;
+                        atlas.SettledAtUtc ??= receipt.CreatedAtUtc; atlas.SettlementState = AtlasPaySettlementStates.Settled;
+                        atlas.SettlementAttemptId = null; atlas.SettlementStartedAtUtc = null;
+                        botId = atlas.BotId; chatId = atlas.ChatId; botType = atlas.WalletOriginBotType; walletOriginTelegramBotId = atlas.WalletOriginTelegramBotId;
+                        if (receipt.ApprovalKind == "provisional")
                         {
-                            atlas.IsAddedToBalance = true; atlas.BalanceBefore = receipt.BeforeBalance; atlas.BalanceAfter = receipt.AfterBalance;
-                            atlas.SettledAtUtc ??= receipt.CreatedAtUtc; atlas.SettlementState = AtlasPaySettlementStates.Settled;
-                            atlas.SettlementAttemptId = null; atlas.SettlementStartedAtUtc = null;
-                            botId = atlas.BotId; chatId = atlas.ChatId; botType = atlas.WalletOriginBotType; walletOriginTelegramBotId = atlas.WalletOriginTelegramBotId;
-                            if (receipt.ApprovalKind == "provisional")
-                            {
-                                atlas.IsProvisionallyApproved = true;
-                                atlas.ProvisionalApprovedAtUtc = receipt.CreatedAtUtc;
-                                atlas.ProvisionalApprovedByTelegramUserId = receipt.ApprovedByTelegramUserId;
-                            }
+                            atlas.IsProvisionallyApproved = true;
+                            atlas.ProvisionalApprovedAtUtc = receipt.CreatedAtUtc;
+                            atlas.ProvisionalApprovedByTelegramUserId = receipt.ApprovedByTelegramUserId;
                         }
-                        break;
-                }
-                if (botId != null)
-                {
-                    var notification = PaymentSettlementNotification.CreateWalletCredit(parts[1], id, botId,
-                        receipt.TelegramUserId, chatId, receipt.AmountToman,
-                        "اعتبار کیف پول شما افزایش یافت.", receipt.CreatedAtUtc, botType, receipt.AfterBalance,
-                        walletOriginTelegramBotId);
-                    // Recovery uses only committed official receipts, never promotes partial/provisional credits.
-                    var bonusOwnsNotice = botType == BotInstanceTypes.Owned && receipt.ApprovalKind == "official" &&
-                        WalletChargeCampaignService.MarkReady(await WalletChargeCampaignService.FindAsync(db, parts[1], id, ct),
-                            receipt, botId, false);
-                    if (!bonusOwnsNotice && !await db.PaymentSettlementNotifications.AnyAsync(x => x.NotificationKey == notification.NotificationKey, ct))
-                        db.PaymentSettlementNotifications.Add(notification);
-                }
+                    }
+                    break;
             }
-            var reward = await db.ReferralRewards.SingleOrDefaultAsync(x => x.WalletMutationKey == receipt.OperationKey, ct);
-            if (reward != null && reward.Status != ReferralProcessingStatuses.Applied)
+            if (botId != null)
             {
-                reward.Status = ReferralProcessingStatuses.Credited;
-                reward.BalanceBefore = receipt.BeforeBalance; reward.BalanceAfter = receipt.AfterBalance;
-                reward.LastError = null; reward.UpdatedAtUtc = DateTime.UtcNow;
+                var notification = PaymentSettlementNotification.CreateWalletCredit(provider, id, botId,
+                    receipt.TelegramUserId, chatId, receipt.AmountToman,
+                    "اعتبار کیف پول شما افزایش یافت.", receipt.CreatedAtUtc, botType, receipt.AfterBalance,
+                    walletOriginTelegramBotId);
+                // Recovery uses only committed official receipts, never promotes partial/provisional credits.
+                var bonusOwnsNotice = botType == BotInstanceTypes.Owned && receipt.ApprovalKind == "official" &&
+                    WalletChargeCampaignService.MarkReady(await WalletChargeCampaignService.FindAsync(db, provider, id, ct),
+                        receipt, botId, false);
+                if (!bonusOwnsNotice && !await db.PaymentSettlementNotifications.AnyAsync(x => x.NotificationKey == notification.NotificationKey, ct))
+                    db.PaymentSettlementNotifications.Add(notification);
             }
             await db.SaveChangesAsync(ct);
             await transaction.CommitAsync(ct);
-            return true;
+            return origin;
         }, token);
     }
 }

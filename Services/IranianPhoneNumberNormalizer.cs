@@ -1,11 +1,11 @@
-using System.Text;
+using Adminbot.Domain.Access;
 
 /// <summary>
 /// Normalizes Iranian mobile numbers submitted through Telegram contacts without accepting foreign numbers.
 /// </summary>
 /// <remarks>
-/// This helper is shared by automatic owned-bot and tenant contact verification. The separate super-admin manual
-/// verification flow intentionally accepts international and virtual numbers and must not call this helper.
+/// Compatibility wrapper delegating to <see cref="IranianPhoneNumber"/>. The separate super-admin manual verification
+/// flow intentionally accepts international and virtual numbers and must not call this helper.
 /// </remarks>
 public static class IranianPhoneNumberNormalizer
 {
@@ -24,8 +24,8 @@ public static class IranianPhoneNumberNormalizer
     /// <c>0098...</c>; otherwise <c>false</c>.
     /// </returns>
     /// <remarks>
-    /// This method validates format and country only. Callers must separately verify that Telegram's contact
-    /// <c>UserId</c> equals the sender's Telegram user id before persisting the result.
+    /// Delegates normalization to <see cref="IranianPhoneNumber.TryNormalize"/>. Callers must separately verify that
+    /// Telegram's contact <c>UserId</c> equals the sender's Telegram user id before persisting the result.
     /// </remarks>
     /// <example>
     /// <code>
@@ -35,51 +35,6 @@ public static class IranianPhoneNumberNormalizer
     /// }
     /// </code>
     /// </example>
-    public static bool TryNormalize(string phoneNumber, out string normalizedPhoneNumber)
-    {
-        normalizedPhoneNumber = string.Empty;
-        if (string.IsNullOrWhiteSpace(phoneNumber))
-            return false;
-
-        var builder = new StringBuilder(phoneNumber.Length);
-        foreach (var character in phoneNumber.Trim())
-        {
-            if (character == '+' && builder.Length == 0)
-            {
-                builder.Append(character);
-                continue;
-            }
-
-            var numericValue = char.GetNumericValue(character);
-            if (numericValue is >= 0 and <= 9 && Math.Floor(numericValue) == numericValue)
-            {
-                builder.Append((char)('0' + (int)numericValue));
-                continue;
-            }
-
-            if (char.IsWhiteSpace(character) || character is '-' or '‐' or '‑' or '–' or '—' or '(' or ')' or '.' or '/')
-                continue;
-
-            return false;
-        }
-
-        var compact = builder.ToString();
-        string nationalNumber;
-        if (compact.StartsWith("+98", StringComparison.Ordinal))
-            nationalNumber = compact[3..];
-        else if (compact.StartsWith("0098", StringComparison.Ordinal))
-            nationalNumber = compact[4..];
-        else if (compact.StartsWith("98", StringComparison.Ordinal))
-            nationalNumber = compact[2..];
-        else if (compact.StartsWith("0", StringComparison.Ordinal))
-            nationalNumber = compact[1..];
-        else
-            return false;
-
-        if (nationalNumber.Length != 10 || nationalNumber[0] != '9' || !nationalNumber.All(char.IsDigit))
-            return false;
-
-        normalizedPhoneNumber = "+98" + nationalNumber;
-        return true;
-    }
+    public static bool TryNormalize(string phoneNumber, out string normalizedPhoneNumber) =>
+        IranianPhoneNumber.TryNormalize(phoneNumber, out normalizedPhoneNumber);
 }

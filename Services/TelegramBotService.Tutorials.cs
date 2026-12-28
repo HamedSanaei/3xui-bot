@@ -1,19 +1,19 @@
 using Adminbot.Services;
+using Adminbot.Telegram.Guides;
 using Telegram.Bot;
 using Telegram.Bot.Types;
-using Telegram.Bot.Types.ReplyMarkups;
 
 /// <summary>Owned-bot educational navigation using the same built-in installation photo albums as tenant storefronts.</summary>
 public partial class TelegramBotService
 {
     /// <summary>Owned account-management action opening its miscellaneous tutorials submenu, never the home keyboard.</summary>
-    private const string OwnedTutorialsAction = "📚 آموزش‌های متفرقه";
+    private const string OwnedTutorialsAction = ConnectionGuidePresenter.OwnedTutorialsAction;
 
     /// <summary>Installation entry offered only inside miscellaneous tutorials.</summary>
-    private const string OwnedInstallationGuideAction = "💡راهنما نصب";
+    private const string OwnedInstallationGuideAction = ConnectionGuidePresenter.OwnedInstallationGuideAction;
 
     /// <summary>Owned-only closed tutorial callback namespace; the suffix selects a platform or parent navigation.</summary>
-    private const string OwnedTutorialCallbackPrefix = "owned:tutorial:";
+    private const string OwnedTutorialCallbackPrefix = ConnectionGuidePresenter.OwnedTutorialCallbackPrefix;
 
     /// <summary>Consumes owned educational menu actions before any purchase or APN conversation can treat them as input.</summary>
     /// <param name="botClient">Required transport of the owned bot receiving this message.</param>
@@ -31,7 +31,7 @@ public partial class TelegramBotService
             await ConnectionGuideFlow.SendPlatformMenuAsync(botClient, message.Chat.Id, ConnectionGuideFlow.OwnedPrefix, cancellationToken);
         else if (message.Text == OwnedTutorialsAction)
             await SendOwnedMiscellaneousTutorialsAsync(botClient, message.Chat.Id, cancellationToken);
-        else if (message.Text == OwnedInstallationGuideAction || message.Text == "راهنما نصب")
+        else if (message.Text == OwnedInstallationGuideAction || message.Text == ConnectionGuidePresenter.LegacyOwnedInstallationGuideAction)
             await SendOwnedTutorialPlatformMenuAsync(botClient, message.Chat.Id, cancellationToken);
         else
             return false;
@@ -48,13 +48,14 @@ public partial class TelegramBotService
     /// <exception cref="TelegramForegroundDeliveryTimeoutException">The submenu send exceeds its foreground budget; it is not automatically resent.</exception>
     /// <example><code>await SendOwnedMiscellaneousTutorialsAsync(client, message.Chat.Id, token);</code></example>
     private static Task SendOwnedMiscellaneousTutorialsAsync(ITelegramBotClient botClient, ChatId chatId,
-        CancellationToken cancellationToken) => botClient.SendMessage(chatId,
-            "📚 آموزش‌های متفرقه\n\nآموزش موردنظر خود را انتخاب کنید:",
-            replyMarkup: new ReplyKeyboardMarkup(new[]
-            {
-                new KeyboardButton[] { OwnedInstallationGuideAction },
-                new KeyboardButton[] { "⚙️ مدیریت اکانت", "🏠منو" }
-            }) { ResizeKeyboard = true }, cancellationToken: cancellationToken);
+        CancellationToken cancellationToken)
+    {
+        var content = ConnectionGuidePresenter.BuildOwnedMiscellaneousTutorialsMenu();
+        return botClient.SendMessage(chatId, content.Text,
+            parseMode: content.ParseMode,
+            replyMarkup: content.ReplyMarkup,
+            cancellationToken: cancellationToken);
+    }
 
     /// <summary>Opens the shared connection guide with a return action to owned miscellaneous tutorials.</summary>
     /// <param name="botClient">Required transport of the requesting owned bot.</param>
@@ -69,7 +70,7 @@ public partial class TelegramBotService
     private static Task SendOwnedTutorialPlatformMenuAsync(ITelegramBotClient botClient, ChatId chatId,
         CancellationToken cancellationToken) =>
         ConnectionGuideFlow.SendPlatformMenuAsync(botClient, chatId, ConnectionGuideFlow.OwnedPrefix, cancellationToken,
-            InlineKeyboardButton.WithCallbackData("⬅️ آموزش‌های متفرقه", OwnedTutorialCallbackPrefix + "back"));
+            ConnectionGuidePresenter.BuildOwnedTutorialsBackButton());
 
     /// <summary>Acknowledges and serves one owned tutorial platform or parent action without touching conversation state.</summary>
     /// <param name="botClient">Required current owned-bot transport, including its per-update foreground upload budget.</param>
@@ -95,7 +96,7 @@ public partial class TelegramBotService
             if (!await isJoinedToChannel(channels.Select(channel => channel.ChatId), callback.From.Id, cancellationToken))
             {
                 await botClient.SendMessage(chatId,
-                    "برای دیدن راهنمای اتصال، ابتدا با /start عضویت در کانال‌های اجباری را بررسی کنید.",
+                    ConnectionGuidePresenter.MandatoryJoinRequiredMessage,
                     cancellationToken: cancellationToken);
                 return true;
             }
@@ -118,7 +119,7 @@ public partial class TelegramBotService
                 _logger.LogWarning("Owned tutorial assets unavailable. kind={TutorialKind}, dir={RelativeDirectory}, status={AssetStatus}",
                     TenantTutorialKinds.IsSupported(kind) ? kind : "unsupported", assets.RelativeDirectory, assets.Status);
                 await botClient.SendMessage(chatId,
-                    "در حال حاضر فایل‌های آموزش در دسترس نیستند. لطفاً کمی بعد دوباره تلاش کنید.",
+                    ConnectionGuidePresenter.AssetsUnavailableMessage,
                     cancellationToken: cancellationToken);
             }
             else
