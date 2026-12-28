@@ -64,7 +64,7 @@ public class XuiV3PurchaseService
 
     /// <summary>Creates the shared catalog and durable provisioning service.</summary>
     /// <param name="configuration">Required private host root with validated settings and catalog, or a standalone tool's configuration.</param>
-    /// <param name="contextFactory">Optional factory override for isolated tooling; production injects its configured users.db factory.</param>
+    /// <param name="contextFactory">Optional workflow factory. If omitted, use the selected host provider, including PostgreSQL.</param>
     /// <param name="salesAvailability">Optional explicit global policy. Production DI supplies the shared singleton; isolated callers without one receive a real policy initialized from their own configuration flags.</param>
     /// <remarks>Retains catalog configuration and a context factory; no live database context is shared across customer provisioning calls. Pricing/audience resolvers remain independent of sale versus renewal permission so accepted payments can settle.</remarks>
     /// <exception cref="ArgumentNullException">Runtime configuration is missing.</exception>
@@ -78,9 +78,7 @@ public class XuiV3PurchaseService
         SalesAvailability = salesAvailability ?? new ServiceSalesAvailabilityService(_appConfig,
             _runtime?.Source.EditorPath(nameof(AppConfig.NormalSaleEnabled)) ?? Path.GetFullPath("./Data/configuration.json"),
             Microsoft.Extensions.Logging.Abstractions.NullLogger<ServiceSalesAvailabilityService>.Instance);
-        _creationOperations = new(contextFactory ?? new UserDbContextFactory(
-            new Microsoft.EntityFrameworkCore.DbContextOptionsBuilder<UserDbContext>()
-                .UseSqlite(SqliteOperation.ConnectionString(UserDbContext.DatabasePath)).Options));
+        _creationOperations = new(contextFactory ?? new UserDbContextFactory(UserDbContext.RuntimeOptions()));
     }
 
     /// <summary>

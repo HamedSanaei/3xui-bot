@@ -20,15 +20,19 @@
   not gross fees, except for explicit owner recovery which keeps its stricter full-total requirement.
 - Phase 16 [accepted target](docs/decisions/ADR-013-postgresql-single-schema.md): one PostgreSQL schema
   `app`, modular `AdminbotDbContext`, explicit snake_case. Keep `users` and `legacy_user_states` separate;
-  defer financial transaction consolidation and legacy removal. Runtime still uses SQLite.
+  defer financial transaction consolidation and legacy removal. Normal startup still uses SQLite.
   [ERD and review DDL](docs/architecture/postgresql/README.md) cover 55 tables; dotted joins are not FKs.
   Tenant renewals reference the public text order key, not the numeric order ID on gateway rows.
   [PostgreSQL persistence](src/Adminbot.Persistence/PostgreSql/AdminbotDbContext.cs) has independent Npgsql
-  migrations, typed module mappings and exact tick converters. No host registration. Never deploy
+  migrations, typed module mappings and exact tick converters. Never deploy
   the review SQL. [Provider checks](docs/architecture/postgresql/design.md#provider-verification) use
   `scripts/postgresql/check_model.py` on a disposable Linux socket; normal tests are offline.
   [Frozen-copy lab](docs/architecture/postgresql/design.md#frozen-copy-rehearsal): `scripts/postgresql/rehearse_copy.py`
   checks a private three-file snapshot, exact round trips, scoped evidence, writer fencing and restore.
+  [Full host drill](docs/architecture/postgresql/design.md#isolated-host): add `--host` to run the same
+  `Program.RunHostAsync` graph in a separate offline clone. `PostgreSqlHostStorage` fences startup;
+  `PostgreSqlRuntimeModel` projects both existing contexts onto app; `PostgreSqlLogStore` owns audit and
+  backup generations. No live provider toggle. Keep synthetic identities, RLS and loopback-only isolation.
   `PostgreSqlWalletJournal` locks event then wallet and commits both atomically; renewal locks cover UUID and fallback
   email; reminder claims use ordered insert/returning. No historical settlement or general rollback authority.
   The [three-schema handover lab](docs/postgresql-rehearsal.md) is synthetic only.

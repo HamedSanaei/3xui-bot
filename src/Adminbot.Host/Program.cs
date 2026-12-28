@@ -42,7 +42,19 @@ public partial class Program
     /// <exception cref="IOException">The writer lease or a required store cannot be opened; startup is aborted.</exception>
     /// <exception cref="InvalidOperationException">The configured release, service graph or feature settings are unsafe.</exception>
     /// <example><code>./Adminbot --release-info</code></example>
-    internal static async Task<int> Main(string[] args)
+    internal static Task<int> Main(string[] args) => RunHostAsync(args, null, null, null);
+
+    /// <summary>Runs the sole application graph with either the file lease or an explicitly supplied server lease.</summary>
+    /// <param name="args">Host arguments; pass an empty array for normal isolated startup.</param>
+    /// <param name="server">Optional pre-migrated private server binding. Null preserves deployed file storage.</param>
+    /// <param name="configure">Optional isolated transport replacements before graph validation.</param>
+    /// <param name="started">Optional bounded readiness probe after startup; returning or throwing drains the host.</param>
+    /// <returns>Zero on clean shutdown, or the offline command exit code.</returns>
+    /// <remarks>Both paths use the same listeners, controllers, factories and workers. No shadow writes or provider fallback.</remarks>
+    /// <exception cref="InvalidOperationException">Configuration, ownership, schema or service validation failed.</exception>
+    /// <example><code>await RunHostAsync([], storage, configureTransport, verify);</code></example>
+    internal static async Task<int> RunHostAsync(string[] args, PostgreSqlHostStorage server,
+        Action<IServiceCollection> configure, Func<IServiceProvider, Task> started)
     {
         if (await HostCommands.TryRunAsync(args) is int exitCode)
             return exitCode;
@@ -66,13 +78,17 @@ public partial class Program
             return 0;
         }
 
-        ConfigureDatabasePaths(builder.Environment.ContentRootPath, appConfig);
+        if (server == null) ConfigureDatabasePaths(builder.Environment.ContentRootPath, appConfig);
+        else Console.WriteLine("[Database] isolated PostgreSQL: app");
         // Hold both locks before building the graph. Dispose the host first so no old worker
         // can overlap its successor while receivers and accepted updates are still draining.
-        using var writer = HostWriterLease.Acquire(appConfig.UserDatabasePath, appConfig.CredentialsDatabasePath);
+        using var writer = server is null ? HostWriterLease.Acquire(appConfig.UserDatabasePath, appConfig.CredentialsDatabasePath) : null;
+        await using var lease = server is null ? null : await server.AcquireAsync();
+        if (server != null) builder.Services.AddSingleton(server);
         ConfigureWebServer(builder, appConfig);
 
         RegisterApplicationServices(builder.Services, configuration, appConfig, builder.Environment.ContentRootPath);
+        configure?.Invoke(builder.Services);
 
         builder.Host.UseDefaultServiceProvider(options => { options.ValidateScopes = true; options.ValidateOnBuild = true; });
         await using var app = builder.Build();
@@ -85,7 +101,12 @@ public partial class Program
         await PrepareStorageAsync(app.Services, configuration, appConfig);
         app.MapControllers();
         await app.StartAsync();
-        await app.WaitForShutdownAsync();
+        if (started == null) await app.WaitForShutdownAsync();
+        else
+        {
+            try { await started(app.Services); }
+            finally { await app.StopAsync(); }
+        }
         return 0;
     }
 }

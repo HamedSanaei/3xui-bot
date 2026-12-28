@@ -14,11 +14,11 @@ public sealed class UserStateStore : IConversationTransientResetPort
     public UserStateStore(UserDbContextFactory factory) => _factory = factory;
 
     /// <summary>Creates the store used by static legacy transport helpers after startup configures the database path.</summary>
-    /// <returns>A factory-backed store using the configured users.db path and the standard five-second busy timeout.</returns>
+    /// <returns>A factory-backed store using the selected host provider, with no fallback after a connection failure.</returns>
     /// <remarks>Production dependency-injected services should use their injected store. This compatibility entry point
-    /// owns no database context and must be called only after Program sets UserDbContext.DatabasePath.</remarks>
-    public static UserStateStore ForConfiguredDatabase() => new(new UserDbContextFactory(
-        new DbContextOptionsBuilder<UserDbContext>().UseSqlite(SqliteOperation.ConnectionString(UserDbContext.DatabasePath)).Options));
+    /// owns no database context and must be called only after host provider selection.</remarks>
+    /// <example><code>var state = UserStateStore.ForConfiguredDatabase();</code></example>
+    public static UserStateStore ForConfiguredDatabase() => new(new UserDbContextFactory(UserDbContext.RuntimeOptions()));
 
     /// <summary>Loads an owned or tenant bot's conversation as a detached legacy snapshot.</summary>
     /// <param name="userId">Telegram sender id; the owning bot comes from the active execution context.</param>

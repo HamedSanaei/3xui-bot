@@ -4,7 +4,7 @@ using System.Threading;
 using Adminbot.Services.TelegramEndpoints;
 
 /// <summary>
-/// Entity Framework context for <c>users.db</c>.
+/// Workflow context for <c>users.db</c> or its projection onto the shared PostgreSQL schema.
 /// Owned purchase snapshots link accepted terms, creation evidence, settlement and per-item delivery claims.
 /// It stores bot-scoped conversation state, payment metadata, tenant storefront definitions,
 /// tenant orders, tenant ledger rows, durable settlement-notification delivery, global owned-colleague daily trial grants,
@@ -161,17 +161,44 @@ public class UserDbContext : DbContext
     }
 
     /// <summary>
-    /// Configures SQLite when the context was created without externally supplied options.
+    /// Configures the selected engine for older callers without externally supplied options.
     /// </summary>
     /// <param name="optionsBuilder">EF Core options builder for this context instance.</param>
     /// <remarks>Conversation helpers delegate to a factory-backed store using BotId plus TelegramUserId. Independent
-    /// connections share asynchronous writer arbitration, not a shared tracker; WAL reads bypass writer admission.
+    /// SQLite uses file writer arbitration; PostgreSQL uses transaction-scoped workflow admission.
     /// Debt transfer intent is owner-global, retained for audit, and has a filtered unique index allowing only one pending transfer per owner.</remarks>
     protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
     {
         if (!optionsBuilder.IsConfigured)
-            optionsBuilder.UseSqlite(SqliteOperation.ConnectionString(_databasePath));
-        SqliteWriterArbitration.Configure(optionsBuilder);
+            ConfigureDefault(optionsBuilder);
+        if (optionsBuilder.Options.Extensions.Any(x => x.Info.IsDatabaseProvider &&
+            x.GetType().Assembly == typeof(NpgsqlDbContextOptionsBuilderExtensions).Assembly))
+            optionsBuilder.AddInterceptors(Adminbot.Persistence.PostgreSql.PostgreSqlWorkflowAdmission.Instance);
+        else SqliteWriterArbitration.Configure(optionsBuilder);
+    }
+
+    /// <summary>Single host binding for static panel helpers that cannot receive the workflow factory.</summary>
+    internal static volatile Npgsql.NpgsqlDataSource RuntimeSource;
+
+    /// <summary>Selects the same engine for parameterless and factory-created workflow contexts.</summary>
+    /// <param name="builder">Fresh options with no provider selected.</param>
+    /// <remarks>Never fall back to a file after a PostgreSQL connection failure.</remarks>
+    /// <example><code>ConfigureDefault(builder);</code></example>
+    private static void ConfigureDefault(DbContextOptionsBuilder builder)
+    {
+        if (RuntimeSource is { } pg) builder.UseNpgsql(pg);
+        else builder.UseSqlite(SqliteOperation.ConnectionString(_databasePath));
+    }
+
+    /// <summary>Builds options for detached state and legacy creation helpers on the active engine.</summary>
+    /// <returns>Unconnected immutable workflow options; caller owns any resulting context.</returns>
+    /// <remarks>Call after provider selection. Never share a mutable context across bots.</remarks>
+    /// <example><code>var factory = new UserDbContextFactory(UserDbContext.RuntimeOptions());</code></example>
+    internal static DbContextOptions<UserDbContext> RuntimeOptions()
+    {
+        var builder = new DbContextOptionsBuilder<UserDbContext>();
+        ConfigureDefault(builder);
+        return builder.Options;
     }
 
     /// <summary>
@@ -199,6 +226,7 @@ public class UserDbContext : DbContext
     /// Release receipt keys isolate the same sender across bots and order versions for downgrade suppression.
     /// Owned order IDs bind the bot-scoped purchase session to immutable item keys without backfilling historical purchases.
     /// Daily reminder barriers and paged broadcast cursors are additive and start empty; no historical sends are inferred.
+    /// PostgreSQL projects the completed mapping onto app without owning a second migration history.
     /// </remarks>
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -854,12 +882,13 @@ public class UserDbContext : DbContext
             entity.HasIndex(x => x.TelegramUserId);
             entity.HasIndex(x => x.Flow);
         });
+        if (Database.IsNpgsql())
+            Adminbot.Persistence.PostgreSql.PostgreSqlRuntimeModel.Bind(modelBuilder, wallet: false);
     }
 
 
-    /// <summary>Creates a factory-backed compatibility store; it never reuses this context's tracker.</summary>
-    private UserStateStore StateStore => new(new UserDbContextFactory(_operationOptions ??
-        new DbContextOptionsBuilder<UserDbContext>().UseSqlite(SqliteOperation.ConnectionString(_databasePath)).Options));
+    /// <summary>Opens isolated conversation contexts on the selected provider, including legacy callers.</summary>
+    private UserStateStore StateStore => new(new UserDbContextFactory(_operationOptions ?? RuntimeOptions()));
 
     /// <summary>Applies partial state for the active bot and Telegram user through an isolated context.</summary>
     /// <param name="user">Detached state; null fields preserve existing values.</param>

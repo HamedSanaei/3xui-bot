@@ -133,7 +133,7 @@ public sealed class DatabaseCleanupService : BackgroundService
             return await batch(db, ct);
         }, cancel), token);
 
-    /// <summary>Checkpoints without waiting for readers and reclaims a bounded number of already-free incremental-vacuum pages.</summary>
+    /// <summary>Maintains SQLite files only. PostgreSQL vacuum and checkpoint policy belong to the server.</summary>
     /// <param name="token">Host cancellation checked before local maintenance commands.</param>
     /// <returns>A task completing after local maintenance; busy readers remain active and WAL files are never deleted manually.</returns>
     /// <remarks>Does not run full VACUUM, change journal/durability settings, or convert auto_vacuum on a live database.
@@ -141,6 +141,7 @@ public sealed class DatabaseCleanupService : BackgroundService
     private async Task MaintainAsync(CancellationToken token)
     {
         await using var db = _factory.CreateDbContext();
+        if (!db.Database.IsSqlite()) return;
         await db.Database.OpenConnectionAsync(token);
         await using var command = db.Database.GetDbConnection().CreateCommand();
         command.CommandTimeout = 2;

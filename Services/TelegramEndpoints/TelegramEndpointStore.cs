@@ -60,7 +60,7 @@ public interface ITelegramEndpointStateStore
     Task<int> CountPendingAlertsAsync(CancellationToken token);
 }
 
-/// <summary>Short-context SQLite endpoint persistence with CAS state and transactional alert deduplication.</summary>
+/// <summary>Short-context relational endpoint persistence with CAS state and transactional alert deduplication.</summary>
 /// <remarks>Only endpoint tables are written. No network request or financial mutation occurs inside a transaction.</remarks>
 public sealed class TelegramEndpointStore : ITelegramEndpointStateStore
 {
@@ -116,6 +116,7 @@ public sealed class TelegramEndpointStore : ITelegramEndpointStateStore
     }
 
     /// <inheritdoc />
+    /// <remarks>Insert only the exact identity on either provider; never reset an existing route.</remarks>
     public Task<TelegramEndpointState> GetOrCreateAsync(string botId, long identity, CancellationToken token)
     {
         ValidateIdentity(botId, identity);
@@ -156,7 +157,15 @@ public sealed class TelegramEndpointStore : ITelegramEndpointStateStore
             }
             var migrationState = conflict ? TelegramEndpointMigrationState.ManualInterventionRequired : TelegramEndpointMigrationState.Cloud;
             var failureCategory = conflict ? "identity_alias_conflict" : null;
-            await db.Database.ExecuteSqlInterpolatedAsync($"INSERT OR IGNORE INTO TelegramEndpointStates (BotId, TelegramBotId, DesiredEndpoint, EffectiveEndpoint, MigrationState, Generation, Revision, ControlRevision, AutoFailoverEnabled, ConsecutiveFailures, ConsecutiveSuccesses, RecoveryAttempts, LastFailureCategory) VALUES ({botId}, {identity}, {0}, {0}, {(int)migrationState}, {1L}, {0L}, {0L}, {true}, {0}, {0}, {0}, {failureCategory})", ct);
+            if (db.Database.IsNpgsql())
+                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    INSERT INTO app.telegram_endpoint_states (bot_id, telegram_bot_id, migration_state, consecutive_failures,
+                        consecutive_successes, recovery_attempts, last_failure_category)
+                    VALUES ({botId}, {identity}, {(int)migrationState}, 0, 0, 0, {failureCategory})
+                    ON CONFLICT (bot_id, telegram_bot_id) DO NOTHING
+                    """, ct);
+            else
+                await db.Database.ExecuteSqlInterpolatedAsync($"INSERT OR IGNORE INTO TelegramEndpointStates (BotId, TelegramBotId, DesiredEndpoint, EffectiveEndpoint, MigrationState, Generation, Revision, ControlRevision, AutoFailoverEnabled, ConsecutiveFailures, ConsecutiveSuccesses, RecoveryAttempts, LastFailureCategory) VALUES ({botId}, {identity}, {0}, {0}, {(int)migrationState}, {1L}, {0L}, {0L}, {true}, {0}, {0}, {0}, {failureCategory})", ct);
             var created = await db.TelegramEndpointStates.AsNoTracking().SingleAsync(x => x.BotId == botId && x.TelegramBotId == identity, ct);
             await transaction.CommitAsync(ct);
             return created;
@@ -192,7 +201,8 @@ public sealed class TelegramEndpointStore : ITelegramEndpointStateStore
     }
 
     /// <inheritdoc />
-    /// <remarks>Failure, uncertainty, refusal, startup reconciliation and safe-retry history preserve the already-validated closed failure category in Outcome. Successful/requested transitions retain migration-state names even if health metadata still has an older failure; no new persistence boundary or schema is introduced.</remarks>
+    /// <remarks>Failure history preserves the validated failure category. Successful transitions retain state names.
+    /// On both providers the incident receipt and notification commit with the routing revision.</remarks>
     public async Task<bool> TrySaveAsync(TelegramEndpointState state, long expectedRevision, string historyReason = null, string alertCategory = null, CancellationToken token = default)
     {
         ArgumentNullException.ThrowIfNull(state);
@@ -236,9 +246,20 @@ public sealed class TelegramEndpointStore : ITelegramEndpointStateStore
                     ? next.OutageId ?? next.OperationId : next.OperationId ?? next.OutageId;
                 incident ??= $"revision:{next.Revision}";
                 var key = $"{next.BotId}:{next.TelegramBotId}:{incident}:{alertCategory}";
-                var inserted = await db.Database.ExecuteSqlInterpolatedAsync(
+                var inserted = db.Database.IsNpgsql() ? await db.Database.ExecuteSqlInterpolatedAsync(
+                    $"INSERT INTO app.telegram_endpoint_alert_receipts (incident_key) VALUES ({key}) ON CONFLICT DO NOTHING", ct)
+                    : await db.Database.ExecuteSqlInterpolatedAsync(
                     $"INSERT OR IGNORE INTO TelegramEndpointAlertReceipts (IncidentKey) VALUES ({key})", ct);
-                if (inserted == 1)
+                if (inserted == 1 && db.Database.IsNpgsql())
+                    await db.Database.ExecuteSqlInterpolatedAsync($"""
+                        INSERT INTO app.telegram_endpoint_alerts (incident_key, bot_id, telegram_bot_id, category,
+                            migration_state, desired_endpoint, effective_endpoint, generation, created_at_utc_ticks,
+                            status, attempts, next_attempt_at_utc_ticks)
+                        VALUES ({key}, {next.BotId}, {next.TelegramBotId}, {alertCategory}, {(int)next.MigrationState},
+                            {(int)next.DesiredEndpoint}, {(int)next.EffectiveEndpoint}, {next.Generation}, {now.Ticks},
+                            {(int)TelegramEndpointAlertStatus.Pending}, 0, {now.Ticks})
+                        """, ct);
+                else if (inserted == 1)
                     await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO TelegramEndpointAlerts (IncidentKey, BotId, TelegramBotId, Category, MigrationState, DesiredEndpoint, EffectiveEndpoint, Generation, CreatedAtUtc, Status, Attempts, NextAttemptAtUtc) VALUES ({key}, {next.BotId}, {next.TelegramBotId}, {alertCategory}, {(int)next.MigrationState}, {(int)next.DesiredEndpoint}, {(int)next.EffectiveEndpoint}, {next.Generation}, {now}, {(int)TelegramEndpointAlertStatus.Pending}, {0}, {now})", ct);
             }
             await transaction.CommitAsync(ct);

@@ -194,8 +194,8 @@ business constraint because its scan count is zero.
 ## Provider verification
 
 [AdminbotDbContext](../../../src/Adminbot.Persistence/PostgreSql/AdminbotDbContext.cs) is a separate
-Npgsql model. It has **no** host registration, connection setting, startup migration or write retry
-policy. The design factory creates a disconnected model. The only history for this provider is
+Npgsql migration model. The host drill checks it before starting; no startup migration, production
+connection setting or automatic write retry is introduced. The design factory is disconnected. The only history is
 `app."__EFMigrationsHistory"`. Scaffold into `PostgreSql/Migrations` in Persistence; never modify a
 SQLite snapshot to incorporate this model. Roll back failed experiments by discarding the temporary
 cluster, not by applying a destructive downgrade to a populated database.
@@ -282,6 +282,37 @@ private cluster, socket, dump, result files and reverse outputs. Source backups 
    each. Verify exact balances and update counts. SQLite uses WAL/FULL, PostgreSQL checks fsync and
    synchronous commit. Report throughput and p50/p95/p99 per command, not an end-to-end bot SLA. Do
    not use these results to select production pool sizes or an outage budget.
+
+## Isolated host
+
+Append `--host` to the frozen-copy command to branch **after** the baseline export, instead of
+running the return/load drills. Linux must support unprivileged user and network namespaces,
+`unshare`, `/usr/sbin/ip`, and the distribution PostgreSQL binaries. Never run as root. Only the
+disposable clone is writable by the host. The import and reverse comparison still need SQLite;
+the separate host process does not. No production DSN, real application settings or token is used
+to start receivers. The normal executable still selects the file lease and SQLite migrations.
+
+- [Binding](../../../src/Adminbot.Host/Hosting/PostgreSqlHostStorage.cs) takes a database-local session
+  lock, checks the exact ordered migration history and selects one pool before building the normal
+  service graph. Dispose the host before releasing the lease. Legacy static helpers use the same pool.
+  The compatibility views project 53 runtime entities from the migration model; they never own DDL.
+- Legacy workflow transactions take a transaction advisory lock before their first decision. This
+  conservative bridge protects read-before-insert paths (including inbox capacity), not arbitrary
+  reads outside transactions. Wallet events use their own key and row locks. Review contention
+  before replacing this bridge with narrower reservations. There is no automatic mutation replay.
+- [Audit storage](../../../Domain/Logging/PostgreSqlLogStore.cs) handles the two other tables. A payment
+  log and its backup intent commit together. A custom-format dump covers only the captured generation
+  after upload to the fake transport. This is **not** a production backup policy or credential grant.
+- [Host gate](../../../Adminbot.Tests/PostgreSqlHostTests.Runtime.cs) materializes the unfiltered copy,
+  then runs with a restricted role. RLS hides old work and real bot routes. The SDK receives two
+  synthetic private conversations with the same sender and update number. Check readiness, command
+  completion, independent receipts, duplicate wallet operations, log dispatch, shutdown, exclusive
+  restart admission and unchanged historical wallet evidence. No external Telegram, XUI, gateway or
+  live backup calls. Raw test logs, private configuration and archives stay in the disposable directory.
+
+This is not an operational switch. Production still requires role provisioning, a monitored lease-loss
+fence, backup and restore procedures, representative throughput and a verified reverse path for general
+writes. Do not permit a SQLite writer and a PostgreSQL writer on the same live business identities.
 
 ## Verification boundary
 

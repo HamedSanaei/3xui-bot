@@ -7,8 +7,8 @@ using Microsoft.EntityFrameworkCore;
 /// <param name="registry">Required global inventory of configured Telegram bots, never serialized.</param>
 /// <param name="receivers">Current process's sole polling lifecycle owner.</param>
 /// <param name="scheduler">Current durable inbox coordinator.</param>
-/// <param name="users">Factory for short operational reads in shared users.db.</param>
-/// <param name="credentials">Factory for short reads in shared credentials.db; no customer values are returned.</param>
+/// <param name="users">Factory for short workflow readiness reads on the selected provider.</param>
+/// <param name="credentials">Factory for global profile checks; no customer values are returned.</param>
 /// <param name="services">Root provider for checking running hosted workers after startup, not scoped dependencies.</param>
 public sealed class ReleaseReadiness(BotRegistry registry,
     MultiBotHostedService receivers, TelegramUpdateScheduler scheduler, UserDbContextFactory users,
@@ -17,10 +17,18 @@ public sealed class ReleaseReadiness(BotRegistry registry,
     /// <summary>Returns a reproducible identity for offline verification and live activation challenges.</summary>
     /// <returns>Non-secret SHA, build, version and workflow/schema compatibility token, separated by spaces.</returns>
     /// <remarks>Bump the workflow contract when outstanding operations cannot cross a binary rollback.
-    /// Matching EF histories are required for automatic switches. No connection to either live database is opened.</remarks>
+    /// Matching EF histories are required for automatic switches. The isolated server has a distinct contract;
+    /// no live connection is opened to compute either fingerprint.</remarks>
     /// <example><code>Console.WriteLine(ReleaseReadiness.Identity());</code></example>
     internal static string Identity()
     {
+        if (UserDbContext.RuntimeSource != null)
+        {
+            using var server = new Adminbot.Persistence.PostgreSql.PostgreSqlDesignFactory().CreateDbContext([]);
+            var history = string.Join(',', server.Database.GetMigrations());
+            var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(history)));
+            return $"{BuildInfo.Commit} {BuildInfo.Number} {BotVersionFlow.Load().Current.Version} pg1-{hash}";
+        }
         using var userDb = new UserDbContext(new DbContextOptionsBuilder<UserDbContext>()
             .UseSqlite("Data Source=:memory:").Options);
         using var credentialDb = new CredentialsDbContext(new DbContextOptionsBuilder<CredentialsDbContext>()

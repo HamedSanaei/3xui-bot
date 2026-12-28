@@ -28,6 +28,22 @@ public sealed class PostgreSqlWalletJournal(IDbContextFactory<AdminbotDbContext>
         ArgumentNullException.ThrowIfNull(posting);
         posting.Validate();
         await using var db = await contexts.CreateDbContextAsync(token);
+        return await PostValidatedAsync(db, posting, clock, token);
+    }
+
+    /// <summary>Executes the same locked posting for the modular context and the transitional profile view.</summary>
+    /// <param name="db">Fresh caller-owned Npgsql context containing both global profiles and receipts.</param>
+    /// <param name="posting">Validated signed whole-toman event under its immutable business key.</param>
+    /// <param name="clock">UTC source for an original receipt; replays return the stored balances.</param>
+    /// <param name="token">Cancellation of this transaction only; never authorize a new key on timeout.</param>
+    /// <returns>Detached receipt or null for missing funds or profile, without ledger, delivery or external effects.</returns>
+    /// <remarks>Balance and receipt commit together. Ledger projection and notification recovery stay separate.</remarks>
+    /// <exception cref="InvalidOperationException">The existing receipt contradicts the event.</exception>
+    /// <exception cref="OverflowException">The signed balance change would overflow.</exception>
+    /// <example><code>return await PostValidatedAsync(db, posting, clock, token);</code></example>
+    internal static async Task<WalletOperation?> PostValidatedAsync(DbContext db, WalletPosting posting,
+        TimeProvider clock, CancellationToken token)
+    {
         await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, token);
         // Hash collisions only serialize unrelated events. The full business key is still checked below.
         await db.Database.ExecuteSqlInterpolatedAsync(

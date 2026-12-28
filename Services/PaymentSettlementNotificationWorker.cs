@@ -141,13 +141,14 @@ public sealed class PaymentSettlementNotificationWorker : BackgroundService
     /// <summary>
     /// Atomically claims a bounded snapshot of due pending notifications for this worker iteration.
     /// </summary>
-    /// <param name="cancellationToken">Host token for users.db claim operations.</param>
+    /// <param name="cancellationToken">Host token for workflow claim operations.</param>
     /// <returns>
     /// Detached claimed rows owned by unique claim tokens. The collection is empty when no notification is due.
     /// </returns>
     /// <remarks>
     /// Candidate reads may race across processes, but each conditional update requires the row to remain pending and
-    /// due. Therefore only one worker can increment the attempt counter and acquire the two-minute lease.
+    /// due. Only one worker can increment the attempt counter and acquire the two-minute lease.
+    /// Both providers prioritize unscheduled rows before timed retries, with id as a stable tie breaker.
     /// </remarks>
     private async Task<IReadOnlyList<PaymentSettlementNotification>> ClaimDueBatchAsync(
         CancellationToken cancellationToken)
@@ -159,7 +160,7 @@ public sealed class PaymentSettlementNotificationWorker : BackgroundService
             .Where(row => row.Status == PaymentSettlementNotificationStatuses.Pending &&
                           (!row.NextAttemptAtUtc.HasValue || row.NextAttemptAtUtc.Value <= now) &&
                           (!row.LeaseUntilUtc.HasValue || row.LeaseUntilUtc.Value <= now))
-            .OrderBy(row => row.NextAttemptAtUtc)
+            .OrderByDue(context, row => row.NextAttemptAtUtc)
             .ThenBy(row => row.Id)
             .Select(row => row.Id)
             .Take(MaximumBatchSize)

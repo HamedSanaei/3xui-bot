@@ -50,7 +50,8 @@ public partial class Program
     /// EF interceptors measure commands and transactions without SQL values; telemetry adds no database model or migration.
     /// A shared order journal and scoped execution/funding adapters reuse the existing users and credentials stores;
     /// no second receiver, wallet writer or order processor is started.
-    /// Endpoint routing adds separate identity-bound state/history/operator-alert tables only in users.db, shares the
+    /// An explicitly registered server binding selects the same PostgreSQL database for all three stores.
+    /// Endpoint routing adds separate identity-bound state/history/operator-alert tables, shares the
     /// pooled transport and existing lifecycle gate, and hydrates committed routes before hosted work starts.</remarks>
     /// <example><code>RegisterApplicationServices(services, configuration, validatedOptions, contentRootPath);</code></example>
     public static void RegisterApplicationServices(IServiceCollection services, IConfiguration configuration, AppConfig appConfig, string contentRootPath)
@@ -176,6 +177,7 @@ public partial class Program
                     appConfig.UserDatabasePath,
                     appConfig.CredentialsDatabasePath) with
                 {
+                    ServerStorage = sp.GetService<Adminbot.Hosting.PostgreSqlHostStorage>(),
                     BackupBotId = sp.GetRequiredService<BotRegistry>().DefaultBot?.Id,
                     // Both candidates are validated before precedence is applied. The first payment row captures the
                     // persisted fallback destination, so a malformed or zero-sentinel value must never win over a valid
@@ -323,6 +325,8 @@ public partial class Program
         services.AddScoped<UserDbContext>(sp => sp.GetRequiredService<UserDbContextFactory>().CreateDbContext());
         services.AddSingleton(sp =>
         {
+            if (sp.GetService<Adminbot.Hosting.PostgreSqlHostStorage>() is { } server)
+                return new UserDbContextFactory(server.WorkflowOptions);
             var transactions = sp.GetRequiredService<LatencySqliteTransactionInterceptor>();
             var options = new DbContextOptionsBuilder<UserDbContext>()
                 .UseSqlite(BuildSqliteConnectionString(appConfig.UserDatabasePath, readWriteCreate: true))
@@ -336,6 +340,8 @@ public partial class Program
 
         services.AddSingleton(sp =>
         {
+            if (sp.GetService<Adminbot.Hosting.PostgreSqlHostStorage>() is { } server)
+                return new CredentialsDbContextFactory(server.ProfileOptions);
             var transactions = sp.GetRequiredService<LatencySqliteTransactionInterceptor>();
             var options = new DbContextOptionsBuilder<CredentialsDbContext>()
                 .UseSqlite(BuildSqliteConnectionString(appConfig.CredentialsDatabasePath, readWriteCreate: true))

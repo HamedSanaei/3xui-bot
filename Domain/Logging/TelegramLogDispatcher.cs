@@ -97,6 +97,9 @@ namespace Adminbot.Domain.Logging
     /// </remarks>
     internal sealed record TelegramLogDispatcherOptions
     {
+        /// <summary>Server storage owns both the durable audit queue and its backup source. Null selects SQLite.</summary>
+        internal Adminbot.Hosting.PostgreSqlHostStorage ServerStorage { get; init; }
+
         /// <summary>Absolute path of the outbox SQLite database.</summary>
         public string OutboxDatabasePath { get; init; }
 
@@ -233,7 +236,7 @@ namespace Adminbot.Domain.Logging
         private const int AuditPerRound = 1;
         private const int StatsRoundInterval = 64;
 
-        private readonly TelegramLogOutbox _outbox;
+        private readonly ITelegramLogStore _outbox;
         private readonly TelegramLogDispatcherOptions _options;
         private readonly Func<string, ITelegramLogSender> _senderFactory;
         private readonly Channel<TelegramLogItem> _normalQueue = CreateNormalQueue();
@@ -279,7 +282,7 @@ namespace Adminbot.Domain.Logging
                 SingleWriter = false
             });
 
-        /// <summary>Starts the single outbox worker and its periodic recovery scanner.</summary>
+        /// <summary>Starts the single outbox and backup workers using the selected provider for both.</summary>
         /// <param name="senderFactory">Resolves a fresh sender for a bot id at delivery time; never cached here.</param>
         /// <param name="options">Dispatcher configuration; production callers use <see cref="TelegramLogDispatcherOptions.CreateDefault"/>.</param>
         /// <exception cref="ArgumentNullException">When <paramref name="senderFactory"/> or <paramref name="options"/> is null.</exception>
@@ -289,17 +292,18 @@ namespace Adminbot.Domain.Logging
         {
             _senderFactory = senderFactory ?? throw new ArgumentNullException(nameof(senderFactory));
             _options = options ?? throw new ArgumentNullException(nameof(options));
-            if (string.IsNullOrWhiteSpace(_options.OutboxDatabasePath))
+            if (_options.ServerStorage == null && string.IsNullOrWhiteSpace(_options.OutboxDatabasePath))
                 throw new ArgumentException("OutboxDatabasePath is required.", nameof(options));
             if (_options.BackupRecoveryInterval <= TimeSpan.Zero)
                 throw new ArgumentOutOfRangeException(nameof(options), "BackupRecoveryInterval must be positive.");
-            _outbox = new TelegramLogOutbox(_options.OutboxDatabasePath);
+            _outbox = _options.ServerStorage is { } server
+                ? new PostgreSqlLogStore(server.Source) : new TelegramLogOutbox(_options.OutboxDatabasePath);
             _worker = Task.Run(WorkerAsync);
             _backupWorker = Task.Run(RunBackupLoopAsync);
         }
 
         /// <summary>
-        /// Persists a durable Payment/Html record and signals the worker. Blocks the caller only for the SQLite
+        /// Persists a durable Payment/Html record and signals the worker. Blocks the caller only for the audit
         /// commit, which is the durability barrier: this method must complete before the logger operation returns.
         /// </summary>
         /// <param name="item">Delivery snapshot captured in the producer context; must not be null.</param>
@@ -853,8 +857,8 @@ namespace Adminbot.Domain.Logging
         }
 
         /// <summary>
-        /// Creates SQLite-consistent copies and uploads both database documents to the authoritative channel.
-        /// A failure leaves the generation pending; the tracked worker retries the complete pair after backoff.
+        /// Uploads either one consistent PostgreSQL archive or both SQLite documents to the authoritative channel.
+        /// A failure leaves the generation pending; retries never issue another payment or balance mutation.
         /// </summary>
         /// <returns>A task completing only after every configured database document has uploaded successfully.</returns>
         /// <remarks>Each SQLite backup is consistent individually. There is no atomic snapshot across both databases
@@ -863,6 +867,15 @@ namespace Adminbot.Domain.Logging
         {
             var botId = Volatile.Read(ref _backupBotId);
             var channelId = Volatile.Read(ref _backupChannelId);
+            if (_options.ServerStorage is { } server)
+            {
+                await using var archive = await server.OpenBackupAsync(_shutdown.Token);
+                if (!archive.CanRead || !archive.CanSeek || archive.Length == 0)
+                    throw new InvalidDataException("Missing PostgreSQL backup.");
+                archive.Position = 0;
+                await _senderFactory(botId).SendDocument(channelId, "adminbot.dump", archive, _shutdown.Token);
+                return;
+            }
             foreach (var target in BackupTargets())
             {
                 try

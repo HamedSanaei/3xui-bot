@@ -35,12 +35,16 @@ public static class SqliteWriterArbitration
     /// <summary>Process-lifetime filtered subscription observes actual transaction disposal, including rollback.</summary>
     private static readonly DisposalObserver Disposals = new();
 
-    /// <summary>Installs writer and resource-cleanup interception without replacing existing telemetry interceptors.</summary>
+    /// <summary>Installs file-writer arbitration only for SQLite; PostgreSQL uses its own transaction locks.</summary>
     /// <param name="options">The operation-local context options builder; its existing SQLite connection is preserved.</param>
     /// <remarks>Call from OnConfiguring so legacy constructors and factory-created contexts share the same arbitration.</remarks>
     /// <example><code>SqliteWriterArbitration.Configure(optionsBuilder);</code></example>
     public static void Configure(DbContextOptionsBuilder options)
-        => options.AddInterceptors(CommandInterceptor, SaveInterceptor, TransactionInterceptor, CleanupInterceptor);
+    {
+        if (options.Options.Extensions.Any(x => x.Info.IsDatabaseProvider &&
+            x.GetType().Assembly == typeof(SqliteDbContextOptionsBuilderExtensions).Assembly))
+            options.AddInterceptors(CommandInterceptor, SaveInterceptor, TransactionInterceptor, CleanupInterceptor);
+    }
 
     /// <summary>Marks a short inbox persistence operation as foreground work.</summary>
     /// <returns>A scope restoring the previous priority when disposed.</returns>

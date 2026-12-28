@@ -12,7 +12,7 @@ public sealed class ReleaseNoticeStore(UserDbContextFactory factory)
     /// <param name="visible">False records an internal-only release without authorizing a send.</param>
     /// <param name="token">Host cancellation for local reads and the atomic claim.</param>
     /// <returns>True only for the single caller allowed to attempt Telegram delivery now.</returns>
-    /// <remarks>Read first to avoid writer pressure on every visit. SQLite serializes the conditional insert;
+    /// <remarks>Read first to avoid writer pressure on every visit. Both providers use a conditional insert;
     /// a crash leaves uncertain evidence rather than permitting a replay. Receipt uploads also exist outside Flow.</remarks>
     /// <example><code>if (await store.ClaimAsync(botId, sender, release.SortKey, true, token)) await SendAsync();</code></example>
     internal async Task<bool> ClaimAsync(string botId, long sender, string version, bool visible, CancellationToken token)
@@ -24,7 +24,17 @@ public sealed class ReleaseNoticeStore(UserDbContextFactory factory)
 
         // The older host must not announce after rollback, even if its own version has no receipt.
         var initial = visible ? "uncertain" : "silent";
-        var affected = await db.Database.ExecuteSqlInterpolatedAsync($"""
+        var affected = db.Database.IsNpgsql() ? await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO app.release_notice_receipts (bot_id, telegram_user_id, version_key, status)
+            SELECT {botId}, {sender}, {version}, {initial}
+            WHERE NOT EXISTS (SELECT 1 FROM app.release_notice_receipts
+                WHERE bot_id = {botId} AND telegram_user_id = {sender} AND version_key > {version})
+              AND NOT EXISTS (SELECT 1 FROM app.bot_user_states
+                WHERE bot_id = {botId} AND telegram_user_id = {sender}
+                AND (coalesce(flow, '') <> '' OR coalesce(last_step, '') <> '' OR pending_receipt_order_db_id IS NOT NULL))
+            ON CONFLICT(bot_id, telegram_user_id, version_key) DO UPDATE SET status = excluded.status
+            WHERE release_notice_receipts.status = 'rejected'
+            """, token) : await db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO ReleaseNoticeReceipts (BotId, TelegramUserId, VersionKey, Status)
             SELECT {botId}, {sender}, {version}, {initial}
             WHERE NOT EXISTS (SELECT 1 FROM ReleaseNoticeReceipts
