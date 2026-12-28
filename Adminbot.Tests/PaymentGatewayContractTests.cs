@@ -60,6 +60,11 @@ public sealed class PaymentGatewayContractTests
         Assert.Equal(180_000, NowPaymentsRateRules.NormalizeConfiguredFallbackPriceIrt(1_800_000, "rial"));
         Assert.Equal(1_800_000, NowPaymentsRateRules.NormalizeConfiguredFallbackPriceIrt(1_800_000, "irt"));
         Assert.Equal(0, NowPaymentsRateRules.NormalizeConfiguredFallbackPriceIrt(1_800_000, "usd"));
+        Assert.Equal(33_333, NowPaymentsRateRules.PartialCreditToman(100_000, 3, 1, 2, 1));
+        Assert.Equal(25_000, NowPaymentsRateRules.PartialCreditToman(100_000, 0, 1, 4, 1));
+        Assert.Equal(100_000, NowPaymentsRateRules.PartialCreditToman(100_000, 1, decimal.MaxValue, 0, 0));
+        Assert.Equal(0, NowPaymentsRateRules.PartialCreditToman(100_000, 1, 0, 0, 4));
+        Assert.Equal(0, NowPaymentsRateRules.PartialCreditToman(0, 3, 1, 2, 1));
         Assert.Throws<ArgumentOutOfRangeException>(() => NowPaymentsRateRules.ConvertTomanUsingCanonicalIrtPrice(0, 100_000));
     }
 
@@ -297,6 +302,53 @@ public sealed class PaymentGatewayContractTests
         Assert.Empty(await verify.WalletLedgerEntries.ToListAsync());
     }
 
+    /// <summary>A valid signature does not establish the principal, or make a late pending event authoritative.</summary>
+    /// <param name="scenario">Missing or negative toman, conflicting fee or an unpaid event following a paid one.</param>
+    /// <returns>Completes after checking durable status and zero buyer credits on isolated databases.</returns>
+    /// <remarks>Only the posted fields vary. The original order, invoice and buyer stay fixed.</remarks>
+    [Theory]
+    [InlineData("missing-amount")]
+    [InlineData("negative-amount")]
+    [InlineData("negative-fee")]
+    [InlineData("late-pending")]
+    public async Task Signed_hoosh_event_preserves_principal_and_confirmed_state(string scenario)
+    {
+        await using var env = await TestEnvironment.CreateAsync();
+        await env.Credentials.AddEmptyUser(701);
+        var hp = HooshPayPaymentInfo.CreateWalletCharge(701, 100_000, "https://merchant.example/hp", "https://t.me/bot", 701);
+        hp.InvoiceUid = "uid-hp";
+        var late = scenario == "late-pending";
+        if (late)
+        {
+            hp.PaymentStatus = "paid";
+            hp.PaidAtUtc = DateTime.UtcNow;
+        }
+        await using (var db = env.Users.CreateDbContext())
+        {
+            db.Add(hp);
+            await db.SaveChangesAsync();
+        }
+        var body = JsonConvert.SerializeObject(new
+        {
+            invoice = hp.InvoiceUid, order_id = hp.OrderId, status = late ? "pending" : "paid",
+            amount = scenario switch { "missing-amount" => 0, "negative-amount" => -1, _ => 100_000 },
+            fee_mode = "buyer", fee_amount = scenario == "negative-fee" ? -1 : 0
+        });
+        var controller = env.CreateController();
+        AttachBody(controller, body, "X-HooshPay-Signature", SignSortedSha256(body, env.HooshIpnSecret));
+        var result = await controller.ReceiveHooshPay(default);
+        if (late) Assert.IsType<OkObjectResult>(result);
+        else Assert.IsType<ConflictObjectResult>(result);
+        Assert.Equal(0, await env.Credentials.GetAccountBalance(701));
+        await using var verify = env.Users.CreateDbContext();
+        var saved = await verify.HooshPayPaymentInfos.SingleAsync();
+        Assert.Equal(hp.PaymentStatus, saved.PaymentStatus);
+        Assert.Equal(hp.AmountToman, saved.AmountToman);
+        Assert.Equal(hp.PaidAtUtc, saved.PaidAtUtc);
+        Assert.Equal(0, saved.FeeAmountToman);
+        Assert.False(saved.IsAddedToBalance);
+    }
+
     /// <summary>Unmatched signed callbacks are 404, not instructions to settle the newest invoice or create a new payment.</summary>
     /// <returns>Completion after both signed routes, conflicting order aliases and an unpaid inquiry leave no financial effect.</returns>
     /// <remarks>Uses synthetic signed requests and the historical alias. No real merchant or Telegram traffic.</remarks>
@@ -391,6 +443,199 @@ public sealed class PaymentGatewayContractTests
         Assert.Single(await auth.WalletOperations.ToListAsync());
     }
 
+    /// <summary>Out-of-order and unrelated Tetraminator responses cannot revoke or invent successful funding.</summary>
+    /// <remarks>One persisted PayId and one amount in toman must survive all four observations unchanged.</remarks>
+    [Fact]
+    public void Tetraminator_inquiry_matches_before_applying_and_does_not_downgrade_paid_evidence()
+    {
+        var row = new TetraminatorPaymentInfo { PayId = "original", AmountToman = 70_000, PaymentStatus = "pending" };
+        var other = new TetraminatorInquiryResponse { Status = true, PaymentStatus = "paid", Amount = 70_000, PayId = "other" };
+        Assert.False(row.Apply(other).IsVerified);
+        Assert.Equal("pending", row.PaymentStatus);
+        Assert.Null(row.PaidAtUtc);
+        var genuine = new TetraminatorInquiryResponse { Status = true, PaymentStatus = "paid", Amount = 70_000, PayId = "original" };
+        Assert.True(row.Apply(genuine).IsVerified);
+        var paidAt = row.PaidAtUtc;
+        Assert.NotNull(paidAt);
+        genuine.PaymentStatus = "pending";
+        Assert.False(row.Apply(genuine).IsVerified);
+        Assert.False(row.Apply(other).IsVerified);
+        Assert.Equal("paid", row.PaymentStatus);
+        Assert.Equal(paidAt, row.PaidAtUtc);
+        Assert.Equal(4, row.InquiryAttemptCount);
+        Assert.Null(row.ErrorCode);
+    }
+
+    /// <summary>Neither lookup nor Verify may replace the HooshPay invoice that a user or operator asked to check.</summary>
+    /// <param name="fault">One inconsistent response field, or null for a genuine invoice transitioning from pending to paid.</param>
+    /// <returns>A task after verifying HTTP targets, immutable stored terms and the authorization decision.</returns>
+    /// <remarks>A different GET uid must never be used to issue a second request. A stale paid marker is not provider proof.</remarks>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("get")]
+    [InlineData("uid")]
+    [InlineData("price")]
+    [InlineData("fee")]
+    [InlineData("order")]
+    [InlineData("status")]
+    [InlineData("paid")]
+    [InlineData("success")]
+    public async Task Hoosh_manual_check_preserves_original_invoice_and_fee_terms(string? fault)
+    {
+        var calls = 0;
+        using var http = new HttpClient(new DelegateHandler((request, _) =>
+        {
+            var verify = request.Method == HttpMethod.Post;
+            calls++;
+            Assert.EndsWith(verify ? "/invoices/original/verify" : "/invoices/original", request.RequestUri!.AbsolutePath);
+            return Task.FromResult(JsonOk(new { success = !verify || fault != "success", paid = verify && fault != "paid",
+                status = verify && fault != "status" ? "paid" : "pending", data = new
+                {
+                    uid = fault == (verify ? "uid" : "get") ? "other" : "original",
+                    order_id = verify && fault == "order" ? "different" : "local-order",
+                    amount = verify && fault == "price" ? 90_000 : 60_000,
+                    fee_mode = "buyer", fee_percent = 12, fee_amount = verify && fault == "fee" ? 8_000 : 7_200,
+                    payable_amount = 67_200, merchant_credit = 60_000, status = verify ? "paid" : "pending"
+                }
+            }));
+        }));
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["HooshPayApiKey"] = "fixture", ["HooshPayBaseUrl"] = "https://example.invalid"
+        }).Build();
+        var row = new HooshPayPaymentInfo
+        {
+            InvoiceUid = "original", OrderId = "local-order", AmountToman = 60_000, FeeMode = "buyer",
+            FeePercent = 12, FeeAmountToman = 7_200, PayableAmountToman = 67_200, MerchantCreditToman = 60_000,
+            PaymentStatus = "pending"
+        };
+        var proof = await new HooshPay(config, http).CheckIssuedInvoiceAsync(row, default);
+        Assert.Equal(fault == "get" ? 1 : 2, calls);
+        Assert.Equal(fault == null, proof.IsVerified);
+        Assert.Equal("original", row.InvoiceUid);
+        Assert.Equal(60_000, row.AmountToman);
+        Assert.Equal(7_200, row.FeeAmountToman);
+        Assert.Equal(fault == null ? "paid" : "pending", row.PaymentStatus);
+        Assert.Equal(fault == null, row.PaidAtUtc.HasValue);
+    }
+
+    /// <summary>Conflicting provider identity must not replace an ambiguous create or settle a different invoice.</summary>
+    /// <param name="saved">Provider reference known before inquiry, or null after a lost create response.</param>
+    /// <param name="echo">Optional merchant hash returned by the synthetic provider.</param>
+    /// <param name="rootRef">Provider reference in the response envelope, not a local payment id.</param>
+    /// <param name="nested">Provider id associated with the actual invoice amount.</param>
+    /// <param name="expired">True for a contradictory expired response, false for a paid response.</param>
+    /// <param name="reason">Expected safe correlation failure; no personal or financial identifiers.</param>
+    /// <returns>Completes after both databases prove zero credit, ledger and notification writes.</returns>
+    /// <remarks>The invoice terms match exactly: checking only amount or trusting a root reference would settle it.</remarks>
+    [Theory]
+    [InlineData("p1", "h1", "p1", "p2", false, "provider_ref_id_mismatch")]
+    [InlineData(null, "h1", "p1", "p2", false, "provider_ref_id_mismatch")]
+    [InlineData(null, "other", "p1", "p1", true, "provider_hash_id_mismatch")]
+    [InlineData(null, "other", "p1", "p1", false, "provider_hash_id_mismatch")]
+    public async Task UniquePay_invalid_identity_cannot_bind_or_settle_an_invoice(
+        string? saved, string echo, string rootRef, string nested, bool expired, string reason)
+    {
+        await using var env = await TestEnvironment.CreateAsync();
+        await env.Credentials.AddEmptyUser(603);
+        var payment = UniquePayPaymentInfo.CreateWalletCharge(603, 603, 100_000, 12m);
+        payment.HashId = "h1";
+        payment.BotId = "main";
+        payment.RefId = saved;
+        payment.CreationState = saved is null ? UniquePayCreationStates.Ambiguous : UniquePayCreationStates.Created;
+        await using (var db = env.Users.CreateDbContext())
+        {
+            db.UniquePayPaymentInfos.Add(payment);
+            await db.SaveChangesAsync();
+        }
+        var config = new ConfigurationBuilder().AddConfiguration(env.Config).AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["UniquePayBusinessToken"] = "synthetic-only", ["UniquePayBaseUrl"] = "https://unique.example",
+            ["UniquePayInquiryRetryCount"] = "0"
+        }).Build();
+        using var http = new HttpClient(new DelegateHandler((request, _) =>
+        {
+            Assert.EndsWith("/api/check-invoice", request.RequestUri!.AbsolutePath);
+            return Task.FromResult(JsonOk(new
+            {
+                status = true, code = 200, hashId = echo, refId = rootRef,
+                invoice = new { id = nested, amount = 100_000, fee = 12_000, payableAmount = 112_500,
+                    uniqueAmount = 500, currency = "IRT", feePayer = "user", isPaid = !expired, isExpired = expired }
+            }));
+        }));
+        await using var provider = new ServiceCollection().AddSingleton(env.UniqueSettlement).BuildServiceProvider();
+        using var inquiry = new UniquePayReconciliationHostedService(config, env.Users, new UniquePay(config, http),
+            provider.GetRequiredService<IServiceScopeFactory>(), NullLogger<UniquePayReconciliationHostedService>.Instance);
+        await inquiry.ReconcileProviderTriggerAsync(payment.Id, "callback");
+        Assert.Equal(0, await env.Credentials.GetAccountBalance(603));
+        await using var users = env.Users.CreateDbContext();
+        var result = await users.UniquePayPaymentInfos.SingleAsync();
+        Assert.Equal(reason, result.ErrorCode);
+        Assert.Equal(saved, result.RefId);
+        Assert.Equal(payment.CreationState, result.CreationState);
+        Assert.Null(result.ProviderAmountToman);
+        Assert.Null(result.PaidAtUtc);
+        Assert.False(result.IsAddedToBalance);
+        Assert.Equal(1, result.InquiryAttemptCount);
+        Assert.Empty(await users.WalletLedgerEntries.ToListAsync());
+        Assert.Empty(await users.PaymentSettlementNotifications.ToListAsync());
+        await using var auth = env.CredentialsFactory.CreateDbContext();
+        Assert.Empty(await auth.WalletOperations.ToListAsync());
+    }
+
+    /// <summary>UniquePay may omit an id, but a container, decimal or boolean cannot become a provider key.</summary>
+    /// <param name="value">Malformed JSON value in either provider reference field.</param>
+    /// <param name="nested">True to corrupt invoice.id instead of the top-level refId.</param>
+    /// <returns>A task after a single isolated provider request is rejected as malformed.</returns>
+    /// <remarks>Do not silently prefer the other, apparently matching reference.</remarks>
+    [Theory]
+    [InlineData("{}", false)]
+    [InlineData("[]", true)]
+    [InlineData("2.5", false)]
+    [InlineData("true", true)]
+    public async Task UniquePay_non_scalar_or_non_integral_invoice_ids_are_malformed(string value, bool nested)
+    {
+        var id = JToken.Parse(value);
+        var body = new JObject
+        {
+            ["status"] = true, ["code"] = 200, ["hashId"] = "h1",
+            ["refId"] = nested ? new JValue("p1") : id,
+            ["invoice"] = new JObject { ["id"] = nested ? id : new JValue("p1") }
+        };
+        using var http = new HttpClient(new DelegateHandler((_, _) => Task.FromResult(JsonOk(body))));
+        var gateway = new UniquePayGatewayClient(new("fixture", "https://example.invalid", 10, 0), http);
+        await Assert.ThrowsAsync<UniquePayApiException>(() => gateway.CheckInvoiceAsync("h1"));
+    }
+
+    /// <summary>Only a matching merchant hash or an already-bound provider id can correlate a paid detail.</summary>
+    /// <param name="saved">Original local provider reference, absent after an ambiguous create.</param>
+    /// <param name="echo">Optional merchant hash supplied in the inquiry response.</param>
+    /// <param name="expected">Whether at least one independent correlation key exists.</param>
+    /// <remarks>Invoice identity is numeric here to cover both provider reference encodings.</remarks>
+    [Theory]
+    [InlineData("701", null, true)]
+    [InlineData(null, "h1", true)]
+    [InlineData(null, null, false)]
+    public void UniquePay_requires_an_independent_reference(string? saved, string? echo, bool expected)
+    {
+        var payment = UniquePayPaymentInfo.CreateWalletCharge(10, 10, 100_000, 12m);
+        payment.HashId = "h1";
+        payment.RefId = saved;
+        var response = new UniquePayCheckInvoiceResponse
+        {
+            Status = true, Code = 200, HashId = echo,
+            Invoice = new UniquePayInvoiceData
+            {
+                IdValue = new JValue(701), FeePayer = "buyer", Currency = "IRT", Amount = 112_000, Fee = 12_000, IsPaid = true
+            }
+        };
+        var observation = payment.Apply(response, DateTime.UtcNow.AddMinutes(1));
+        Assert.Equal(expected, observation.Verified);
+        Assert.Equal(expected ? "701" : null, payment.RefId);
+        Assert.Equal(expected, payment.PaidAtUtc.HasValue);
+        Assert.Equal(!expected, payment.NextInquiryAtUtc.HasValue);
+    }
+
     /// <summary>Races webhook, inquiry, and admin settlement concurrently across all five gateways and asserts exactly one credit per invoice.</summary>
     /// <returns>Completes after the isolated stores show five distinct receipts, ledger entries and intents.</returns>
     /// <remarks>Different triggers for one payment must converge on the same receipt before delivery is scheduled.</remarks>
@@ -419,6 +664,13 @@ public sealed class PaymentGatewayContractTests
 
         var np = SwapinoPaymentInfo.CreateCryptoCharge(601, 100_000, "https://merchant.example/np", 601, "usdtbsc");
         np.OrderId = "np-race"; np.InvoiceId = "inv-np-race"; np.BaseAmount = 1.0m; np.BotId = "main";
+        // The user previously confirmed a real half payment. A full notification can supersede it
+        // before the partial handler obtains the gate; the losing path may not issue a second credit.
+        np.SetNowPaymentsData(new NowPaymentsPaymentRecordData
+        {
+            OrderId = np.OrderId, PaymentId = "pay-np-race", InvoiceId = np.InvoiceId, PaymentStatus = "partially_paid",
+            PriceAmount = 1m, PriceCurrency = "usdtbsc", PayAmount = 1m, ActuallyPaid = 0.5m
+        });
 
         await using (var db = env.Users.CreateDbContext())
         {
@@ -609,7 +861,181 @@ public sealed class PaymentGatewayContractTests
             "ord-1", "inv-1", "pay-1", 2.5m, "usdtbsc", "finished", 2.5m, 2.0m, requireFullCryptoTransfer: true).ErrorCode);
     }
 
+    /// <summary>Checks that a buyer's partial offer still equals the latest verified transfer under the invoice lease.</summary>
+    /// <param name="status">Current provider status after a possible concurrent webhook.</param>
+    /// <param name="offered">Toman quoted to the buyer before the concurrent check.</param>
+    /// <param name="accepted">Only the matching half of the original 100,000 toman wallet invoice can settle.</param>
+    /// <returns>Completes after checking the isolated wallet, durable journal and notification count.</returns>
+    /// <remarks>A stale partial request must not beat a full or cancelled observation to the ledger.
+    /// Conversely, full confirmation after accepted partial credit must not erase its referral exclusion.</remarks>
+    [Theory]
+    [InlineData("waiting", 50_000, false)]
+    [InlineData("finished", 50_000, false)]
+    [InlineData("partially_paid", 70_000, false)]
+    [InlineData("partially_paid", 50_000, true)]
+    public async Task Crypto_partial_offer_is_checked_against_the_persisted_verification(
+        string status, long offered, bool accepted)
+    {
+        await using var env = await TestEnvironment.CreateAsync();
+        await env.Credentials.AddEmptyUser(701);
+        var np = SwapinoPaymentInfo.CreateCryptoCharge(701, 100_000, "https://merchant.example/np", 701);
+        np.SetNowPaymentsData(new NowPaymentsPaymentRecordData
+        {
+            OrderId = np.OrderId, PaymentId = "p1", InvoiceId = "i1", PaymentStatus = status,
+            PriceAmount = 1m, PriceCurrency = "usdtbsc", PayAmount = 1.12m, ActuallyPaid = 0.56m
+        });
+        await using (var db = env.Users.CreateDbContext())
+        {
+            db.Add(np);
+            await db.SaveChangesAsync();
+        }
+
+        var result = await env.NowSettlement.ApplyPartialPaymentAsync(np, offered, "customer-partial");
+        Assert.Equal(accepted, result.Status == NowPaymentsSettlementStatus.Applied);
+        if (accepted)
+        {
+            Assert.Equal(NowPaymentsSettlementStatus.AlreadyAdded,
+                (await env.NowSettlement.ApplyPartialPaymentAsync(np, offered, "customer-partial")).Status);
+            var body = JsonConvert.SerializeObject(new
+            {
+                payment_id = "p1", invoice_id = "i1", order_id = np.OrderId,
+                payment_status = "finished", price_amount = 1m, price_currency = "usdtbsc",
+                pay_amount = 1.12m, actually_paid = 1.12m
+            });
+            var controller = env.CreateController();
+            AttachBody(controller, body, "x-nowpayments-sig", SignSortedSha512(body, env.NowIpnSecret));
+            Assert.IsType<OkObjectResult>(await controller.Receive(default));
+        }
+        Assert.Equal(accepted ? 50_000 : 0, await env.Credentials.GetAccountBalance(701));
+        await using var verify = env.Users.CreateDbContext();
+        Assert.Equal(accepted ? 1 : 0, await verify.WalletLedgerEntries.CountAsync());
+        Assert.Equal(accepted ? 1 : 0, await verify.PaymentSettlementNotifications.CountAsync());
+        if (accepted)
+        {
+            var receipt = await verify.SwapinoPaymentInfos.SingleAsync();
+            Assert.Equal("partial_settlement", receipt.ErrorCode);
+            Assert.Equal(50_000, receipt.AmountToman);
+            Assert.Equal("finished", receipt.PaymentStatus);
+        }
+    }
+
+    /// <summary>Only the original buyer and originating bot may check a wallet invoice, never a sale.</summary>
+    /// <remarks>Both stores receive the same synthetic Telegram user. Neither can act on the other's callback.</remarks>
+    [Fact]
+    public void Wallet_status_buttons_are_bound_to_the_actor_and_store_not_just_the_payment_id()
+    {
+        var context = new BotContextAccessor();
+        const string wallet = TenantBotPaymentPurposes.WalletCharge;
+        using var owner = context.Push(new BotRuntimeContext { Config = new() { Id = "first", Type = BotInstanceTypes.Owned } });
+        Assert.True(TelegramBotService.OwnsWalletInvoice(701, 701, "first", wallet, null));
+        Assert.False(TelegramBotService.OwnsWalletInvoice(701, 702, "first", wallet, null));
+        Assert.False(TelegramBotService.OwnsWalletInvoice(701, 701, "first", wallet, 20));
+        Assert.False(TelegramBotService.OwnsWalletInvoice(701, 701, "first", TenantBotPaymentPurposes.TenantOrder, null));
+        using var tenant = context.Push(new BotRuntimeContext { Config = new() { Id = "second", Type = BotInstanceTypes.Tenant } });
+        Assert.False(TelegramBotService.OwnsWalletInvoice(701, 701, "first", wallet, null));
+        Assert.False(TelegramBotService.OwnsWalletInvoice(701, 701, null, wallet, null));
+        Assert.True(TelegramBotService.OwnsWalletInvoice(701, 701, "second", wallet, null));
+    }
+
+    /// <summary>Both wallet and direct checks compare the original quote and identifiers before importing status.</summary>
+    /// <param name="direct">True for a tenant sale, which also requires the entire quoted crypto transfer.</param>
+    /// <remarks>A known payment id does not permit replacement of an invoice, currency, price or order.</remarks>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Now_inquiry_does_not_import_another_invoice_or_unproven_quote(bool direct)
+    {
+        var payment = SwapinoPaymentInfo.CreateCryptoCharge(701, 100_000, "https://merchant.example/callback");
+        if (direct) payment.PaymentPurpose = TenantBotPaymentPurposes.TenantOrder;
+        payment.InvoiceId = "i1";
+        payment.PaymentId = "p1";
+        payment.BaseAmount = 2.50m;
+        var data = payment.GetNowPaymentsData();
+        var response = new NowPaymentsPaymentStatusResult
+        {
+            payment_id = "p1", order_id = payment.OrderId, invoice_id = "i1", price_currency = "usdtbsc",
+            price_amount = 2.50m, pay_amount = 2.25m, actually_paid = 2.25m, payment_status = "finished"
+        };
+        Assert.True(payment.VerifyInquiry(data, response).IsVerified);
+        response.payment_id = "p2";
+        Assert.Equal("provider_payment_id_mismatch", payment.VerifyInquiry(data, response).ErrorCode);
+        response.payment_id = "p1";
+        response.order_id = "other";
+        Assert.Equal("provider_order_id_mismatch", payment.VerifyInquiry(data, response).ErrorCode);
+        response.order_id = payment.OrderId;
+        response.price_currency = "trx";
+        Assert.Equal("provider_currency_mismatch", payment.VerifyInquiry(data, response).ErrorCode);
+        response.price_currency = "usdtbsc";
+        response.price_amount = 2.51m;
+        Assert.Equal("provider_amount_mismatch", payment.VerifyInquiry(data, response).ErrorCode);
+        response.price_amount = 2.50m;
+        response.payment_status = "waiting";
+        Assert.Equal("provider_not_paid", payment.VerifyInquiry(data, response).ErrorCode);
+        response.payment_status = "finished";
+        if (direct)
+        {
+            response.actually_paid = 2.24m;
+            Assert.Equal("provider_transfer_incomplete", payment.VerifyInquiry(data, response).ErrorCode);
+        }
+        data.InvoiceId = "i2";
+        Assert.Equal("stored_invoice_mismatch", payment.VerifyInquiry(data, response).ErrorCode);
+        Assert.Equal("i1", payment.InvoiceId);
+        Assert.Null(payment.PaidAtUtc);
+    }
+
+    /// <summary>Signed tenant notifications must prove the same complete sale as an interactive status read.</summary>
+    /// <param name="scenario">Missing evidence, a short transfer, or a delayed pending update for a verified invoice.</param>
+    /// <returns>Completes after checking the persisted payment and proving there was no delivery or buyer credit.</returns>
+    /// <remarks>Authentication alone does not establish payment or permit a late callback to undo a receipt.</remarks>
+    [Theory]
+    [InlineData("short")]
+    [InlineData("missing-price")]
+    [InlineData("missing-invoice")]
+    [InlineData("missing-payment")]
+    [InlineData("late-pending")]
+    public async Task Now_signed_tenant_events_cannot_bypass_verification_or_downgrade_a_paid_invoice(string scenario)
+    {
+        await using var env = await TestEnvironment.CreateAsync();
+        await env.Credentials.AddEmptyUser(701);
+        var np = SwapinoPaymentInfo.CreateCryptoCharge(701, 100_000, "https://merchant.example/np");
+        np.InvoiceId = "i1";
+        np.BaseAmount = 1m;
+        np.PaymentPurpose = TenantBotPaymentPurposes.TenantOrder;
+        np.TenantBotOrderId = 42;
+        var late = scenario == "late-pending";
+        np.PaymentStatus = late ? "finished" : "waiting";
+        if (late)
+        {
+            np.PaymentId = "p1";
+            np.PaidAtUtc = DateTime.UtcNow;
+        }
+        await using (var db = env.Users.CreateDbContext())
+        {
+            db.Add(np);
+            await db.SaveChangesAsync();
+        }
+        var body = JsonConvert.SerializeObject(new
+        {
+            payment_id = scenario == "missing-payment" ? null : "p1",
+            invoice_id = scenario == "missing-invoice" ? null : "i1", order_id = np.OrderId,
+            payment_status = late ? "waiting" : "finished", price_amount = scenario == "missing-price" ? 0m : 1m,
+            price_currency = "usdtbsc", pay_amount = 1m, actually_paid = scenario == "short" ? 0.99m : 1m
+        });
+        var controller = env.CreateController();
+        AttachBody(controller, body, "x-nowpayments-sig", SignSortedSha512(body, env.NowIpnSecret));
+        await controller.Receive(default);
+        Assert.Empty(env.Fulfiller.Calls);
+        Assert.Equal(0, await env.Credentials.GetAccountBalance(701));
+        await using var verify = env.Users.CreateDbContext();
+        var saved = await verify.SwapinoPaymentInfos.SingleAsync();
+        Assert.Equal(np.PaymentStatus, saved.PaymentStatus);
+        Assert.Equal(np.PaymentId, saved.PaymentId);
+        Assert.Equal(np.PaidAtUtc, saved.PaidAtUtc);
+    }
+
     /// <summary>Proves direct tenant orders can never settle into wallet charges (official, provisional, or partial) and route only to the tenant fulfiller.</summary>
+    /// <returns>Completes after checking official callbacks, rejected credit paths and empty customer ledgers.</returns>
+    /// <remarks>Uses only synthetic signed events and a recording tenant fulfiller.</remarks>
     [Fact]
     public async Task Direct_tenant_order_payments_never_convert_to_wallet_charges_across_all_five_gateways()
     {

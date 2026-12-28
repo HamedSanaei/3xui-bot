@@ -271,47 +271,63 @@ public sealed class UniquePayPaymentInfo
         UpdatedAtUtc = now;
     }
 
-    /// <summary>
-    /// Records one authoritative inquiry observation and schedules the next pending scan.
-    /// </summary>
-    /// <param name="response">UniquePay check response, which may represent pending or paid state.</param>
-    /// <param name="nextInquiryAtUtc">
-    /// Optional UTC time for the next bounded recovery inquiry. Pass <c>null</c> after the configured automatic-attempt
-    /// limit; callback, browser-return, and explicit customer/admin checks can still inspect the invoice.
-    /// </param>
+    /// <summary>Validates one hash-addressed check against the pre-inquiry row before accepting any invoice fields.</summary>
+    /// <param name="response">UniquePay read-only check response, possibly missing an invoice. Never log the body.</param>
+    /// <param name="nextInquiryAtUtc">UTC schedule for pending evidence, or null after the bounded attempt limit.</param>
+    /// <returns>
+    /// Verified permits idempotent settlement only for this payment. ErrorCode is a safe rejection or pending code,
+    /// null on payment. TerminalStatus is set only for a matched, definitively unpaid invoice.
+    /// </returns>
     /// <remarks>
-    /// This method records provider observations only. It never credits a wallet or fulfills a tenant order; callers
-    /// must run <see cref="UniquePayPaymentVerifier"/> and the appropriate idempotent settlement service afterward.
+    /// Shared by owned and tenant checks. Save the tracked row after the check; this operation never credits a wallet,
+    /// marks an order paid, dispatches a mutation or sends Telegram messages. A lost create response leaves no
+    /// trusted provider reference: never let the inquiry populate the expected reference before verification.
     /// </remarks>
-    /// <example>
-    /// <code>
-    /// payment.Apply(checkResponse, nextInquiryAtUtc: null);
-    /// </code>
-    /// </example>
-    public void Apply(UniquePayCheckInvoiceResponse response, DateTime? nextInquiryAtUtc)
+    /// <example><code>var result = payment.Apply(response, nextAttemptUtc); if (!result.Verified) return;</code></example>
+    public (bool Verified, string ErrorCode, string TerminalStatus) Apply(
+        UniquePayCheckInvoiceResponse response, DateTime? nextInquiryAtUtc)
     {
+        var verified = UniquePayPaymentVerifier.IsVerifiedPaid(this, response, out var error);
+        var now = DateTime.UtcNow;
         InquiryAttemptCount++;
-        LastInquiryAtUtc = DateTime.UtcNow;
+        LastInquiryAtUtc = UpdatedAtUtc = now;
         NextInquiryAtUtc = nextInquiryAtUtc;
         RawResponseJson = response?.RawResponseJson ?? RawResponseJson;
-        if (response?.Invoice != null)
+
+        // Only an invoice with matching identity and monetary terms can resolve an ambiguous create.
+        // In particular, never expire our local payment because another invoice is expired.
+        if (!verified && error != "provider_not_paid")
         {
-            // A hash-addressed GET that returns a concrete invoice proves that the earlier ambiguous POST committed.
-            CreationState = UniquePayCreationStates.Created;
-            CreationResolvedAtUtc ??= DateTime.UtcNow;
-            CreationErrorCode = null;
-            // Public check-invoice responses normally identify the invoice through invoice.id, not root refId.
-            RefId ??= !string.IsNullOrWhiteSpace(response.RefId)
-                ? response.RefId
-                : response.Invoice.InvoiceId;
-            ProviderAmountToman = response.Invoice.Amount;
-            ProviderFeeToman = response.Invoice.Fee;
-            Currency = response.Invoice.Currency;
-            FeePayer = response.Invoice.FeePayer;
-            IsProviderVerified = response.Invoice.IsVerified;
-            PaymentStatus = response.Invoice.IsPaid ? UniquePayStatuses.Paid : UniquePayStatuses.Pending;
+            var inconclusive = error is "provider_inquiry_unsuccessful" or "provider_invoice_identity_missing";
+            ErrorCode = inconclusive ? "provider_check_inconclusive" : error;
+            ErrorMessage = inconclusive ? "UniquePay inquiry did not identify an authoritative invoice."
+                : "UniquePay verification rejected provider data.";
+            if (!inconclusive)
+            {
+                PaymentStatus = UniquePayStatuses.Failed;
+                NextInquiryAtUtc = null;
+            }
+            return (false, ErrorCode, null);
         }
-        UpdatedAtUtc = DateTime.UtcNow;
+
+        var invoice = response.Invoice;
+        CreationState = UniquePayCreationStates.Created;
+        CreationResolvedAtUtc ??= now;
+        CreationErrorCode = null;
+        if (string.IsNullOrWhiteSpace(RefId))
+            RefId = !string.IsNullOrWhiteSpace(invoice.InvoiceId) ? invoice.InvoiceId.Trim() : response.RefId.Trim();
+        ProviderAmountToman = invoice.Amount;
+        ProviderFeeToman = invoice.Fee;
+        Currency = invoice.Currency;
+        FeePayer = invoice.FeePayer;
+        IsProviderVerified = invoice.IsVerified;
+        var terminal = UniquePayStatuses.GetProviderTerminalStatus(invoice);
+        PaymentStatus = verified ? UniquePayStatuses.Paid : terminal ?? UniquePayStatuses.Pending;
+        if (verified) PaidAtUtc ??= now;
+        if (verified || terminal != null) NextInquiryAtUtc = null;
+        ErrorCode = terminal == null ? null : $"provider_{terminal}";
+        ErrorMessage = terminal == null ? null : "UniquePay reported a terminal unpaid invoice state.";
+        return (verified, error, terminal);
     }
 
     /// <summary>
@@ -533,14 +549,15 @@ public static class UniquePayPaymentVerifier
     /// <returns><c>true</c> only when the invoice is paid and every financial/identity invariant matches.</returns>
     /// <remarks>
     /// <c>isVerified</c> is intentionally informational because UniquePay documentation marks it as a future feature.
-    /// The root <c>hashId</c> echo is compared whenever present, while production responses that omit it remain bound
-    /// to the locally persisted create-time reference through <c>invoice.id</c>.
+    /// Both invoice identifiers must agree when present. A response without the merchant hash echo is
+    /// accepted only with a matching create-time reference, never a reference learned from that same response.
     /// UniquePay production responses use both <c>IRT</c>/<c>toman</c> and buyer aliases <c>buyer</c>/<c>user</c>.
     /// Current responses keep <c>amount</c> equal to the base and expose the charged total through
     /// <c>payableAmount = base + buyer fee + uniqueAmount</c>. Legacy <c>buyer</c> responses without payable fields
     /// remain valid only when <c>amount - fee</c> equals the base. Owner-paid invoices never add the fee to payable.
     /// The allowed one-toman fee difference accounts only for provider rounding; no other mismatch is tolerated.
     /// </remarks>
+    /// <example><code>var paid = UniquePayPaymentVerifier.IsVerifiedPaid(payment, inquiry, out var code);</code></example>
     public static bool IsVerifiedPaid(
         UniquePayPaymentInfo payment,
         UniquePayCheckInvoiceResponse response,
@@ -862,22 +879,22 @@ public sealed class UniquePayReconciliationHostedService : BackgroundService
             cancellationToken);
 
     /// <summary>
-    /// Waits for any in-flight inquiry and authoritatively reconciles a UniquePay provider callback or browser return.
+    /// Waits for in-flight work on the same invoice for a provider callback, browser return or tenant status check.
     /// </summary>
     /// <param name="paymentId">
     /// Positive internal users.db UniquePay row id resolved from the invoice-specific merchant hash. It is never
     /// accepted directly from provider status or amount fields.
     /// </param>
-    /// <param name="source">Safe audit source identifying callback or browser-return processing.</param>
+    /// <param name="source">Safe fixed audit label for the provider trigger or authenticated customer check.</param>
     /// <param name="cancellationToken">Cancellation token for gate waiting, provider inquiry, persistence, and settlement.</param>
     /// <returns>
     /// The authoritative settlement outcome. ProviderNotPaid means the fresh official inquiry remained pending or
     /// failed validation; no callback payload can directly produce an Applied result.
     /// </returns>
     /// <remarks>
-    /// Unlike an interactive customer check, a provider trigger waits for the reconciliation gate so the HTTP response
-    /// is based on a real inquiry rather than lock contention. Duplicate callbacks remain idempotent through durable
-    /// settlement markers and unique ledger keys.
+    /// Unlike the non-blocking background scan, these callers wait so a busy invoice is not mistaken for an
+    /// unpaid one. Terminal and manual-review holds remain in force. Durable settlement markers and unique
+    /// ledger keys protect duplicate callbacks; the tenant handler must reload any detached order afterwards.
     /// </remarks>
     /// <example>
     /// <code>
@@ -1066,9 +1083,10 @@ public sealed class UniquePayReconciliationHostedService : BackgroundService
     /// <returns>Settlement result from the authoritative inquiry and downstream fulfillment.</returns>
     /// <remarks>
     /// Definitive creation failures are not queried automatically or interactively. Ambiguous and manual-review create
-    /// states may be resolved only through <c>check-invoice</c>; an invoice object proves creation, while an absent or
+    /// states may be resolved only through <c>check-invoice</c>; a matched invoice proves creation, while an absent or
     /// undocumented response cannot authorize another create mutation. Settlement continues through the existing
-    /// wallet/tenant idempotency services only after full paid verification.
+    /// wallet/tenant idempotency services only after full paid verification. Only provider-read failures
+    /// schedule inquiry retries; downstream failures retain their own durable settlement or review state.
     /// </remarks>
     /// <example><code>await ReconcilePaymentCoreAsync(paymentId, "reconciliation-worker", false, token);</code></example>
     /// <exception cref="OperationCanceledException">Provider or settlement operations are cancelled.</exception>
@@ -1098,93 +1116,10 @@ public sealed class UniquePayReconciliationHostedService : BackgroundService
             return NowPaymentsSettlementResult.ProviderNotPaid();
         }
 
+        UniquePayCheckInvoiceResponse response;
         try
         {
-            var response = await _uniquePay.CheckInvoiceAsync(payment.HashId, cancellationToken);
-            payment.Apply(response, GetNextAutomaticInquiryAtUtc(payment.InquiryAttemptCount + 1));
-            if (response.Invoice == null)
-            {
-                // No authoritative not-found contract is present in the checked-in provider documentation. A
-                // structurally valid but invoice-less response therefore remains inconclusive and cannot prove that
-                // the ambiguous POST did not commit.
-                payment.ErrorCode = "provider_check_inconclusive";
-                payment.ErrorMessage = "UniquePay inquiry did not return an authoritative invoice object.";
-                payment.UpdatedAtUtc = DateTime.UtcNow;
-                _logger.LogWarning(
-                    "UniquePay inquiry retry detail: provider response was inconclusive. paymentId={PaymentId}, tenantOrderId={TenantOrderId}, attempt={Attempt}, creationState={CreationState}",
-                    payment.Id,
-                    payment.TenantBotOrderId,
-                    payment.InquiryAttemptCount,
-                    payment.CreationState);
-                await context.SaveAsync(cancellationToken);
-                return NowPaymentsSettlementResult.ProviderNotPaid();
-            }
-
-            var providerTerminalStatus = UniquePayStatuses.GetProviderTerminalStatus(response.Invoice);
-            if (providerTerminalStatus != null)
-            {
-                payment.PaymentStatus = providerTerminalStatus;
-                payment.NextInquiryAtUtc = null;
-                payment.ErrorCode = $"provider_{providerTerminalStatus}";
-                payment.ErrorMessage = "UniquePay reported a terminal unpaid invoice state.";
-                payment.UpdatedAtUtc = DateTime.UtcNow;
-                LogFailureWithThrottle(payment, "UniquePay reported a terminal unpaid invoice.", null);
-                await context.SaveAsync(cancellationToken);
-                return NowPaymentsSettlementResult.ProviderNotPaid();
-            }
-
-            var verified = UniquePayPaymentVerifier.IsVerifiedPaid(payment, response, out var errorCode);
-            if (!verified)
-            {
-                payment.ErrorCode = string.Equals(errorCode, "provider_not_paid", StringComparison.Ordinal)
-                    ? null
-                    : errorCode;
-                payment.ErrorMessage = payment.ErrorCode == null ? null : "UniquePay verification rejected provider data.";
-                if (payment.ErrorCode != null)
-                {
-                    payment.PaymentStatus = UniquePayStatuses.Failed;
-                    payment.NextInquiryAtUtc = null;
-                    LogFailureWithThrottle(payment, "UniquePay payment verification mismatch.", null);
-                }
-                await context.SaveAsync(cancellationToken);
-                return NowPaymentsSettlementResult.ProviderNotPaid();
-            }
-
-            // The documented check response exposes the provider identity as invoice.id and may omit root refId.
-            payment.RefId ??= !string.IsNullOrWhiteSpace(response.RefId)
-                ? response.RefId
-                : response.Invoice.InvoiceId;
-            payment.PaymentStatus = UniquePayStatuses.Paid;
-            payment.PaidAtUtc ??= DateTime.UtcNow;
-            payment.NextInquiryAtUtc = null;
-            payment.ErrorCode = null;
-            payment.ErrorMessage = null;
-            payment.UpdatedAtUtc = DateTime.UtcNow;
-            if (recoverRejectedClaim)
-            {
-                // Fresh provider proof permits only the definitively rejected fulfillment tail to resume.
-                // No XUI attempt is reset: the existing durable coordinator owns the authorized next generation.
-                payment.SettlementState = UniquePaySettlementStates.Pending;
-                payment.SettlementAttemptId = null;
-                payment.SettlementStartedAtUtc = null;
-            }
-            await context.SaveAsync(cancellationToken);
-
-            if (string.Equals(
-                    payment.PaymentPurpose,
-                    TenantBotPaymentPurposes.TenantOrder,
-                    StringComparison.OrdinalIgnoreCase))
-            {
-                await using var scope = _scopeFactory.CreateAsyncScope();
-                return await scope.ServiceProvider.GetRequiredService<TenantBotService>().ApplyPaidTenantOrderAsync(payment, source, cancellationToken, retryAuthorization);
-            }
-
-            await using var settlementScope = _scopeFactory.CreateAsyncScope();
-            return await settlementScope.ServiceProvider.GetRequiredService<UniquePaySettlementService>().ApplyOfficialPaymentAsync(
-                payment,
-                source,
-                payment.ChatId,
-                cancellationToken);
+            response = await _uniquePay.CheckInvoiceAsync(payment.HashId, cancellationToken);
         }
         catch (Exception ex) when (ex is UniquePayApiException or HttpRequestException or InvalidOperationException)
         {
@@ -1192,19 +1127,70 @@ public sealed class UniquePayReconciliationHostedService : BackgroundService
             payment.LastInquiryAtUtc = DateTime.UtcNow;
             payment.NextInquiryAtUtc = GetNextAutomaticInquiryAtUtc(payment.InquiryAttemptCount);
             payment.ErrorCode = "provider_check_failed";
-            payment.ErrorMessage = ex.Message;
+            payment.ErrorMessage = ex.GetType().Name;
             payment.UpdatedAtUtc = DateTime.UtcNow;
             _logger.LogWarning(
-                ex,
-                "UniquePay inquiry retry detail: provider request failed. paymentId={PaymentId}, tenantOrderId={TenantOrderId}, attempt={Attempt}, creationState={CreationState}, nextInquiryAtUtc={NextInquiryAtUtc}",
+                "UniquePay inquiry retry detail: provider request failed. paymentId={PaymentId}, tenantOrderId={TenantOrderId}, attempt={Attempt}, creationState={CreationState}, nextInquiryAtUtc={NextInquiryAtUtc}, errorType={ErrorType}",
                 payment.Id,
                 payment.TenantBotOrderId,
                 payment.InquiryAttemptCount,
                 payment.CreationState,
-                payment.NextInquiryAtUtc);
+                payment.NextInquiryAtUtc,
+                ex.GetType().Name);
             await context.SaveAsync(cancellationToken);
             return NowPaymentsSettlementResult.ProviderNotPaid();
         }
+
+        // A claim or delivery failure is not a failed HTTP inquiry. Never resave a stale invoice
+        // over a downstream scope's processing, manual-review or settled marker.
+        var observation = payment.Apply(response, GetNextAutomaticInquiryAtUtc(payment.InquiryAttemptCount + 1));
+        if (observation.ErrorCode == "provider_check_inconclusive")
+        {
+            _logger.LogWarning(
+                "UniquePay inquiry retry detail: provider response was inconclusive. paymentId={PaymentId}, tenantOrderId={TenantOrderId}, attempt={Attempt}, creationState={CreationState}",
+                payment.Id,
+                payment.TenantBotOrderId,
+                payment.InquiryAttemptCount,
+                payment.CreationState);
+            await context.SaveAsync(cancellationToken);
+            return NowPaymentsSettlementResult.ProviderNotPaid();
+        }
+
+        if (!observation.Verified)
+        {
+            if (observation.TerminalStatus != null)
+                LogFailureWithThrottle(payment, "UniquePay reported a terminal unpaid invoice.", null);
+            else if (observation.ErrorCode != "provider_not_paid")
+                LogFailureWithThrottle(payment, "UniquePay payment verification mismatch.", null);
+            await context.SaveAsync(cancellationToken);
+            return NowPaymentsSettlementResult.ProviderNotPaid();
+        }
+
+        if (recoverRejectedClaim)
+        {
+            // Fresh provider proof permits only the definitively rejected fulfillment tail to resume.
+            // No XUI attempt is reset: the existing durable coordinator owns the authorized next generation.
+            payment.SettlementState = UniquePaySettlementStates.Pending;
+            payment.SettlementAttemptId = null;
+            payment.SettlementStartedAtUtc = null;
+        }
+        await context.SaveAsync(cancellationToken);
+
+        if (string.Equals(
+                payment.PaymentPurpose,
+                TenantBotPaymentPurposes.TenantOrder,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            await using var scope = _scopeFactory.CreateAsyncScope();
+            return await scope.ServiceProvider.GetRequiredService<TenantBotService>().ApplyPaidTenantOrderAsync(payment, source, cancellationToken, retryAuthorization);
+        }
+
+        await using var settlementScope = _scopeFactory.CreateAsyncScope();
+        return await settlementScope.ServiceProvider.GetRequiredService<UniquePaySettlementService>().ApplyOfficialPaymentAsync(
+            payment,
+            source,
+            payment.ChatId,
+            cancellationToken);
     }
 
     /// <summary>

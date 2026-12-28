@@ -8,6 +8,15 @@
   or run the previous binary concurrently. Same schema/workflow proof and drained service are required for rollback.
   `Adminbot.Web` exposes the existing routes through `Application/Payments/CallbackDispatch`; handlers under
   `src/Adminbot.Host/Payments` verify evidence, serialize updates and call the original settlement coordinators.
+- Payment review: `Services/Payments/InvoiceObservationStore.cs` shares callback leases with interactive
+  reads. Release the observation lease before settlement; when both are needed acquire invoice before order.
+  UniquePay customer checks join the existing reconciliation gate. `Services/Orders/TenantBotService.PaymentEvidence.cs`
+  verifies both links, original bot, owner, payer, purpose and principal again under the order gate. NOWPayments
+  direct IPNs require the same complete transfer as lookups. Partial wallet credit is re-quoted from the latest
+  persisted partial state; a late full event cannot make a partial credit eligible for referral.
+  AtlasPay never imports paid status on a total mismatch; an exact reference with an explicit manual
+  discrepancy retains the reported amount for support. Compare optional actual receipts against principal,
+  not gross fees, except for explicit owner recovery which keeps its stricter full-total requirement.
 - Phase 16 is a [synthetic-only handover lab](docs/postgresql-rehearsal.md), not a provider switch.
   `scripts/postgresql/rehearse.py` drives `Adminbot.Tests/PostgreSqlHandoverTests.cs`, a private PostgreSQL
   cluster, fenced SQLite snapshots and reverse export after one concurrent purchase debit. No operator DB input.
@@ -15,11 +24,11 @@
   [behavior and tests](docs/refactoring/BEHAVIOR.md), [measurements](docs/testing/baseline.md) and
   [open risks](docs/refactoring/RISKS.md). Use `scripts/phase0-coverage.py` on Coverlet JSON to separate
   migrations from application code. Keep the original allocation-test failure distinct from subsequent runs.
-- Phase 1: the root app is still the sole executable. `src/Adminbot.Domain` defines software targets and
-  commercial `ServiceSalesCategory`; `src/Adminbot.Application/ClientDownloads` selects immutable menu choices and
-  declares `IClientReleaseService`/`ClientReleaseLink`/`ClientReleaseResolution`. `ClientDownloadFlow` in the root
-  host supplies the live switch after callback ACK and sends once for owned and tenant. The legacy root `Domain/`
-  is not the extracted library.
+- `src/Adminbot.Domain` defines software targets and commercial `ServiceSalesCategory`.
+  `src/Adminbot.Application/ClientDownloads` selects immutable menu choices and declares
+  `IClientReleaseService`/`ClientReleaseLink`/`ClientReleaseResolution`. The host's `ClientDownloadFlow`
+  supplies the live switch after callback ACK and sends once for owned and tenant. The legacy root
+  `Domain/` is compiled by the host, not by the independent domain library.
 - Phase 5 (Telegram presentation): `src/Adminbot.Telegram` owns pure Persian message/HTML formatting
   (`TelegramHtml`, `TelegramMessageContent`), custom-emoji catalog/text/button builders (`Ui/`), home/account/
   admin menus (`StorefrontMenus`), service-family presentation (`CustomerServicePresenter`), owned/tenant tariff,

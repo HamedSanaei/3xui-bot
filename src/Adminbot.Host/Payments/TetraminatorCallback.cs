@@ -24,8 +24,10 @@ internal sealed class TetraminatorCallback(
     /// <summary>Uses the stored order and authoritative inquiry to route verified toman amounts to the original beneficiary.</summary>
     /// <param name="signal">Untrusted Tetraminator evidence from the shared gateway routes. Do not log raw fields.</param>
     /// <param name="cancellationToken">Request lifetime for reads and handoff. A disconnect does not reverse persisted effects.</param>
-    /// <returns>Public response disposition and provider-compatible acknowledgment, not a delivery or wallet instruction.</returns>
-    /// <remarks>Competing callbacks serialize by order. Invoice state is saved under the settlement gate before handing off to the idempotent wallet or tenant workflow.</remarks>
+    /// <returns>Provider acknowledgment and disposition without exposing the persisted invoice.</returns>
+    /// <remarks>Competing callbacks serialize by order. Only identity- and amount-checked provider state is saved
+    /// under the settlement gate before handing off to the idempotent wallet or tenant workflow.
+    /// A failed later inquiry cannot invalidate an already verified payment.</remarks>
     /// <exception cref="OperationCanceledException">The caller cancelled a cancellable read or gate acquisition.</exception>
     /// <example><code>var reply = await handler.HandleAsync(signal, cancellationToken);</code></example>
     public async Task<CallbackReply> HandleAsync(TetraminatorTrigger signal, CancellationToken cancellationToken)
@@ -63,22 +65,12 @@ internal sealed class TetraminatorCallback(
                 payment.CallbackReceived = true;
                 payment.CallbackReceivedAtUtc ??= DateTime.UtcNow;
                 payment.RawResponseJson = JsonConvert.SerializeObject(inquiry);
-                payment.Apply(inquiry);
-                verified = TetraminatorPaymentVerifier.IsVerifiedPaid(payment, inquiry, out errorCode);
-                payment.ErrorCode = errorCode;
-                payment.ErrorMessage = verified ? null : errorCode;
+                var proof = payment.Apply(inquiry);
+                verified = proof.IsVerified;
+                errorCode = proof.ErrorCode;
                 providerStatus = payment.PaymentStatus;
                 expectedAmount = payment.AmountToman;
-                if (!verified)
-                {
-                    await updateStore.SaveAsync(cancellationToken);
-                }
-                else
-                {
-                    payment.PaymentStatus = TetraminatorStatuses.Paid;
-                    payment.PaidAtUtc ??= DateTime.UtcNow;
-                    await updateStore.SaveAsync(cancellationToken);
-                }
+                await updateStore.SaveAsync(cancellationToken);
 
                 target = PaymentRoutingPolicy.ResolveSettlementTarget(payment.PaymentPurpose, payment.TenantBotOrderId.HasValue);
             }
@@ -119,9 +111,13 @@ internal sealed class TetraminatorCallback(
                 payment = await errorStore.ReadAsync(async db => await db.TetraminatorPaymentInfos.SingleAsync(x => x.Id == paymentId, CancellationToken.None));
                 payment.CallbackReceived = true;
                 payment.CallbackReceivedAtUtc ??= DateTime.UtcNow;
-                payment.ErrorCode = "provider_inquiry_failed";
-                payment.ErrorMessage = "provider_inquiry_failed";
-                payment.UpdatedAtUtc = DateTime.UtcNow;
+                // An old timeout arriving after official confirmation is not evidence against that receipt.
+                if (!payment.PaidAtUtc.HasValue && !payment.IsAddedToBalance)
+                {
+                    payment.ErrorCode = "provider_inquiry_failed";
+                    payment.ErrorMessage = "provider_inquiry_failed";
+                    payment.UpdatedAtUtc = DateTime.UtcNow;
+                }
                 await errorStore.SaveAsync(CancellationToken.None);
             }
             _logger.LogWarning("Tetraminator callback inquiry failed. PaymentId={PaymentId} ErrorType={ErrorType}",

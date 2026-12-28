@@ -163,17 +163,32 @@ public sealed class TetraminatorPaymentInfo
         UpdatedAtUtc = DateTime.UtcNow;
     }
 
-    /// <summary>
-    /// Applies a verified inquiry response and records the latest provider observation.
-    /// </summary>
-    /// <param name="response">Inquiry response returned for this row's saved pay id.</param>
-    public void Apply(TetraminatorInquiryResponse response)
+    /// <summary>Counts an inquiry and adopts only evidence for the saved pay id and original amount in toman.</summary>
+    /// <param name="response">Untrusted official inquiry, or null if no evidence was returned. Never log the raw body.</param>
+    /// <returns>Verified only for a matching paid invoice; a rejection never authorizes a credit or delivery.</returns>
+    /// <remarks>Mutates the tracked row but does not save it. A late pending or mismatched response cannot
+    /// undo a verified payment. Save with the existing users.db unit of work, then route by payment purpose.</remarks>
+    /// <example><code>var proof = payment.Apply(inquiry); await store.SaveAsync(token);</code></example>
+    public PaymentVerificationResult Apply(TetraminatorInquiryResponse response)
     {
+        var verified = TetraminatorPaymentVerifier.IsVerifiedPaid(this, response, out var errorCode);
         InquiryAttemptCount++;
-        LastInquiryAtUtc = DateTime.UtcNow;
-        if (response != null)
-            PaymentStatus = response.PaymentStatus ?? PaymentStatus;
-        UpdatedAtUtc = DateTime.UtcNow;
+        LastInquiryAtUtc = UpdatedAtUtc = DateTime.UtcNow;
+        if (verified)
+        {
+            PaymentStatus = TetraminatorStatuses.Paid;
+            PaidAtUtc ??= DateTime.UtcNow;
+            ErrorCode = ErrorMessage = null;
+            return PaymentVerificationResult.Verified;
+        }
+
+        if (!PaidAtUtc.HasValue || !TetraminatorStatuses.IsPaid(PaymentStatus))
+        {
+            if (errorCode == "provider_not_paid")
+                PaymentStatus = response.PaymentStatus ?? PaymentStatus;
+            ErrorCode = ErrorMessage = errorCode;
+        }
+        return PaymentVerificationResult.Rejected(errorCode);
     }
 }
 

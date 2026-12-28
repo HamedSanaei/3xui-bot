@@ -21,6 +21,7 @@ using Telegram.Bot.Types.Enums;
 
 namespace Adminbot.Domain
 {
+    /// <summary>Existing users.db NOWPayments row retaining its historical Swapino name and original payment purpose.</summary>
     public class SwapinoPaymentInfo
     {
         [Key]
@@ -154,11 +155,95 @@ namespace Adminbot.Domain
             return $"TelBot-{DateTime.UtcNow:yyyyMMddHHmmss}-{telegramUserId}-{attemptNo}-{suffix}";
         }
 
+        /// <summary>Projects the persisted partial crypto transfer for both Telegram display and settlement.</summary>
+        /// <param name="data">Saved provider detail belonging to this exact wallet invoice.</param>
+        /// <returns>Expected and received crypto units plus the conservative whole-toman offer, possibly zero.</returns>
+        /// <remarks>Retains the original provider field precedence and fiat fallback. The returned amount
+        /// is informational until rechecked on a fresh partially paid wallet invoice under its lease.</remarks>
+        /// <example><code>var offer = payment.PartialQuote(payment.GetNowPaymentsData());</code></example>
+        internal (decimal Expected, decimal Received, long Toman) PartialQuote(NowPaymentsPaymentRecordData data)
+        {
+            var expected = data.PayAmount > 0 ? data.PayAmount : Math.Max(0, OutcomeAmount);
+            var received = data.ActuallyPaid > 0 ? data.ActuallyPaid :
+                data.AmountReceived > 0 ? data.AmountReceived : Math.Max(0, ActuallyPaid);
+            return (expected, received, NowPaymentsRateRules.PartialCreditToman(AmountToman, expected, received,
+                BaseAmount == 0 ? data.PriceAmount : BaseAmount,
+                ActuallyPaidAtFiat == 0 ? data.ActuallyPaidAtFiat : ActuallyPaidAtFiat));
+        }
+
+        /// <summary>Validates a NOWPayments detail lookup against the original local identifiers and crypto quote.</summary>
+        /// <param name="data">Saved invoice metadata from this row before applying any remote response.</param>
+        /// <param name="remote">Fresh, untrusted provider payment details, never a list item or cached success flag.</param>
+        /// <returns>Verified for a full matching paid observation. Only <c>provider_not_paid</c> permits a
+        /// matched pending or partial display. Other results must not be applied to the row.</returns>
+        /// <remarks>Compares the original price in the quoted currency, not the toman principal or today's rate.
+        /// A legacy wallet lookup by saved payment id may omit optional parent references. Tenant orders
+        /// always require both order and invoice ids and a full transfer. This check has no side effects.</remarks>
+        /// <example><code>var proof = payment.VerifyInquiry(payment.GetNowPaymentsData(), status);</code></example>
+        public PaymentVerificationResult VerifyInquiry(NowPaymentsPaymentRecordData data, NowPaymentsPaymentStatusResult remote)
+        {
+            var direct = PaymentPurposePolicy.CanFulfillAsTenantDirectOrder(PaymentPurpose);
+            if (data == null || remote == null || string.IsNullOrWhiteSpace(remote.payment_status) ||
+                string.IsNullOrWhiteSpace(remote.payment_id) || string.IsNullOrWhiteSpace(OrderId) ||
+                remote.price_amount <= 0 || string.IsNullOrWhiteSpace(remote.price_currency))
+                return PaymentVerificationResult.Rejected("provider_response_invalid");
+
+            var invoiceId = InvoiceId ?? data.InvoiceId;
+            var paymentId = PaymentId ?? data.PaymentId;
+            var price = BaseAmount > 0 ? BaseAmount : data.PriceAmount;
+            var currency = BaseAmount > 0 ? BaseCurrency : data.PriceCurrency;
+            if (price <= 0 || string.IsNullOrWhiteSpace(currency) ||
+                (data.OrderId != null && data.OrderId != OrderId) ||
+                (data.InvoiceId != null && data.InvoiceId != invoiceId) ||
+                (data.PaymentId != null && data.PaymentId != paymentId) ||
+                (data.PriceAmount > 0 && data.PriceAmount != price) ||
+                (data.PriceCurrency != null && !string.Equals(data.PriceCurrency, currency, StringComparison.OrdinalIgnoreCase)))
+                return PaymentVerificationResult.Rejected("stored_invoice_mismatch");
+
+            // Before a payment id has been attached, only the full merchant/invoice pair can bind it.
+            if ((direct || string.IsNullOrWhiteSpace(paymentId)) &&
+                (string.IsNullOrWhiteSpace(invoiceId) || string.IsNullOrWhiteSpace(remote.order_id) ||
+                 string.IsNullOrWhiteSpace(remote.invoice_id)))
+                return PaymentVerificationResult.Rejected("provider_response_invalid");
+
+            var result = NowPaymentsVerificationPolicy.VerifyEvidence(
+                OrderId, invoiceId, paymentId, price, currency, remote.order_id, remote.invoice_id,
+                remote.payment_id, remote.price_amount, remote.price_currency, remote.payment_status,
+                remote.pay_amount, remote.actually_paid, requireFullCryptoTransfer: direct);
+            // Do not import a "finished" label when the tenant transfer itself is insufficient.
+            return !result.IsVerified && result.ErrorCode == "provider_not_paid" && NowPaymentsStatuses.IsPaid(remote.payment_status)
+                ? PaymentVerificationResult.Rejected("provider_transfer_incomplete")
+                : result;
+        }
+
+        /// <summary>Evaluates a signed NOWPayments notification with exactly the same contract as an inquiry.</summary>
+        /// <param name="ipn">Provider payload after host verification of its signature; may still be incomplete.</param>
+        /// <returns>A proof for this invoice only. A pending or rejected event never authorizes delivery.</returns>
+        /// <remarks>Requires the original quote and, for direct orders, a full transfer in crypto units.
+        /// Wallet partial settlement remains a separate explicit decision. Never applies the payload here.</remarks>
+        /// <example><code>var result = payment.VerifyNotification(authenticatedIpn);</code></example>
+        public PaymentVerificationResult VerifyNotification(NowPaymentsIpn ipn) =>
+            VerifyInquiry(GetNowPaymentsData(), ipn == null ? null : new NowPaymentsPaymentStatusResult
+            {
+                order_id = ipn.order_id, invoice_id = ipn.invoice_id, payment_id = ipn.payment_id,
+                price_amount = ipn.price_amount, price_currency = ipn.price_currency,
+                payment_status = ipn.payment_status, pay_amount = ipn.pay_amount, actually_paid = ipn.actually_paid
+            });
+
+        /// <summary>Reads detached provider detail for the historical Swapino column layout.</summary>
+        /// <returns>A mutable snapshot, empty when the JSON is missing or invalid. Never log its raw values.</returns>
+        /// <remarks>Reading legacy metadata does not authorize a payment or modify the invoice.</remarks>
+        /// <example><code>var data = payment.GetNowPaymentsData();</code></example>
         public NowPaymentsPaymentRecordData GetNowPaymentsData()
         {
             return NowPaymentsPaymentRecordData.FromJson(Result);
         }
 
+        /// <summary>Projects matching NOWPayments data into the provider snapshot and queryable columns.</summary>
+        /// <param name="data">Required local issue result or validated detail for this invoice and buyer.</param>
+        /// <remarks>This mutates the row only. Preserve optional issued references before calling and save
+        /// under the payment lease. Toman principal and wallet credit flags are not modified.</remarks>
+        /// <example><code>payment.SetNowPaymentsData(matchedDetail);</code></example>
         public void SetNowPaymentsData(NowPaymentsPaymentRecordData data)
         {
             Result = data.ToJson();

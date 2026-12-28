@@ -7528,6 +7528,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// immediately before the first provider POST. Underfunding overrides saved tenant opt-outs; issued invoices
     /// remain eligible for inquiry and settlement after later funding or preference changes.
     /// The selected global category must also permit sale admission before the order or linked invoice is allocated.
+    /// The order's reverse invoice id is committed before the provider call so a fast callback can prove both keys.
     /// A Telegram failure after issuance cannot overwrite a valid invoice.
     /// </remarks>
     /// <returns>A task after the admitted HooshPay invoice or a safe rejection before new financial work.</returns>
@@ -7595,6 +7596,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
             callback_url = payment.IpnCallbackUrl,
             return_url = payment.ReturnUrl
         });
+        await _workflow.SaveAsync(CancellationToken);
 
         try
         {
@@ -7650,6 +7652,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// so the NowPayments ipn endpoint routes paid invoices to tenant fulfillment instead of wallet top-Up settlement.
     /// Live global sale permission and fresh exact-owner funding are checked before order allocation and first POST.
     /// Insufficient funding ignores saved provider opt-outs; issued invoice recovery remains independent of new admission.
+    /// The order's reverse invoice id is committed before the provider call so a fast callback can prove both keys.
     /// A Telegram failure after issuance cannot overwrite a valid invoice; rate failures use the same safe alert as other creation failures.
     /// </remarks>
     /// <returns>A task after the admitted crypto invoice or a safe rejection before new financial work.</returns>
@@ -7702,6 +7705,8 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
 
         _workflow.Add(payment);
         await _workflow.SaveAsync(CancellationToken);
+        order.NowPaymentsPaymentInfoId = payment.Id;
+        await _workflow.SaveAsync(CancellationToken);
 
         try
         {
@@ -7717,7 +7722,6 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
             var Data = NowPaymentsPaymentRecordData.FromInvoiceResponse(invoice);
             payment.RawResponseJson = JsonConvert.SerializeObject(invoice);
             payment.SetNowPaymentsData(Data);
-            order.NowPaymentsPaymentInfoId = payment.Id;
             order.PaymentUrl = payment.InvoiceUrl;
             order.UpdatedAtUtc = DateTime.UtcNow;
             await _workflow.SaveAsync(CancellationToken);
@@ -7855,6 +7859,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// Exact-owner read-only funding and live central permission are rechecked for a first invoice, including debt-mode
     /// override of saved opt-outs. Previously created invoices remain checkable and settleable through status/IPN.
     /// Pending orders with no accepted invoice require live global renewal permission again before first activation.
+    /// The order's reverse invoice id is committed before the provider call so a fast callback can prove both keys.
     /// A Telegram failure after issuance cannot overwrite a valid invoice.
     /// </remarks>
     /// <returns>A task after renewal invoice admission or denial without a new payment attempt.</returns>
@@ -7933,6 +7938,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
             callback_url = payment.IpnCallbackUrl,
             return_url = payment.ReturnUrl
         });
+        await _workflow.SaveAsync(cancellationToken);
 
         try
         {
@@ -7984,6 +7990,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// <param name="cancellationToken">Cancellation token for database, gateway, and Telegram calls.</param>
     /// <returns>A task after the renewal invoice or a safe unpaid-admission rejection.</returns>
     /// <remarks>Live renewal permission and fresh exact-owner funding gate first creation, not provider inquiry or paid settlement.
+    /// The order's reverse invoice id is committed before the provider call so a fast callback can prove both keys.
     /// A Telegram failure after issuance cannot overwrite a valid invoice; rate failures use the same safe alert as other creation failures.
     /// Insufficient funding uses live central permission regardless of tenant opt-outs.</remarks>
     /// <exception cref="OperationCanceledException">The caller cancels order ownership, funding, persistence, or delivery.</exception>
@@ -8047,6 +8054,8 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
         payment.TenantOwnerTelegramUserId = tenant.OwnerTelegramUserId;
         _workflow.Add(payment);
         await _workflow.SaveAsync(cancellationToken);
+        order.NowPaymentsPaymentInfoId = payment.Id;
+        await _workflow.SaveAsync(cancellationToken);
 
         try
         {
@@ -8062,7 +8071,6 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
             var data = NowPaymentsPaymentRecordData.FromInvoiceResponse(invoice);
             payment.RawResponseJson = JsonConvert.SerializeObject(invoice);
             payment.SetNowPaymentsData(data);
-            order.NowPaymentsPaymentInfoId = payment.Id;
             order.PaymentUrl = payment.InvoiceUrl;
             order.UpdatedAtUtc = DateTime.UtcNow;
             await _workflow.SaveAsync(cancellationToken);
@@ -8803,6 +8811,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// Global commercial sale/renewal permission is independently re-read in that first-invoice branch.
     /// Both invoice URLs persist separately and are displayed bot-first, online-second for new and reused invoices.
     /// They refer to the same PayId and never authorize delivery without the existing authoritative inquiry.
+    /// The order's reverse invoice id is committed before the provider call so a fast callback can prove both keys.
     /// A Telegram failure after issuance cannot overwrite a valid invoice.
     /// </remarks>
     /// <returns>A task completing after the order's invoice attempt and customer response; uncertain attempts stay reserved.</returns>
@@ -8890,6 +8899,8 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
                     order.DiscountInvoiceAttemptedAtUtc = DateTime.UtcNow;
                 }
                 await _workflow.SaveAsync(cancellationToken);
+                order.TetraminatorPaymentInfoId = payment.Id;
+                await _workflow.SaveAsync(cancellationToken);
             }
         }
         finally
@@ -8930,7 +8941,6 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
             var invoice = await _tetraminator.CreateInvoiceAsync(payment.AmountToman, payment.CallbackUrl, cancellationToken);
             payment.RawResponseJson = JsonConvert.SerializeObject(invoice);
             payment.Apply(invoice);
-            order.TetraminatorPaymentInfoId = payment.Id;
             order.PaymentUrl = payment.GetPrimaryPaymentLink();
             order.PaymentStatus = TenantBotOrderStatuses.Pending;
             order.ErrorMessage = null;
@@ -9182,6 +9192,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
 
     /// <summary>
     /// Fulfills a paid HooshPay tenant order through the shared idempotent tenant settlement pipeline.
+    /// The order gate rechecks the HooshPay row id, store, customer, owner and sale price before funding.
     /// </summary>
     /// <param name="payment">
     /// The HooshPay users.db payment row associated with a tenant order. The row must carry either the internal
@@ -9201,6 +9212,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// The shared fulfillment routine is the only implementation used here. It protects account creation and the
     /// tenant owner's toman profit credit from duplicate provider callbacks and records the corresponding ledger row.
     /// A missing payment or order produces no XUI, balance, ledger, or notification side effect.
+    /// Acquire the invoice lease before the order lease. Never invoke this inside an observation lease.
     /// </remarks>
     /// <example>
     /// <code>
@@ -9223,6 +9235,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
         if (payment == null)
             return NowPaymentsSettlementResult.NotFound();
 
+        using var invoiceLease = await HooshPaySettlementService.EnterPaymentGateAsync(payment.Id, CancellationToken);
         payment = await _workflow.ReadAsync(async db => await db.HooshPayPaymentInfos.SingleAsync(x => x.Id == payment.Id, CancellationToken));
         await _workflow.ReloadAsync(payment, CancellationToken);
         if (!Adminbot.Domain.Payments.PaymentPurposePolicy.CanFulfillAsTenantDirectOrder(payment.PaymentPurpose) ||
@@ -9230,16 +9243,18 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
             return NowPaymentsSettlementResult.ProviderNotPaid();
 
         var order = await _workflow.ReadAsync(async db => await db.TenantBotOrders.FirstOrDefaultAsync(
-            x => x.Id == payment.TenantBotOrderId || x.OrderId == payment.OrderId,
+            x => x.Id == payment.TenantBotOrderId && x.OrderId == payment.OrderId,
             CancellationToken));
         if (order == null)
             return NowPaymentsSettlementResult.NotFound();
 
-        return await FULFILLPAIDTENANTORDERASYNC(order, Source, payment, null, false, CancellationToken, retryAuthorization);
+        return await FULFILLPAIDTENANTORDERASYNC(order, Source, payment, null, false, CancellationToken, retryAuthorization,
+            gatewayReceipt: (PaymentGateway.HooshPay, payment.Id));
     }
 
     /// <summary>
     /// Settles a provider-confirmed AtlasPay tenant order through the one-time storefront fulfillment path.
+    /// The order gate rechecks the AtlasPay row id, store, customer, owner and sale price before funding.
     /// </summary>
     /// <param name="payment">Users.db tenant-order AtlasPay row already verified against the provider; never a wallet top-up.</param>
     /// <param name="Source">Non-secret callback, inquiry, or operator confirmation source.</param>
@@ -9303,7 +9318,8 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
                 .SetProperty(x => x.UpdatedAtUtc, now), CancellationToken));
         if (claimed != 1) return NowPaymentsSettlementResult.ProviderNotPaid();
         NowPaymentsSettlementResult settlement;
-        try { settlement = await FULFILLPAIDTENANTORDERASYNC(order, Source, null, null, false, CancellationToken, retryAuthorization); }
+        try { settlement = await FULFILLPAIDTENANTORDERASYNC(order, Source, null, null, false, CancellationToken, retryAuthorization,
+            gatewayReceipt: (PaymentGateway.AtlasPay, payment.Id)); }
         catch (Exception ex)
         {
             payment = await _workflow.ReadAsync(async db => await db.AtlasPayPaymentInfos.FirstAsync(x => x.Id == payment.Id, CancellationToken));
@@ -9438,6 +9454,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
 
     /// <summary>
     /// Fulfills a UniquePay tenant order exactly once after a verified provider inquiry.
+    /// The order gate rechecks the UniquePay row id, store, customer, owner and sale price before funding.
     /// </summary>
     /// <param name="payment">
     /// Tracked users.db payment whose purpose is <see cref="TenantBotPaymentPurposes.TenantOrder" /> and whose
@@ -9486,8 +9503,11 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
         if (payment == null)
             return NowPaymentsSettlementResult.NotFound();
 
-        payment = await _workflow.ReadAsync(async db => await db.UniquePayPaymentInfos.SingleAsync(x => x.Id == payment.Id, CancellationToken));
         await _workflow.ReloadAsync(payment, CancellationToken);
+        if (!Adminbot.Domain.Payments.PaymentPurposePolicy.CanFulfillAsTenantDirectOrder(payment.PaymentPurpose) ||
+            !UniquePayStatuses.IsPaid(payment.PaymentStatus) || !payment.PaidAtUtc.HasValue ||
+            string.IsNullOrWhiteSpace(payment.HashId))
+            return NowPaymentsSettlementResult.ProviderNotPaid();
         if (payment.IsAddedToBalance ||
             string.Equals(payment.SettlementState, UniquePaySettlementStates.Settled, StringComparison.Ordinal))
         {
@@ -9509,9 +9529,8 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
             payment.UpdatedAtUtc = DateTime.UtcNow;
             await _workflow.SaveAsync(CancellationToken);
             _logger.LogError(
-                "Paid UniquePay tenant row has no order and requires manual review. paymentId={PaymentId}, hashId={HashId}, tenantOrderId={TenantOrderId}",
+                "Paid UniquePay tenant row has no order and requires manual review. paymentId={PaymentId}, tenantOrderId={TenantOrderId}",
                 payment.Id,
-                payment.HashId,
                 payment.TenantBotOrderId);
             return NowPaymentsSettlementResult.NotFound();
         }
@@ -9536,7 +9555,8 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
         NowPaymentsSettlementResult settlement;
         try
         {
-            settlement = await FULFILLPAIDTENANTORDERASYNC(order, Source, null, null, false, CancellationToken, retryAuthorization);
+            settlement = await FULFILLPAIDTENANTORDERASYNC(order, Source, null, null, false, CancellationToken, retryAuthorization,
+                gatewayReceipt: (PaymentGateway.UniquePay, payment.Id));
         }
         catch (Exception ex)
         {
@@ -9667,6 +9687,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
 
     /// <summary>
     /// Fulfills a Tetraminator tenant order exactly once after a verified provider inquiry.
+    /// The order gate rechecks the Tetraminator row id, store, customer, owner and sale price before funding.
     /// </summary>
     /// <param name="payment">
     /// Tracked users.db payment whose purpose is <see cref="TenantBotPaymentPurposes.TenantOrder" /> and whose
@@ -9681,12 +9702,15 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// <remarks>
     /// This method never accepts provisional approval. It only consumes an already provider-verified payment row;
     /// callers handling unsigned callbacks must perform <see cref="TetraminatorPaymentVerifier.IsVerifiedPaid" />
-    /// immediately before invoking it.
+    /// immediately before invoking it. Observation leases must be released first: this entry takes the
+    /// payment lease before the order lease and keeps it through the post-delivery settlement marker.
     /// </remarks>
     /// <param name="retryAuthorization">
     /// Optional typed durable authorization from an authenticated owner, super-admin, or reviewed recovery.
     /// Null marks automatic/provider-driven settlement, which can never allocate a new retry generation.
     /// </param>
+    /// <example><code>await ApplyPaidTenantOrderAsync(verifiedInvoice, "manual-check", token);</code></example>
+    /// <exception cref="OperationCanceledException">The caller cancelled the invoice wait or downstream work.</exception>
     public async Task<NowPaymentsSettlementResult> ApplyPaidTenantOrderAsync(
         TetraminatorPaymentInfo payment,
         string Source,
@@ -9694,9 +9718,11 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
         TenantProvisioningRetryAuthorization retryAuthorization = null)
     {
         if (payment == null) return NowPaymentsSettlementResult.NotFound();
+        // A parallel inquiry must not overwrite an invoice between order completion and its marker.
+        using var invoiceLease = await TetraminatorSettlementService.EnterPaymentGateAsync(payment.Id, CancellationToken);
         payment = await _workflow.ReadAsync(async db => await db.TetraminatorPaymentInfos.SingleAsync(x => x.Id == payment.Id, CancellationToken));
         await _workflow.ReloadAsync(payment, CancellationToken);
-        if (payment == null ||
+        if (payment.IsProvisionallyApproved ||
             !string.Equals(payment.PaymentPurpose, TenantBotPaymentPurposes.TenantOrder, StringComparison.OrdinalIgnoreCase) ||
             !TetraminatorStatuses.IsPaid(payment.PaymentStatus) ||
             string.IsNullOrWhiteSpace(payment.PayId) ||
@@ -9707,13 +9733,14 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
         }
 
         var order = await _workflow.ReadAsync(async db => await db.TenantBotOrders.FirstOrDefaultAsync(
-            x => x.Id == payment.TenantBotOrderId || x.OrderId == payment.OrderId,
+            x => x.Id == payment.TenantBotOrderId && x.OrderId == payment.OrderId,
             CancellationToken));
         if (order == null)
             return NowPaymentsSettlementResult.NotFound();
 
-        var settlement = await FULFILLPAIDTENANTORDERASYNC(order, Source, null, null, false, CancellationToken, retryAuthorization);
-        if (settlement.Status is NowPaymentsSettlementStatus.Applied or NowPaymentsSettlementStatus.AlreadyAdded)
+        var settlement = await FULFILLPAIDTENANTORDERASYNC(order, Source, null, null, false, CancellationToken, retryAuthorization,
+            gatewayReceipt: (PaymentGateway.Tetraminator, payment.Id));
+        if (!payment.IsAddedToBalance && settlement.Status is NowPaymentsSettlementStatus.Applied or NowPaymentsSettlementStatus.AlreadyAdded)
         {
             payment.IsAddedToBalance = true;
             payment.SettledAtUtc ??= order.FulfilledAtUtc ?? DateTime.UtcNow;
@@ -9727,22 +9754,24 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     }
 
     /// <summary>
-    /// fulfills A NowPayments tenant order exactly once after the crypto gateway reports A paid invoice.
+    /// Applies verified crypto evidence to the exact tenant order without crediting the buyer's wallet.
     /// </summary>
-    /// <param name="payment">NowPayments payment row marked as A tenant order.</param>
-    /// <param name="Source">settlement Source such as ipn, manual-check, or admin-manual.</param>
+    /// <param name="payment">Stored NOWPayments row for a tenant purchase or renewal, with an original price quote.</param>
+    /// <param name="Source">Internal trigger label. Manual checks always require a fresh provider lookup.</param>
     /// <param name="CancellationToken">Cancellation Token for database, wallet, panel, and Telegram operations.</param>
-    /// <returns>settlement result INDICATING whether the tenant order was applied or HAD already been fulfilled.</returns>
+    /// <returns>Applied or previously completed for a proven order; otherwise a refusal without new settlement.</returns>
     /// <remarks>
-    /// this method intentionally does not credit the customer wallet. it creates the ORDERED account, credits
-    /// the tenant owner profit, Writes the general wallet ledger, and NOTIFIES the sales assistant. Manual
-    /// super-admin sources force a fresh NOWPayments provider lookup and return
-    /// <see cref="NowPaymentsSettlementStatus.ProviderNotPaid"/> unless the provider reports a paid status.
+    /// Matches both users.db keys and rechecks the stored whole-toman sale under the fulfillment gate before
+    /// XUI and owner profit. An inquiry must prove invoice, order, payment, quote and full crypto transfer.
+    /// Hold the invoice lease before the order lease; manual and owner checks always refresh the exact quote.
+    /// Unknown outcomes never authorize a second invoice, wallet credit, or automatic provisioning retry.
     /// </remarks>
     /// <param name="retryAuthorization">
     /// Optional typed durable authorization from an authenticated owner, super-admin, or reviewed recovery.
     /// Null marks automatic/provider-driven settlement, which can never allocate a new retry generation.
     /// </param>
+    /// <example><code>await ApplyPaidTenantOrderAsync(payment, "manual-check", token);</code></example>
+    /// <exception cref="OperationCanceledException">The caller cancelled the provider or database work.</exception>
     public async Task<NowPaymentsSettlementResult> ApplyPaidTenantOrderAsync(
         SwapinoPaymentInfo payment,
         string Source,
@@ -9752,15 +9781,20 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
         if (payment == null)
             return NowPaymentsSettlementResult.NotFound();
 
+        using var invoiceLease = await NowPaymentsSettlementService.EnterPaymentGateAsync(payment.Id, CancellationToken);
         payment = await _workflow.ReadAsync(async db => await db.SwapinoPaymentInfos.SingleAsync(x => x.Id == payment.Id, CancellationToken));
         await _workflow.ReloadAsync(payment, CancellationToken);
         if (!Adminbot.Domain.Payments.PaymentPurposePolicy.CanFulfillAsTenantDirectOrder(payment.PaymentPurpose))
             return NowPaymentsSettlementResult.ProviderNotPaid();
 
-
+        var order = await _workflow.ReadAsync(db => db.TenantBotOrders.SingleOrDefaultAsync(
+            x => x.Id == payment.TenantBotOrderId && x.OrderId == payment.OrderId, CancellationToken));
+        if (order == null)
+            return NowPaymentsSettlementResult.NotFound();
 
         var data = payment.GetNowPaymentsData();
-        var requiresProviderRefresh = Source?.IndexOf("manual", StringComparison.OrdinalIgnoreCase) >= 0;
+        var requiresProviderRefresh = Source?.IndexOf("manual", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            Source == OwnerGatewayRecoverySource;
         if (requiresProviderRefresh || !NowPaymentsStatuses.IsPaid(data.PaymentStatus ?? payment.PaymentStatus))
         {
             NowPaymentsPaymentStatusResult remoteStatus = null;
@@ -9768,34 +9802,31 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
             {
                 remoteStatus = await REFRESHTENANTNOWPAYMENTSSTATUSASYNC(payment, data, CancellationToken);
             }
+            catch (OperationCanceledException) when (CancellationToken.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
                 payment.ErrorCode = "nowpayments_provider_check_failed";
-                payment.ErrorMessage = $"NOWPayments provider check failed before tenant fulfillment. {ex.Message}";
+                payment.ErrorMessage = $"Provider inquiry failed ({ex.GetType().Name}).";
                 await _workflow.SaveAsync(CancellationToken);
                 return NowPaymentsSettlementResult.ProviderNotPaid();
             }
 
-            if (remoteStatus != null)
-            {
-                data.Apply(remoteStatus);
-                payment.SetNowPaymentsData(data);
-                await _workflow.SaveAsync(CancellationToken);
-            }
+            var verification = payment.VerifyInquiry(data, remoteStatus);
+            if (!verification.IsVerified)
+                return verification.ErrorCode == "provider_not_paid" || remoteStatus == null
+                    ? NowPaymentsSettlementResult.ProviderNotPaid()
+                    : NowPaymentsSettlementResult.InvalidAmount();
 
-            var providerReportedPaid = remoteStatus != null &&
-                                       NowPaymentsStatuses.IsPaid(remoteStatus.payment_status ?? data.PaymentStatus);
-            if (!providerReportedPaid && (requiresProviderRefresh || !NowPaymentsStatuses.IsPaid(data.PaymentStatus ?? payment.PaymentStatus)))
-                return NowPaymentsSettlementResult.ProviderNotPaid();
+            data.Apply(remoteStatus);
+            payment.SetNowPaymentsData(data);
+            payment.PaidAtUtc ??= DateTime.UtcNow;
+            payment.ErrorCode = null;
+            payment.ErrorMessage = null;
+            await _workflow.SaveAsync(CancellationToken);
         }
 
-        var order = await _workflow.ReadAsync(async db => await db.TenantBotOrders.FirstOrDefaultAsync(
-            x => x.Id == payment.TenantBotOrderId || x.OrderId == payment.OrderId,
-            CancellationToken));
-        if (order == null)
-            return NowPaymentsSettlementResult.NotFound();
-
-        return await FULFILLPAIDTENANTORDERASYNC(order, Source, null, payment, false, CancellationToken, retryAuthorization);
+        return await FULFILLPAIDTENANTORDERASYNC(order, Source, null, payment, false, CancellationToken, retryAuthorization,
+            gatewayReceipt: (PaymentGateway.NowPayments, payment.Id));
     }
 
     /// <summary>
@@ -9955,10 +9986,13 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// <returns>A settlement result with owner-wallet before/after balances when fulfillment succeeds.</returns>
     /// <param name="provisionalReview">Optional actor/bot/chat-bound second confirmation for same-client tenant-card recovery.
     /// Fresh GET/payment proof is repeated under the order gate before any saga or financial effect; null cannot reopen manual review.</param>
+    /// <param name="gatewayReceipt">Optional provider and local users.db invoice id for a freshly verified
+    /// gateway payment. Wallet, reviewed receipt recovery and card flows use their own durable evidence.</param>
     /// <remarks>
     /// Idempotency:
     /// callback, customer check, and manual paths share a gate for the same tenant order and reload the order before checking
-    /// <see cref="TenantBotOrder.IsFulfilled" />. Renewal orders are routed to the durable renewal saga before the
+    /// <see cref="TenantBotOrder.IsFulfilled" />. Direct provider callbacks require a typed receipt. Operator
+    /// recovery rechecks committed funding under this lock. Renewal orders enter their durable saga before the
     /// account-creation branch. A completed order returns without creating/updating XUI, mutating an owner wallet, or
     /// appending another ledger entry. Before a paid purchase mutates XUI, its unlimited plan must still be enabled and
     /// tenant-visible; a hidden or removed plan fails the order without creating an account or settling owner funds.
@@ -9973,6 +10007,9 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// On success, bot-wallet receipt balances and read-only website-wallet observations are persisted with the
     /// fulfilled order so provider-specific payment audits remain accurate when delivered after a restart.
     /// </remarks>
+    /// <example><code>await FULFILLPAIDTENANTORDERASYNC(order, "ipn", payment, null, false, token,
+    ///     gatewayReceipt: (PaymentGateway.HooshPay, payment.Id));</code></example>
+    /// <exception cref="OperationCanceledException">The caller cancels acquisition or downstream work.</exception>
     private async Task<NowPaymentsSettlementResult> FULFILLPAIDTENANTORDERASYNC(
         TenantBotOrder order,
         string Source,
@@ -9981,7 +10018,8 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
         bool DEBITOWNERBASECOST,
         CancellationToken CancellationToken,
         TenantProvisioningRetryAuthorization retryAuthorization = null,
-        TenantCardReviewedRecoveryRequest provisionalReview = null)
+        TenantCardReviewedRecoveryRequest provisionalReview = null,
+        (PaymentGateway Gateway, int PaymentId)? gatewayReceipt = null)
     {
         using var tenantFulfillmentGateLease = await TenantFulfillmentGate.EnterAsync(order.Id.ToString(CultureInfo.InvariantCulture), CancellationToken);
         try
@@ -9992,6 +10030,20 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
             if (order == null)
                 return NowPaymentsSettlementResult.NotFound();
             await _workflow.ReloadAsync(order, CancellationToken);
+            // Reloaded state can select a different provider than the callback waiting for this order gate.
+            // Do not even acknowledge a completed sale against another provider's receipt.
+            if (gatewayReceipt.HasValue &&
+                !await HasDurablePaidTenantOrderEvidenceAsync(order, CancellationToken, gatewayReceipt))
+            {
+                _logger.LogWarning(
+                    "Tenant gateway receipt rejected before fulfillment. TenantOrderId={OrderRowId} Gateway={Gateway} PaymentId={PaymentId}",
+                    order.Id, gatewayReceipt.Value.Gateway, gatewayReceipt.Value.PaymentId);
+                return NowPaymentsSettlementResult.ProviderNotPaid();
+            }
+            if (!gatewayReceipt.HasValue && order.PaymentProvider != "wallet" &&
+                !string.Equals(order.PaymentProvider, "tenant_card", StringComparison.OrdinalIgnoreCase) &&
+                !await HasDurablePaidTenantOrderEvidenceAsync(order, CancellationToken))
+                return NowPaymentsSettlementResult.ProviderNotPaid();
             if (order.IsFulfilled)
                 return NowPaymentsSettlementResult.AlreadyAdded(order.OwnerBalanceAfter ?? 0);
 
@@ -11587,14 +11639,19 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// and Sales Assistant final confirmation.
     /// Provisional purchases parked in manual review are redirected to the separate reviewed-recovery UI before
     /// receipt approval is changed. They are not amount failures and Verify payment must not reopen their saga.
+    /// Direct orders require a reciprocal local invoice and the selected provider's authoritative check.
+    /// A public order id alone is not proof. A wallet-funded order may resume only against its original receipt.
     /// </remarks>
+    /// <example><code>await service.CONFIRMTENANTORDERBYSUPERADMINASYNC(orderId, message.From.Id, token);</code></example>
+    /// <exception cref="OperationCanceledException">The operator update is cancelled during verification or delivery.</exception>
     public async Task<string> CONFIRMTENANTORDERBYSUPERADMINASYNC(
         string orderId,
         long superAdminTelegramUserId,
         CancellationToken CancellationToken)
     {
         orderId = orderId?.Trim();
-        if (string.IsNullOrWhiteSpace(orderId))
+        if (string.IsNullOrWhiteSpace(orderId) || superAdminTelegramUserId <= 0 ||
+            _appConfig.AdminsUserIds?.Contains(superAdminTelegramUserId) != true)
             return null;
 
         var order = await _workflow.ReadAsync(async db => await db.TenantBotOrders.FirstOrDefaultAsync(x => x.OrderId == orderId, CancellationToken));
@@ -11651,76 +11708,41 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
 
             settlement = await FULFILLPAIDTENANTORDERASYNC(order, "super-admin-orderid-manual", null, null, true, CancellationToken, retryAuthorization);
         }
+        else if (order.PaymentProvider == "wallet")
+        {
+            // This path can consume an existing funding receipt, never authorize a new debit.
+            settlement = await FULFILLPAIDTENANTORDERASYNC(order, "super-admin-orderid-manual", null, null, false,
+                CancellationToken, retryAuthorization);
+        }
         else
         {
-            var hooshPay = await _workflow.ReadAsync(async db => await db.HooshPayPaymentInfos.FirstOrDefaultAsync(
-                x => x.TenantBotOrderId == order.Id || x.OrderId == order.OrderId,
-                CancellationToken));
-            if (hooshPay != null)
+            const string source = "super-admin-orderid-manual";
+            var link = await ReadTenantGatewayProofAsync(order, CancellationToken);
+            settlement = link?.Gateway switch
             {
-                settlement = await ApplyPaidTenantOrderAsync(hooshPay, "super-admin-orderid-manual", CancellationToken, retryAuthorization);
-            }
-            else
-            {
-                var uniquePay = await _workflow.ReadAsync(async db => await db.UniquePayPaymentInfos.FirstOrDefaultAsync(
-                    x => x.TenantBotOrderId == order.Id || x.HashId == order.OrderId,
-                    CancellationToken));
-                if (uniquePay != null)
-                {
-                    var inquiry = await _uniquePay.CheckInvoiceAsync(uniquePay.HashId, CancellationToken);
-                    uniquePay.Apply(
-                        inquiry,
-                        DateTime.UtcNow.AddSeconds(Math.Clamp(_appConfig.UniquePayReconciliationIntervalSeconds, 10, 3600)));
-                    var providerTerminalStatus = UniquePayStatuses.GetProviderTerminalStatus(inquiry.Invoice);
-                    if (providerTerminalStatus != null)
-                    {
-                        uniquePay.PaymentStatus = providerTerminalStatus;
-                        uniquePay.ErrorCode = $"provider_{providerTerminalStatus}";
-                        uniquePay.ErrorMessage = "UniquePay reported a terminal unpaid invoice state.";
-                        uniquePay.NextInquiryAtUtc = null;
-                    }
-                    else if (UniquePayPaymentVerifier.IsVerifiedPaid(uniquePay, inquiry, out var errorCode))
-                    {
-                        uniquePay.ErrorCode = null;
-                        uniquePay.ErrorMessage = null;
-                        uniquePay.PaymentStatus = UniquePayStatuses.Paid;
-                        uniquePay.PaidAtUtc ??= DateTime.UtcNow;
-                        uniquePay.NextInquiryAtUtc = null;
-                    }
-                    else
-                    {
-                        uniquePay.ErrorCode = errorCode;
-                        uniquePay.ErrorMessage = errorCode == "provider_not_paid"
-                            ? null
-                            : "UniquePay verification failed.";
-                        if (errorCode != "provider_not_paid")
-                        {
-                            uniquePay.PaymentStatus = UniquePayStatuses.Failed;
-                            uniquePay.NextInquiryAtUtc = null;
-                        }
-                    }
-                    await _workflow.SaveAsync(CancellationToken);
-                    settlement = await ApplyPaidTenantOrderAsync(uniquePay, "super-admin-orderid-manual", CancellationToken, retryAuthorization);
-                }
-                else
-                {
-                var nowPayments = await _workflow.ReadAsync(async db => await db.SwapinoPaymentInfos.FirstOrDefaultAsync(
-                    x => x.TenantBotOrderId == order.Id || x.OrderId == order.OrderId,
-                    CancellationToken));
-                settlement = nowPayments != null
-                    ? await ApplyPaidTenantOrderAsync(nowPayments, "super-admin-orderid-manual", CancellationToken, retryAuthorization)
-                    : await FULFILLPAIDTENANTORDERASYNC(order, "super-admin-orderid-manual", null, null, false, CancellationToken, retryAuthorization);
-                }
-            }
+                PaymentGateway.HooshPay => await RecoverHooshPayOrderAsync(order, source, retryAuthorization, CancellationToken),
+                PaymentGateway.Tetraminator => await RecoverTetraminatorOrderAsync(order, source, retryAuthorization, CancellationToken),
+                PaymentGateway.NowPayments => await RecoverNowPaymentsOrderAsync(order, source, retryAuthorization, CancellationToken),
+                PaymentGateway.AtlasPay => await _atlasPayReconciliation.ReconcilePaymentAsync(
+                    link.Id, source, true, CancellationToken, superAdminTelegramUserId),
+                PaymentGateway.UniquePay => await _serviceProvider.GetRequiredService<UniquePayReconciliationHostedService>()
+                    .ReconcilePaymentAsync(link.Id, source, allowTerminalRecheck: true, CancellationToken),
+                _ => NowPaymentsSettlementResult.ProviderNotPaid()
+            };
+            // AtlasPay and UniquePay may have completed delivery in a separate scope.
+            await _workflow.ReloadAsync(order, CancellationToken);
         }
 
-        var note = settlement?.Status == NowPaymentsSettlementStatus.Applied
-            ? "سفارش تایید و پردازش شد."
-            : settlement?.Status == NowPaymentsSettlementStatus.AlreadyAdded
-                ? "این سفارش قبلاً پردازش شده بود؛ تحویل دوباره ساخته نشد."
-                : IsTenantFulfillmentTimeout(order.ErrorMessage)
-                    ? "تایید ثبت شد، اما پنل ساخت اکانت timeout داد. همین OrderId را چند دقیقه دیگر دوباره بررسی کنید."
-                    : "تایید ثبت شد، اما تکمیل سفارش موفق نبود. خطای سفارش را بررسی کنید.";
+        var note = settlement?.Status switch
+        {
+            NowPaymentsSettlementStatus.Applied when order.IsFulfilled => "سفارش تایید و پردازش شد.",
+            NowPaymentsSettlementStatus.AlreadyAdded when order.IsFulfilled =>
+                "این سفارش قبلاً پردازش شده بود؛ تحویل دوباره ساخته نشد.",
+            _ when !order.PaidAtUtc.HasValue => "پرداخت سفارش تأیید نشد. ارتباط فاکتور و وضعیت درگاه را بررسی کنید.",
+            _ when IsTenantFulfillmentTimeout(order.ErrorMessage) =>
+                "پرداخت ثبت شده اما نتیجه تحویل نامشخص است. وضعیت همین سفارش را بعداً بررسی کنید.",
+            _ => "پرداخت ثبت شده است، اما تحویل سفارش تأیید نشد. وضعیت سفارش را بررسی کنید."
+        };
 
         return BUILDSUPERADMINTENANTORDERRESULTTEXT(order, settlement, note);
     }
@@ -11885,7 +11907,13 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// orders are never built or charged again; their stored account details are resent to the buyer instead.
     /// Unpaid/unavailable Tetraminator inquiries redisplay both saved routes, bot first then online;
     /// neither redisplay creates an invoice or changes the existing settlement authorization.
+    /// Provider requests require a fresh bidirectional invoice link for this store, customer and immutable sale.
+    /// Only matching responses can update the payment status. The order gate separately verifies funding.
+    /// Tenant UniquePay checks wait for the same invoice lease as provider triggers, then reload the order
+    /// from the completed scope before showing a stored delivery or a pending payment link.
     /// </remarks>
+    /// <example><code>await CheckTenantOrderAsync(client, chatId, order.Id, callback.From.Id, token);</code></example>
+    /// <exception cref="OperationCanceledException">The update or provider inquiry is cancelled by the caller.</exception>
     private async Task CheckTenantOrderAsync(ITelegramBotClient botClient, ChatId ChatId, int ORDERDBID, long CustomerTelegramUserId, CancellationToken CancellationToken)
     {
         var order = await _workflow.ReadAsync(async db => await db.TenantBotOrders.FirstOrDefaultAsync(
@@ -11953,11 +11981,18 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
             return;
         }
 
-        if (order.AtlasPayPaymentInfoId.HasValue ||
-            string.Equals(order.PaymentProvider, "AtlasPay", StringComparison.OrdinalIgnoreCase))
+        // Reject swapped or superseded invoice ids before asking a gateway or exposing a payment URL.
+        var link = await ReadTenantGatewayProofAsync(order, CancellationToken);
+        if (link == null)
+        {
+            await botClient.SendMessage(ChatId, "فاکتور پرداخت این سفارش پیدا نشد.", cancellationToken: CancellationToken);
+            return;
+        }
+
+        if (link.Gateway == PaymentGateway.AtlasPay)
         {
             var atlasPayment = await _workflow.ReadAsync(async db => await db.AtlasPayPaymentInfos.AsNoTracking().FirstOrDefaultAsync(x =>
-                (x.Id == order.AtlasPayPaymentInfoId || x.TenantBotOrderId == order.Id) &&
+                x.Id == link.Id &&
                 x.TenantBotOrderId == order.Id && x.TelegramUserId == CustomerTelegramUserId && x.BotId == order.TenantBotId,
                 CancellationToken));
             if (atlasPayment == null)
@@ -11991,11 +12026,16 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
             return;
         }
 
-        if (order.UniquePayPaymentInfoId.HasValue ||
-            string.Equals(order.PaymentProvider, "UniquePay", StringComparison.OrdinalIgnoreCase))
+        if (link.Gateway == PaymentGateway.UniquePay)
         {
-            var uniquePayment = await _workflow.ReadAsync(async db => await db.UniquePayPaymentInfos.FirstOrDefaultAsync(
-                x => x.Id == order.UniquePayPaymentInfoId || x.TenantBotOrderId == order.Id,
+            // A separate workflow handles settlement while holding the per-invoice gate. In particular,
+            // never mutate a detached payment here after an administrator or worker has claimed it.
+            var settlement = await _serviceProvider.GetRequiredService<UniquePayReconciliationHostedService>()
+                .ReconcileProviderTriggerAsync(link.Id, "manual-check", CancellationToken);
+            await _workflow.ReloadAsync(order, CancellationToken);
+            var uniquePayment = await _workflow.ReadAsync(async db => await db.UniquePayPaymentInfos.AsNoTracking().FirstOrDefaultAsync(
+                x => x.Id == link.Id && x.TenantBotOrderId == order.Id && x.TelegramUserId == CustomerTelegramUserId &&
+                    x.BotId == BotContextAccessor.CurrentBotId && x.Id == order.UniquePayPaymentInfoId,
                 CancellationToken));
             if (uniquePayment == null)
             {
@@ -12003,84 +12043,29 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
                 return;
             }
 
-            try
+            if (order.IsFulfilled || settlement.Status == NowPaymentsSettlementStatus.Applied)
             {
-                var inquiry = await _uniquePay.CheckInvoiceAsync(uniquePayment.HashId, CancellationToken);
-                uniquePayment.Apply(
-                    inquiry,
-                    DateTime.UtcNow.AddSeconds(Math.Clamp(_appConfig.UniquePayReconciliationIntervalSeconds, 10, 3600)));
-                var providerTerminalStatus = UniquePayStatuses.GetProviderTerminalStatus(inquiry.Invoice);
-                if (providerTerminalStatus != null)
-                {
-                    uniquePayment.PaymentStatus = providerTerminalStatus;
-                    uniquePayment.ErrorCode = $"provider_{providerTerminalStatus}";
-                    uniquePayment.ErrorMessage = "UniquePay reported a terminal unpaid invoice state.";
-                    uniquePayment.NextInquiryAtUtc = null;
-                    uniquePayment.UpdatedAtUtc = DateTime.UtcNow;
-                    await _workflow.SaveAsync(CancellationToken);
-                    await botClient.SendMessage(
-                        ChatId,
-                        string.Equals(providerTerminalStatus, UniquePayStatuses.Expired, StringComparison.Ordinal)
-                            ? "مهلت فاکتور یونیک‌پی این سفارش منقضی شده و سفارش تحویل نشد."
-                            : string.Equals(providerTerminalStatus, UniquePayStatuses.Cancelled, StringComparison.Ordinal)
-                                ? "فاکتور یونیک‌پی این سفارش لغو شده و سفارش تحویل نشد."
-                                : "فاکتور یونیک‌پی ناموفق اعلام شد و سفارش تحویل نشد.",
-                        cancellationToken: CancellationToken);
-                    return;
-                }
+                await SENDTENANTSETTLEMENTCHECKRESULTASYNC(botClient, ChatId, order, settlement, CancellationToken);
+                return;
+            }
 
-                var verified = UniquePayPaymentVerifier.IsVerifiedPaid(uniquePayment, inquiry, out var errorCode);
-                uniquePayment.ErrorCode = verified || errorCode == "provider_not_paid" ? null : errorCode;
-                uniquePayment.ErrorMessage = verified || errorCode == "provider_not_paid" ? null : "UniquePay verification failed.";
-                if (verified)
-                {
-                    uniquePayment.PaymentStatus = UniquePayStatuses.Paid;
-                    uniquePayment.PaidAtUtc ??= DateTime.UtcNow;
-                    uniquePayment.NextInquiryAtUtc = null;
-                    order.PaymentStatus = TenantBotOrderStatuses.Paid;
-                    order.UpdatedAtUtc = DateTime.UtcNow;
-                }
-                else if (errorCode != "provider_not_paid")
-                {
-                    uniquePayment.PaymentStatus = UniquePayStatuses.Failed;
-                    uniquePayment.NextInquiryAtUtc = null;
-                }
-                await _workflow.SaveAsync(CancellationToken);
-
-                if (verified)
-                {
-                    var settlement = await ApplyPaidTenantOrderAsync(uniquePayment, "manual-check", CancellationToken);
-                    await SENDTENANTSETTLEMENTCHECKRESULTASYNC(botClient, ChatId, order, settlement, CancellationToken);
-                    return;
-                }
-
+            var providerTerminalStatus = uniquePayment.PaymentStatus;
+            if (UniquePayStatuses.IsTerminal(providerTerminalStatus))
+            {
                 await botClient.SendMessage(
                     ChatId,
-                    errorCode == "provider_not_paid"
-                        ? "پرداخت یونیک‌پی هنوز تایید نشده است."
-                        : "اطلاعات پرداخت یونیک‌پی با سفارش تطبیق نداشت و سفارش تحویل نشد.",
-                    replyMarkup: errorCode == "provider_not_paid"
-                        ? BuildTenantPaymentKeyboard(order, uniquePayment.PaymentLink)
-                        : null,
+                    string.Equals(providerTerminalStatus, UniquePayStatuses.Expired, StringComparison.Ordinal)
+                        ? "مهلت فاکتور یونیک‌پی این سفارش منقضی شده و سفارش تحویل نشد."
+                        : string.Equals(providerTerminalStatus, UniquePayStatuses.Cancelled, StringComparison.Ordinal)
+                            ? "فاکتور یونیک‌پی این سفارش لغو شده و سفارش تحویل نشد."
+                            : "فاکتور یونیک‌پی ناموفق اعلام شد و سفارش تحویل نشد.",
                     cancellationToken: CancellationToken);
                 return;
             }
-            catch (Exception ex)
+
+            var errorCode = uniquePayment.ErrorCode;
+            if (errorCode is "provider_check_failed" or "provider_check_inconclusive")
             {
-                uniquePayment.ErrorCode = "provider_inquiry_failed";
-                uniquePayment.ErrorMessage = ex.Message;
-                uniquePayment.NextInquiryAtUtc = DateTime.UtcNow.AddSeconds(Math.Clamp(
-                    _appConfig.UniquePayReconciliationIntervalSeconds,
-                    10,
-                    3600));
-                uniquePayment.UpdatedAtUtc = DateTime.UtcNow;
-                await _workflow.SaveAsync(CancellationToken);
-                _logger.LogWarning(
-                    ex,
-                    "Tenant UniquePay customer inquiry failed. tenantBotId={TenantBotId}, orderId={OrderId}, paymentId={PaymentId}",
-                    order.TenantBotId,
-                    order.OrderId,
-                    uniquePayment.Id);
                 await botClient.SendMessage(
                     ChatId,
                     "فعلاً امکان استعلام یونیک‌پی وجود ندارد. کمی بعد دوباره دکمه بررسی وضعیت را بزنید.",
@@ -12088,13 +12073,23 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
                     cancellationToken: CancellationToken);
                 return;
             }
+
+            await botClient.SendMessage(
+                ChatId,
+                errorCode == "provider_not_paid"
+                    ? "پرداخت یونیک‌پی هنوز تایید نشده است."
+                    : "اطلاعات پرداخت یونیک‌پی با سفارش تطبیق نداشت و سفارش تحویل نشد.",
+                replyMarkup: errorCode == "provider_not_paid"
+                    ? BuildTenantPaymentKeyboard(order, uniquePayment.PaymentLink)
+                    : null,
+                cancellationToken: CancellationToken);
+            return;
         }
 
-        if (order.TetraminatorPaymentInfoId.HasValue ||
-            string.Equals(order.PaymentProvider, "Tetraminator", StringComparison.OrdinalIgnoreCase))
+        if (link.Gateway == PaymentGateway.Tetraminator)
         {
             var tetraminatorPayment = await _workflow.ReadAsync(async db => await db.TetraminatorPaymentInfos.FirstOrDefaultAsync(
-                x => x.Id == order.TetraminatorPaymentInfoId || x.TenantBotOrderId == order.Id,
+                x => x.Id == link.Id && x.TenantBotOrderId == order.Id,
                 CancellationToken));
             if (tetraminatorPayment == null || string.IsNullOrWhiteSpace(tetraminatorPayment.PayId))
             {
@@ -12105,19 +12100,9 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
             try
             {
                 var inquiry = await _tetraminator.InquiryAsync(tetraminatorPayment.PayId, CancellationToken);
-                tetraminatorPayment.RawResponseJson = JsonConvert.SerializeObject(inquiry);
-                tetraminatorPayment.Apply(inquiry);
-                var verified = TetraminatorPaymentVerifier.IsVerifiedPaid(tetraminatorPayment, inquiry, out var errorCode);
-                tetraminatorPayment.ErrorCode = errorCode;
-                tetraminatorPayment.ErrorMessage = verified ? null : errorCode;
-                if (verified)
-                {
-                    tetraminatorPayment.PaymentStatus = TetraminatorStatuses.Paid;
-                    tetraminatorPayment.PaidAtUtc ??= DateTime.UtcNow;
-                    order.PaymentStatus = TenantBotOrderStatuses.Paid;
-                    order.UpdatedAtUtc = DateTime.UtcNow;
-                }
-                await _workflow.SaveAsync(CancellationToken);
+                var proof = await _workflow.RecordTetraminatorAsync(tetraminatorPayment, inquiry, CancellationToken);
+                var verified = proof.IsVerified;
+                var errorCode = proof.ErrorCode;
 
                 if (verified)
                 {
@@ -12136,15 +12121,13 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
                     cancellationToken: CancellationToken);
                 return;
             }
-            catch (Exception ex)
+            catch (OperationCanceledException) when (CancellationToken.IsCancellationRequested) { throw; }
+            catch (TetraminatorApiException ex)
             {
-                tetraminatorPayment.ErrorCode = "provider_inquiry_failed";
-                tetraminatorPayment.ErrorMessage = ex.Message;
-                tetraminatorPayment.UpdatedAtUtc = DateTime.UtcNow;
-                await _workflow.SaveAsync(CancellationToken);
+                // A transient read error is not a new payment observation. A webhook may have settled it.
                 _logger.LogWarning(
-                    ex,
-                    "Tenant Tetraminator customer inquiry failed. tenantBotId={TenantBotId}, orderId={OrderId}, paymentId={PaymentId}",
+                    "Tenant Tetraminator customer inquiry failed. type={ErrorType}, tenantBotId={TenantBotId}, orderId={OrderId}, paymentId={PaymentId}",
+                    ex.GetType().Name,
                     order.TenantBotId,
                     order.OrderId,
                     tetraminatorPayment.Id);
@@ -12157,13 +12140,10 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
             }
         }
 
-        var payment = await _workflow.ReadAsync(async db => await db.HooshPayPaymentInfos.FirstOrDefaultAsync(
-            x => x.Id == order.HooshPayPaymentInfoId || x.TenantBotOrderId == order.Id,
-            CancellationToken));
-        if (payment == null && order.NowPaymentsPaymentInfoId.HasValue)
+        if (link.Gateway == PaymentGateway.NowPayments)
         {
             var CRYPTOPAYMENT = await _workflow.ReadAsync(async db => await db.SwapinoPaymentInfos.FirstOrDefaultAsync(
-                x => x.Id == order.NowPaymentsPaymentInfoId.Value || x.TenantBotOrderId == order.Id,
+                x => x.Id == link.Id && x.TenantBotOrderId == order.Id,
                 CancellationToken));
             if (CRYPTOPAYMENT == null)
             {
@@ -12171,25 +12151,10 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
                 return;
             }
 
-            var Data = CRYPTOPAYMENT.GetNowPaymentsData();
-            var status = await _nowPayments.FindPaymentStatusByInvoiceOrOrderAsync(
-                Data.InvoiceId,
-                CRYPTOPAYMENT.OrderId,
-                CancellationToken);
-            if (status != null)
+            // A single provider lookup uses the captured payment id, falling back to the invoice only when absent.
+            var settlement = await ApplyPaidTenantOrderAsync(CRYPTOPAYMENT, "manual-check", CancellationToken);
+            if (settlement.Status != NowPaymentsSettlementStatus.ProviderNotPaid)
             {
-                Data.Apply(status);
-                CRYPTOPAYMENT.SetNowPaymentsData(Data);
-                order.PaymentStatus = NowPaymentsStatuses.IsPaid(Data.PaymentStatus)
-                    ? TenantBotOrderStatuses.Paid
-                    : TenantBotOrderStatuses.Pending;
-                order.UpdatedAtUtc = DateTime.UtcNow;
-                await _workflow.SaveAsync(CancellationToken);
-            }
-
-            if (NowPaymentsStatuses.IsPaid(CRYPTOPAYMENT.PaymentStatus))
-            {
-                var settlement = await ApplyPaidTenantOrderAsync(CRYPTOPAYMENT, "manual-check", CancellationToken);
                 await SENDTENANTSETTLEMENTCHECKRESULTASYNC(botClient, ChatId, order, settlement, CancellationToken);
                 return;
             }
@@ -12202,32 +12167,35 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
                 cancellationToken: CancellationToken);
             return;
         }
+        var payment = link.Gateway != PaymentGateway.HooshPay ? null :
+            await _workflow.ReadAsync(db => db.HooshPayPaymentInfos.SingleOrDefaultAsync(
+                x => x.Id == link.Id && x.TenantBotOrderId == order.Id, CancellationToken));
         if (payment == null || string.IsNullOrWhiteSpace(payment.InvoiceUid))
         {
             await botClient.SendMessage(ChatId, "فاکتور پرداخت این سفارش پیدا نشد.", cancellationToken: CancellationToken);
             return;
         }
 
-        // manual checks REUSE HooshPay Verify, then Run the same fulfillment path as ipn.
-        var Verify = await _hooshPay.VerifyInvoiceAsync(payment.InvoiceUid, CancellationToken);
-        payment.RawResponseJson = JsonConvert.SerializeObject(Verify);
-        payment.Apply(Verify?.data);
-        order.PaymentStatus = HooshPayStatuses.IsPaid(payment.PaymentStatus) || Verify?.paid == true
-            ? TenantBotOrderStatuses.Paid
-            : TenantBotOrderStatuses.Pending;
-        order.UpdatedAtUtc = DateTime.UtcNow;
-        await _workflow.SaveAsync(CancellationToken);
-
-        if (Verify?.paid == true || HooshPayStatuses.IsPaid(payment.PaymentStatus))
+        // Preserve the issued UID and contract until the official verification is authenticated and matched.
+        var response = await _hooshPay.VerifyInvoiceAsync(payment.InvoiceUid, CancellationToken);
+        var verification = await _workflow.RecordHooshPayAsync(payment, response, CancellationToken);
+        if (verification.IsVerified)
         {
             var settlement = await ApplyPaidTenantOrderAsync(payment, "manual-check", CancellationToken);
             await SENDTENANTSETTLEMENTCHECKRESULTASYNC(botClient, ChatId, order, settlement, CancellationToken);
             return;
         }
 
+        if (verification.ErrorCode != "provider_not_paid")
+        {
+            await botClient.SendMessage(ChatId, "اطلاعات پرداخت با سفارش تطبیق نداشت و سفارش تحویل نشد.",
+                cancellationToken: CancellationToken);
+            return;
+        }
+
         await botClient.SendMessage(
             ChatId,
-            $"پرداخت هنوز تایید نشده است.\nوضعیت فعلی: <code>{Html(payment.PaymentStatus)}</code>",
+            $"پرداخت هنوز تایید نشده است.\nوضعیت فعلی: <code>{Html(response?.data?.status)}</code>",
             parseMode: ParseMode.Html,
             replyMarkup: BuildTenantPaymentKeyboard(order, payment),
             cancellationToken: CancellationToken);

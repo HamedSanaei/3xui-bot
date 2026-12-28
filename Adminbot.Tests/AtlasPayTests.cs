@@ -301,6 +301,9 @@ public sealed partial class ConcurrencyTests
         Assert.False(manual); Assert.Equal("provider_not_paid", error);
     }
 
+    /// <summary>Both provider success states remain eligible when the identity and amount agree.</summary>
+    /// <param name="status">Official confirmed or settled status with no manual hold or reported shortfall.</param>
+    /// <remarks>A matching synthetic provider reply is sufficient for eligibility, not itself a wallet receipt.</remarks>
     [Theory]
     [InlineData("confirmed")]
     [InlineData("settled")]
@@ -311,6 +314,29 @@ public sealed partial class ConcurrencyTests
         Assert.True(AtlasPayPaymentVerifier.IsVerifiedForAutomaticSettlement(payment, response, out var error, out var manual));
         Assert.Null(error); Assert.False(manual);
     }
+
+    /// <summary>A provider-confirmed net receipt covers principal; a receipt below principal requires review.</summary>
+    /// <param name="received">Optional receipt in whole toman for 250,000 principal and a 250,123 gross invoice.</param>
+    /// <param name="allowed">True for the original principal or more, or an omitted optional receipt amount.</param>
+    /// <remarks>Both order totals match. The displayed fee is not wallet principal. The provider sets no hold.</remarks>
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData(250_123L, true)]
+    [InlineData(250_122L, true)]
+    [InlineData(250_000L, true)]
+    [InlineData(249_999L, false)]
+    public void AtlasPay_automatic_verification_never_ignores_explicit_shortfall(long? received, bool allowed)
+    {
+        var response = VerifiedAtlasResponse("confirmed", paid: true, manual: false);
+        response.ActualReceivedAmountToman = received;
+        Assert.Equal(allowed, AtlasPayPaymentVerifier.IsVerifiedForAutomaticSettlement(
+            VerifiedAtlasPayment(), response, out var error, out var review));
+        Assert.Equal(!allowed, review);
+        Assert.Equal(allowed ? null : "requires_manual_delivery", error);
+    }
+
+    /// <summary>An explicit manual-delivery flag prevents settlement even on a reported paid order.</summary>
+    /// <remarks>The amount actually received is below the issued total. The receipt must remain on hold.</remarks>
     [Fact]
     public void AtlasPay_requires_manual_delivery_blocks_even_paid_success()
     {
@@ -1590,6 +1616,8 @@ public sealed partial class ConcurrencyTests
     /// <remarks>
     /// XUI points at an unreachable address so any accidental XUI mutation fails loudly. The manual-review state
     /// is terminal for automatic settlement: the second reconciliation returns before any further provider inquiry.
+    /// The response has the correct identity but a different order total. Preserve the manual flag and
+    /// received amount only, not its status or the provider's mismatched total.
     /// </remarks>
     [Fact]
     public async Task AtlasPay_tenant_renewal_manual_delivery_never_fulfills_or_mutates_financial_state()
@@ -1637,6 +1665,10 @@ public sealed partial class ConcurrencyTests
             var payment = await db.AtlasPayPaymentInfos.SingleAsync(x => x.Id == paymentId);
             var order = await db.TenantBotOrders.SingleAsync(x => x.Id == orderId);
             Assert.True(payment.RequiresManualDelivery); Assert.Equal(45000, payment.ActualReceivedAmountToman);
+            Assert.Equal("total_amount_mismatch", payment.ErrorCode);
+            Assert.Equal(60_123, payment.TotalAmountToman);
+            Assert.Equal("awaiting_payment", payment.ProviderStatus);
+            Assert.Null(payment.PaidAtUtc);
             Assert.Equal(AtlasPaySettlementStates.ManualReview, payment.SettlementState); Assert.False(payment.IsAddedToBalance);
             Assert.False(order.IsFulfilled); Assert.Equal(TenantBotOrderStatuses.Pending, order.PaymentStatus);
             Assert.Equal("atlaspay", order.PaymentProvider);
@@ -1893,10 +1925,9 @@ public sealed partial class ConcurrencyTests
     /// match the saved payment (wrong ProviderOrderId, MerchantOrderRef, TrackingCode, or TotalAmountToman),
     /// no wallet credit, ledger row, or notification may be created.
     /// </summary>
-    /// <returns>A task completing after each of the four mismatches leaves the database unchanged.</returns>
+    /// <returns>Completes after each mismatch leaves the wallet, ledger and notification outbox unchanged.</returns>
     /// <remarks>
-    /// Provider success status alone never overrides an identity mismatch; the verifier returns a specific error
-    /// and the reconciliation path quarantines the row for manual review without settling.
+    /// Do not import a foreign payment status or paid timestamp. Only local diagnostic and review state may change.
     /// </remarks>
     [Fact]
     public async Task AtlasPay_identity_mismatch_owned_settlement_leaves_database_unchanged()
@@ -1945,6 +1976,8 @@ public sealed partial class ConcurrencyTests
                 Assert.False(payment.IsAddedToBalance);
                 Assert.Equal(AtlasPaySettlementStates.ManualReview, payment.SettlementState);
                 Assert.Equal(mismatch, payment.ErrorCode);
+                Assert.Equal("awaiting_payment", payment.ProviderStatus);
+                Assert.Null(payment.PaidAtUtc);
             }
             Assert.Equal(0, await credentialsStore.GetAccountBalance(userId));
             await using (var creds = databases.Credentials.CreateDbContext())

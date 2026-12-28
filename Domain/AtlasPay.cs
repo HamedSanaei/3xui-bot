@@ -400,6 +400,11 @@ public static class AtlasPayPaymentVerifier
     /// <param name="errorCode">Receives a stable non-sensitive error code when verification fails.</param>
     /// <param name="manualReview">Receives <c>true</c> when provider evidence requires manual delivery review.</param>
     /// <returns><c>true</c> only when safe for automatic settlement.</returns>
+    /// <remarks>The immutable invoice total is compared separately from the amount actually received,
+    /// which may exclude fees. Explicit receipts below the toman principal require review; omitted optional
+    /// amounts retain the existing status contract. This check has no side effects.</remarks>
+    /// <example><code>var matched = AtlasPayPaymentVerifier.IsVerifiedForAutomaticSettlement(
+    ///     payment, response, out var reason, out var review);</code></example>
     public static bool IsVerifiedForAutomaticSettlement(AtlasPayPaymentInfo payment, AtlasPayOrderStatusResponse response,
         out string errorCode, out bool manualReview)
     {
@@ -417,7 +422,8 @@ public static class AtlasPayPaymentVerifier
                 response.TotalAmountToman,
                 response.Status,
                 response.Paid,
-                response.RequiresManualDelivery);
+                response.RequiresManualDelivery ||
+                response.ActualReceivedAmountToman is long received && received < payment.BaseAmountToman);
         errorCode = result.ErrorCode;
         manualReview = result.RequiresManualReview;
         return result.IsVerified;
@@ -878,6 +884,9 @@ public sealed partial class AtlasPayReconciliationHostedService : BackgroundServ
     /// Ordinary terminal caches are skipped. A durable authenticated late confirmation may also recheck expiration,
     /// but neither that hint nor an expired response authorizes credit. Official identity, total and full-payment
     /// validation remain mandatory for owned wallets and tenant orders, including provisional-credit reconciliation.
+    /// An unrelated response can quarantine the attempt, but cannot replace the saved status, tracking code,
+    /// or amount. A matching order reporting a different total may retain manual-review evidence only,
+    /// without importing its success status, altering the local price or authorizing settlement.
     /// </remarks>
     /// <example><code>await ReconcileCoreAsync(paymentId, "atlaspay-webhook", false, cancellationToken);</code></example>
     /// <exception cref="OperationCanceledException">Provider or database work is cancelled by the caller.</exception>
@@ -946,16 +955,31 @@ public sealed partial class AtlasPayReconciliationHostedService : BackgroundServ
                 ? await _atlasPay.VerifyOrderAsync(payment.ProviderOrderId.Value, token)
                 : await _atlasPay.GetOrderAsync(payment.ProviderOrderId.Value, token);
             payment.InquiryAttemptCount++; payment.LastInquiryAtUtc = DateTime.UtcNow;
-            payment.ActualReceivedAmountToman = response.ActualReceivedAmountToman;
-            payment.RequiresManualDelivery = response.RequiresManualDelivery;
-            payment.ProviderStatus = response.Status;
-            if (string.IsNullOrWhiteSpace(payment.TrackingCode) && !string.IsNullOrWhiteSpace(response.TrackingCode)) payment.TrackingCode = response.TrackingCode;
 
             var verified = AtlasPayPaymentVerifier.IsVerifiedForAutomaticSettlement(payment, response, out var error, out var manual);
-            if (ownerRecheck && verified && response.ActualReceivedAmountToman.HasValue &&
-                response.ActualReceivedAmountToman.Value < response.TotalAmountToman)
+            // Compare the untouched invoice first. A mismatched response may belong to a different buyer.
+            if (verified || manual || error == "provider_not_paid")
             {
-                verified = false; manual = true; error = "requires_manual_delivery";
+                payment.ActualReceivedAmountToman = response.ActualReceivedAmountToman;
+                payment.RequiresManualDelivery = manual || response.RequiresManualDelivery;
+                payment.ProviderStatus = response.Status;
+                if (string.IsNullOrWhiteSpace(payment.TrackingCode) && !string.IsNullOrWhiteSpace(response.TrackingCode))
+                    payment.TrackingCode = response.TrackingCode;
+            }
+            else if (error == "total_amount_mismatch" && response.RequiresManualDelivery)
+            {
+                // This reason is emitted only after provider id, merchant reference and tracking match.
+                // Preserve the discrepancy for support, not the incompatible invoice's paid status.
+                payment.ActualReceivedAmountToman = response.ActualReceivedAmountToman;
+                payment.RequiresManualDelivery = true;
+            }
+            // Explicit owner recovery already requires the full invoice including fees. Do not extend
+            // this stricter rule to ordinary callbacks where the provider may report net principal.
+            if (ownerRecheck && verified && response.ActualReceivedAmountToman < response.TotalAmountToman)
+            {
+                verified = false;
+                payment.RequiresManualDelivery = manual = true;
+                error = "requires_manual_delivery";
             }
             if (manual)
             {

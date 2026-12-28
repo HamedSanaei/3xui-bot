@@ -139,7 +139,8 @@ namespace Adminbot.Infrastructure.Payments
         /// <param name="retryInquiry">True only for read-only <c>check-invoice</c> inquiries; false for invoice creation.</param>
         /// <param name="cancellationToken">Caller cancellation token.</param>
         /// <returns>Deserialized provider response with raw JSON retained for protected diagnostics.</returns>
-        /// <remarks>Only an explicit configuration failure is known to precede HTTP dispatch. Other local failures can follow a successful POST.</remarks>
+        /// <remarks>Only an explicit configuration failure is known to precede HTTP dispatch. A response with
+        /// malformed invoice references is not proof of creation or settlement. Never replay a create POST.</remarks>
         /// <exception cref="MissingConfigurationException">Missing merchant token or API URL before any request.</exception>
         /// <exception cref="UniquePayApiException">The request failed or the response could not be parsed.</exception>
         /// <example><code>await SendFormAsync&lt;UniquePayCheckInvoiceResponse&gt;("api/check-invoice", fields, true, token);</code></example>
@@ -192,7 +193,15 @@ namespace Adminbot.Infrastructure.Payments
             T? parsed;
             try
             {
-                parsed = JsonConvert.DeserializeObject<T>(response.Body);
+                parsed = JsonConvert.DeserializeObject<T>(response.Body, new JsonSerializerSettings
+                {
+                    DateParseHandling = DateParseHandling.None
+                });
+                // A container must never become a "reference" by being serialized back into JSON.
+                if (parsed?.RefIdValue?.Type is not (null or JTokenType.Null or JTokenType.String or JTokenType.Integer) ||
+                    (parsed is UniquePayCheckInvoiceResponse check &&
+                     check.Invoice?.IdValue?.Type is not (null or JTokenType.Null or JTokenType.String or JTokenType.Integer)))
+                    throw new JsonSerializationException("Invalid UniquePay reference type.");
             }
             catch (JsonException ex)
             {
@@ -268,7 +277,7 @@ namespace Adminbot.Domain
     /// <summary>Financial fields returned inside a UniquePay <c>check-invoice</c> result.</summary>
     public sealed class UniquePayInvoiceData
     {
-        /// <summary>Provider internal invoice identifier retained only for diagnostics.</summary>
+        /// <summary>Optional nested provider invoice identity; must match every supplied or already pinned reference.</summary>
         [JsonProperty("id")]
         public JToken? IdValue { get; set; }
 

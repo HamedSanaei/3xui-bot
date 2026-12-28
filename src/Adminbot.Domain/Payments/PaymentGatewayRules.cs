@@ -207,10 +207,32 @@ public static class AtlasPayAmountRules
 /// </remarks>
 public static class NowPaymentsRateRules
 {
+    /// <summary>Calculates the existing proportional wallet offer from one verified NOWPayments observation.</summary>
+    /// <param name="principalToman">Original wallet charge in positive whole toman, before conversion.</param>
+    /// <param name="requested">Positive expected amount in the provider's transfer currency, or zero if unavailable.</param>
+    /// <param name="transferred">Actual amount received in that same currency, or zero if unavailable.</param>
+    /// <param name="quoted">Invoice price in its original quote currency; used only as a fallback pair.</param>
+    /// <param name="receivedAtQuote">Received amount in the quote currency, not an exchange rate or percentage.</param>
+    /// <returns>Whole toman rounded down and capped at principal, or zero without a positive pair.</returns>
+    /// <remarks>This pure conversion is not authorization. Never combine a crypto numerator with a fiat
+    /// denominator. The caller must prove a partial wallet state under the payment lease before credit.</remarks>
+    /// <example><code>var offered = NowPaymentsRateRules.PartialCreditToman(100_000, 2, 1, 0, 0);</code></example>
+    public static long PartialCreditToman(long principalToman, decimal requested, decimal transferred,
+        decimal quoted, decimal receivedAtQuote)
+    {
+        if (principalToman <= 0) return 0;
+        if (requested <= 0 || transferred <= 0)
+            (requested, transferred) = (quoted, receivedAtQuote);
+        if (requested <= 0 || transferred <= 0) return 0;
+        if (transferred >= requested) return principalToman;
+        return (long)decimal.Floor(principalToman * (transferred / requested));
+    }
+
     /// <summary>Converts a positive Iranian toman amount using a canonical IRT-per-USDT exchange rate.</summary>
     /// <param name="tomanAmount">Positive local payment amount in Iranian toman.</param>
     /// <param name="priceTomanPerUsdt">Positive canonical exchange rate in Iranian toman per one USDT.</param>
     /// <returns>Quote amount rounded to six decimals away from zero, floored at <c>0.000001</c>.</returns>
+    /// <remarks>Use the original major unit; do not pass rial or a tenant's markup as a conversion rate.</remarks>
     /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="tomanAmount"/> or <paramref name="priceTomanPerUsdt"/> is non-positive.</exception>
     /// <example><code>var usdt = NowPaymentsRateRules.ConvertTomanUsingCanonicalIrtPrice(1_000_000, 187_944);</code></example>
     public static decimal ConvertTomanUsingCanonicalIrtPrice(long tomanAmount, long priceTomanPerUsdt)
@@ -331,7 +353,7 @@ public static class HooshPayVerificationPolicy
     /// <param name="providerSuccess">True for verified signed IPN or provider <c>success = true</c> response.</param>
     /// <param name="actualOrderId">Order id reported by the provider payload, if present.</param>
     /// <param name="actualInvoiceUid">Invoice uid reported by the provider payload, if present.</param>
-    /// <param name="actualAmountToman">Base amount in toman reported by the provider payload.</param>
+    /// <param name="actualAmountToman">Required positive base amount in whole toman, including on signed IPNs.</param>
     /// <param name="actualFeeMode">Fee mode reported by the provider payload.</param>
     /// <param name="actualPayableAmountToman">Buyer payable amount reported by the provider payload.</param>
     /// <param name="actualMerchantCreditToman">Merchant credit reported by the provider payload.</param>
@@ -341,6 +363,12 @@ public static class HooshPayVerificationPolicy
     /// <param name="explicitPaidFlag">Optional boolean <c>paid</c> flag from <c>/verify</c>; null for IPN or <c>GET</c>.</param>
     /// <param name="requireStrictStoredFeeContract">True for authoritative <c>/verify</c> checks where all fee fields must match exactly.</param>
     /// <returns>Verified only when identity, amount, fee contract, and paid state all agree.</returns>
+    /// <remarks>Authentication is a prerequisite, not confirmation of an omitted amount. At least one
+    /// issued reference must match; all supplied original references must agree. Older signed callbacks
+    /// can omit optional fee details but never substitute negative amounts or alter recorded fees.</remarks>
+    /// <example><code>var result = HooshPayVerificationPolicy.VerifyEvidence("order", "uid", 100_000,
+    /// "buyer", 102_000, 100_000, 2_000, 2m, true, "order", "uid", 100_000, "buyer",
+    /// 102_000, 100_000, 2_000, 2m, "paid");</code></example>
     public static PaymentVerificationResult VerifyEvidence(
         string? expectedOrderId,
         string? expectedInvoiceUid,
@@ -382,10 +410,14 @@ public static class HooshPayVerificationPolicy
             return PaymentVerificationResult.Rejected("provider_invoice_uid_mismatch");
         }
 
-        if (actualAmountToman > 0 && actualAmountToman != expectedAmountToman)
+        // Matching optional echoes are useful only when at least one identifier actually bound the event.
+        if ((string.IsNullOrWhiteSpace(expectedOrderId) || string.IsNullOrWhiteSpace(actualOrderId)) &&
+            (string.IsNullOrWhiteSpace(expectedInvoiceUid) || string.IsNullOrWhiteSpace(actualInvoiceUid)))
+            return PaymentVerificationResult.Rejected("provider_response_invalid");
+        if (actualAmountToman != expectedAmountToman)
             return PaymentVerificationResult.Rejected("provider_amount_mismatch");
-        if (requireStrictStoredFeeContract && actualAmountToman != expectedAmountToman)
-            return PaymentVerificationResult.Rejected("provider_amount_mismatch");
+        if (actualPayableAmountToman < 0 || actualMerchantCreditToman < 0 || actualFeeAmountToman < 0 || actualFeePercent < 0)
+            return PaymentVerificationResult.Rejected("provider_fee_mismatch");
 
         if (!string.IsNullOrWhiteSpace(expectedFeeMode) &&
             (requireStrictStoredFeeContract
@@ -483,9 +515,9 @@ public static class UniquePayVerificationPolicy
     /// <param name="providerSuccess">Provider envelope <c>status</c>.</param>
     /// <param name="providerCode">Provider envelope <c>code</c>; must equal 200.</param>
     /// <param name="hasInvoice">Whether the response included an invoice object.</param>
-    /// <param name="actualHashId">Optional root <c>hashId</c> echo.</param>
-    /// <param name="actualRefId">Optional root <c>refId</c> echo.</param>
-    /// <param name="actualInvoiceId">Optional <c>invoice.id</c> identifier.</param>
+    /// <param name="actualHashId">Merchant hash echo, optional when a provider reference was already saved.</param>
+    /// <param name="actualRefId">Optional provider reference in the envelope; it cannot override a different invoice id.</param>
+    /// <param name="actualInvoiceId">Invoice id, required when the root reference is absent.</param>
     /// <param name="actualCurrency">Provider currency token (<c>IRT</c> or <c>toman</c>).</param>
     /// <param name="actualFeePayer">Provider fee payer (<c>user</c>/<c>buyer</c> or <c>owner</c>).</param>
     /// <param name="actualAmountToman">Provider reported <c>amount</c> in toman.</param>
@@ -494,6 +526,9 @@ public static class UniquePayVerificationPolicy
     /// <param name="actualUniqueAmountToman">Optional live <c>uniqueAmount</c> in toman.</param>
     /// <param name="actualIsPaid">Authoritative <c>isPaid</c> boolean.</param>
     /// <returns>Verified only when every invariant matches; otherwise a stable non-sensitive error code.</returns>
+    /// <remarks>Bind to saved evidence, never a reference copied out of this response. No state or balance changes.</remarks>
+    /// <example><code>var check = UniquePayVerificationPolicy.VerifyInquiry("h1", "r1", 100000, 12m,
+    ///     true, 200, true, null, null, "r1", "IRT", "user", 100000, 12000, 112500, 500, true);</code></example>
     public static PaymentVerificationResult VerifyInquiry(
         string? expectedHashId,
         string? expectedRefId,
@@ -523,16 +558,19 @@ public static class UniquePayVerificationPolicy
             return PaymentVerificationResult.Rejected("provider_hash_id_mismatch");
         }
 
-        var providerInvoiceIdentity = !string.IsNullOrWhiteSpace(actualRefId)
-            ? actualRefId.Trim()
-            : actualInvoiceId?.Trim();
-        if (!string.IsNullOrWhiteSpace(expectedRefId) &&
-            !string.Equals(expectedRefId.Trim(), providerInvoiceIdentity, StringComparison.Ordinal))
-        {
+        var rootId = actualRefId?.Trim();
+        var nestedId = actualInvoiceId?.Trim();
+        if (!string.IsNullOrEmpty(rootId) && !string.IsNullOrEmpty(nestedId) &&
+            !string.Equals(rootId, nestedId, StringComparison.Ordinal))
             return PaymentVerificationResult.Rejected("provider_ref_id_mismatch");
-        }
-        if (string.IsNullOrWhiteSpace(expectedRefId) && string.IsNullOrWhiteSpace(providerInvoiceIdentity))
+
+        var invoiceId = !string.IsNullOrEmpty(nestedId) ? nestedId : rootId;
+        if (string.IsNullOrEmpty(invoiceId) ||
+            (string.IsNullOrWhiteSpace(expectedRefId) && string.IsNullOrWhiteSpace(actualHashId)))
             return PaymentVerificationResult.Rejected("provider_invoice_identity_missing");
+        if (!string.IsNullOrWhiteSpace(expectedRefId) &&
+            !string.Equals(expectedRefId.Trim(), invoiceId, StringComparison.Ordinal))
+            return PaymentVerificationResult.Rejected("provider_ref_id_mismatch");
 
         var currency = actualCurrency?.Trim();
         if (!string.Equals(currency, "IRT", StringComparison.OrdinalIgnoreCase) &&

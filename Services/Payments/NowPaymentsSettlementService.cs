@@ -105,16 +105,16 @@ namespace Adminbot.Domain
         /// the row is not a final wallet charge, or a missing-user result without mutation.
         /// </returns>
         /// <remarks>
-        /// The persisted payment-row flag prevents a repeated callback in the running service from changing the
-        /// wallet twice. Repeated IPNs repair a missing users.db ledger and replay pending referral work.
-        /// Tenant, partial, provisional, pending, failed, and refunded rows are not eligible for this referral path.
+        /// Per-invoice receipts prevent duplicate credits. Repeated full IPNs can repair a missing ledger and
+        /// replay eligible referral work. A full event after a committed partial receipt cannot turn it into
+        /// an eligible campaign or referral. Direct tenant orders and provisional credits are excluded.
         /// The first credit marker saves with either its unique outbox row or its official campaign promise; partial
         /// crypto credit cannot release the latter. Telegram retries have no wallet or settlement dependency.
         /// The single combined customer confirmation includes the committed wallet receipt balance and explains that
         /// credit can buy or renew an account; funding alone does not activate it or change its status.
         /// </remarks>
         /// <example><code>var result = await service.ApplyFinishedPaymentAsync(payment, "ipn", cancellationToken: token);</code></example>
-            /// <exception cref="InvalidOperationException">The verified amount, origin or approval conflicts with the wallet evidence.</exception>
+        /// <exception cref="InvalidOperationException">The verified amount, origin or approval conflicts with the wallet evidence.</exception>
         public async Task<NowPaymentsSettlementResult> ApplyFinishedPaymentAsync(
             SwapinoPaymentInfo payment,
             string source,
@@ -137,7 +137,8 @@ namespace Adminbot.Domain
                 // Reload after the payment-keyed gate: another bot or webhook may have committed while this caller waited.
                 payment = await _workflow.ReadAsync(async db => await db.SwapinoPaymentInfos.SingleAsync(x => x.Id == payment.Id, cancellationToken));
                 await _workflow.ReloadAsync(payment, cancellationToken);
-                if (!PaymentPurposePolicy.CanSettleAsWalletCharge(payment.PaymentPurpose, allowBlankLegacy: false) || !NowPaymentsStatuses.IsPaid(payment.PaymentStatus))
+                if (payment.TenantBotOrderId.HasValue || !PaymentPurposePolicy.CanSettleAsWalletCharge(payment.PaymentPurpose, allowBlankLegacy: false) ||
+                    !NowPaymentsStatuses.IsPaid(payment.PaymentStatus))
                     return NowPaymentsSettlementResult.ProviderNotPaid();
                 var credUser = await _credentialsDbContext.GetUserStatusWithId(payment.TelegramUserId);
                 if (credUser == null)
@@ -150,7 +151,8 @@ namespace Adminbot.Domain
                         payment.BalanceBefore ?? (credUser.AccountBalance - payment.AmountToman),
                         payment.BalanceAfter ?? credUser.AccountBalance,
                         cancellationToken);
-                    await ProcessReferralAsync(payment, isProvisional: false, cancellationToken);
+                    if (payment.ErrorCode != "partial_settlement")
+                        await ProcessReferralAsync(payment, isProvisional: false, cancellationToken);
                     if (_ownerTopUpMirror != null)
                         await _ownerTopUpMirror.EnsureAsync("nowpayments", payment.Id, payment.BotId, payment.BotUsername,
                             payment.WalletOriginBotType, payment.TenantOwnerTelegramUserId, payment.TelegramUserId,
@@ -220,15 +222,17 @@ namespace Adminbot.Domain
         /// Credits a verified partial NOWPayments amount exactly once without creating referral eligibility.
         /// </summary>
         /// <param name="payment">Tracked NOWPayments wallet row approved for partial settlement.</param>
-        /// <param name="creditedAmountToman">Positive partial credit amount in Iranian toman.</param>
+        /// <param name="creditedAmountToman">Positive whole toman matching the persisted partial transfer, not a client-selected amount.</param>
         /// <param name="source">Non-secret settlement audit source.</param>
         /// <param name="notifyChatId">Optional Telegram chat id override for the partial-credit notification.</param>
         /// <param name="cancellationToken">Cancellation token for wallet, payment row, ledger, and outbox work.</param>
-        /// <returns>Applied/AlreadyAdded/missing-user/invalid-amount settlement status.</returns>
+        /// <returns>Applied once, AlreadyAdded for a replay, ProviderNotPaid for a superseded status,
+        /// InvalidAmount for a changed offer, or UserNotFound if no wallet exists.</returns>
         /// <remarks>
-        /// Partial payments share the invoice's wallet and ledger key with final settlement and preserve partial approval evidence. They never call the referral service
-        /// and therefore cannot consume first eligible payment status. Its one customer notification is enqueued with
-        /// the first-credit marker and delivered independently.
+        /// Partial payments share the invoice's wallet and ledger key with final settlement but never
+        /// consume referral eligibility. One notification is enqueued with the first-credit marker.
+        /// A webhook may have superseded the offer while waiting. Refresh status and recompute under the
+        /// invoice lease; reject changed amounts without consuming the credit key.
         /// The combined confirmation preserves the partial-payment fact, includes the committed wallet receipt balance,
         /// and explains that funding alone does not activate an account or change its status before purchase or renewal.
         /// </remarks>
@@ -255,7 +259,7 @@ namespace Adminbot.Domain
             using var paymentLease = await WalletSettlementGate.EnterAsync(payment.Id.ToString(CultureInfo.InvariantCulture), cancellationToken);
             payment = await _workflow.ReadAsync(async db => await db.SwapinoPaymentInfos.SingleAsync(x => x.Id == payment.Id, cancellationToken));
             await _workflow.ReloadAsync(payment, cancellationToken);
-            if (!PaymentPurposePolicy.CanSettleAsWalletCharge(payment.PaymentPurpose, allowBlankLegacy: false))
+            if (payment.TenantBotOrderId.HasValue || !PaymentPurposePolicy.CanSettleAsWalletCharge(payment.PaymentPurpose, allowBlankLegacy: false))
                 return NowPaymentsSettlementResult.ProviderNotPaid();
 
             var credUser = await _credentialsDbContext.GetUserStatusWithId(payment.TelegramUserId);
@@ -264,6 +268,16 @@ namespace Adminbot.Domain
 
             if (payment.IsAddedToBalance)
                 return NowPaymentsSettlementResult.AlreadyAdded(credUser.AccountBalance);
+
+            // Authorization comes from the current snapshot, not the value computed before the lease.
+            var data = payment.GetNowPaymentsData();
+            if (!NowPaymentsStatuses.IsPartiallyPaid(payment.PaymentStatus) ||
+                !NowPaymentsStatuses.IsPartiallyPaid(data.PaymentStatus) ||
+                string.IsNullOrWhiteSpace(payment.PaymentId) || payment.PaymentId != data.PaymentId ||
+                payment.OrderId != data.OrderId || payment.InvoiceId != data.InvoiceId)
+                return NowPaymentsSettlementResult.ProviderNotPaid();
+            if (payment.PartialQuote(data).Toman != creditedAmountToman)
+                return NowPaymentsSettlementResult.InvalidAmount();
 
             var originalAmountToman = payment.AmountToman;
             var walletReceipt = await _credentialsDbContext.CreditPaymentAsync(
@@ -451,7 +465,10 @@ namespace Adminbot.Domain
         /// <see cref="SwapinoPaymentInfo.PaymentStatus"/> to <c>finished</c> unless the status came from NOWPayments.
         /// Incomplete statuses such as <c>waiting</c>, <c>wrongasset</c>, and <c>partially_paid</c> are saved as
         /// diagnostics only and never change wallet balances.
+        /// A fresh lookup must agree with the issued identifiers and crypto quote before updating the stored payment.
         /// </remarks>
+        /// <example><code>await service.ApplyManualConfirmationAsync(payment, "admin-manual-order", null, token);</code></example>
+        /// <exception cref="OperationCanceledException">The caller cancelled the probe or local persistence.</exception>
         public async Task<NowPaymentsSettlementResult> ApplyManualConfirmationAsync(
             SwapinoPaymentInfo payment,
             string source,
@@ -463,6 +480,10 @@ namespace Adminbot.Domain
                 return NowPaymentsSettlementResult.NotFound();
 
             payment = await _workflow.ReadAsync(async db => await db.SwapinoPaymentInfos.SingleAsync(x => x.Id == payment.Id, cancellationToken));
+
+            if (payment.TenantBotOrderId.HasValue ||
+                !Adminbot.Domain.Payments.PaymentPurposePolicy.CanSettleAsWalletCharge(payment.PaymentPurpose))
+                return NowPaymentsSettlementResult.ProviderNotPaid();
 
             if (payment.IsAddedToBalance)
                 return await ApplyFinishedPaymentAsync(payment, source, notifyChatId, cancellationToken);
@@ -477,19 +498,20 @@ namespace Adminbot.Domain
             {
                 remoteStatus = await FindRemotePaymentStatusForManualConfirmationAsync(payment, data, cancellationToken);
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
                 payment.ErrorCode = "nowpayments_provider_check_failed";
-                payment.ErrorMessage = $"NOWPayments provider check failed; no balance was added. {ex.Message}";
+                payment.ErrorMessage = $"Provider inquiry failed ({ex.GetType().Name}).";
                 await _workflow.SaveAsync(cancellationToken);
                 return NowPaymentsSettlementResult.ProviderNotPaid();
             }
 
-            if (remoteStatus != null)
-                data.Apply(remoteStatus);
-
-            var providerReportedPaid = remoteStatus != null &&
-                                       CanSettleNowPaymentsStatus(remoteStatus.payment_status ?? data.PaymentStatus);
+            var proof = payment.VerifyInquiry(data, remoteStatus);
+            if (!proof.IsVerified && proof.ErrorCode != "provider_not_paid")
+                return NowPaymentsSettlementResult.ProviderNotPaid();
+            data.Apply(remoteStatus);
+            var providerReportedPaid = proof.IsVerified;
 
             payment.SetNowPaymentsData(data);
             payment.RawResponseJson = JsonConvert.SerializeObject(new

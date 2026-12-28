@@ -26,7 +26,9 @@ internal sealed class HooshPayCallback(
     /// <param name="signal">Untrusted HooshPay evidence from the shared gateway routes. Do not log raw fields.</param>
     /// <param name="cancellationToken">Request lifetime for reads and handoff. A disconnect does not reverse persisted effects.</param>
     /// <returns>Public response disposition and provider-compatible acknowledgment, not a delivery or wallet instruction.</returns>
-    /// <remarks>Reconciles prior provisional credits, never credits a tenant customer wallet for an order and leaves delivery retries to the existing durable settlement workflow.</remarks>
+    /// <remarks>Reconciles prior provisional credits without converting sales into wallet charges.
+    /// A delayed unpaid notification cannot erase official confirmation. The original settlement and delivery
+    /// workflows retain their receipt and retry responsibilities.</remarks>
     /// <exception cref="OperationCanceledException">The caller cancelled a cancellable read or gate acquisition.</exception>
     /// <example><code>var reply = await handler.HandleAsync(signal, cancellationToken);</code></example>
     public async Task<CallbackReply> HandleAsync(HooshPayEvidence signal, CancellationToken cancellationToken)
@@ -73,7 +75,12 @@ internal sealed class HooshPayCallback(
                 actualFeeAmountToman: ipn.fee_amount,
                 actualFeePercent: payment.FeePercent,
                 actualStatus: ipn.status);
-            if (!hooshVerification.IsVerified &&
+            if (!hooshVerification.IsVerified && HooshPayStatuses.IsPaid(payment.PaymentStatus))
+            {
+                // Webhook arrival order is not a provider status sequence.
+                _logger.LogDebug("HooshPay ignored a late non-paying event. PaymentId={PaymentId}", paymentId);
+            }
+            else if (!hooshVerification.IsVerified &&
                 !string.Equals(hooshVerification.ErrorCode, "provider_not_paid", StringComparison.Ordinal))
             {
                 payment.ErrorCode = hooshVerification.ErrorCode;

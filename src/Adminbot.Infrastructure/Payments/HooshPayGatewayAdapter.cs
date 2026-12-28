@@ -353,6 +353,9 @@ namespace Adminbot.Domain
     /// <summary>Shared invoice data payload returned by HooshPay create, get, verify, and IPN operations.</summary>
     public class HooshPayInvoiceData
     {
+        /// <summary>Optional merchant order reference. An echoed value must agree with the original local order.</summary>
+        public string? order_id { get; set; }
+
         /// <summary>HooshPay invoice unique identifier.</summary>
         public string? uid { get; set; }
 

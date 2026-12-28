@@ -51,6 +51,8 @@ public partial class TenantBotService
             if (!IsGatewayRecoveryOrder(order))
                 return BuildOwnerGatewayRecoveryResult(order, "این نوع سفارش در این بخش قابل بررسی نیست؛ از مسیر اختصاصی کارت‌به‌کارت یا کیف پول استفاده کنید.");
 
+            var authorization = TenantProvisioningRetryAuthorization.TryTelegramConfirmation(
+                TenantProvisioningRetryAuthorizationKind.OwnerExplicit, ownerTelegramUserId, order.Id);
             NowPaymentsSettlementResult result;
             switch (order.PaymentProvider)
             {
@@ -64,13 +66,13 @@ public partial class TenantBotService
                             ownerTelegramUserId, cancellationToken);
                     break;
                 case var _ when string.Equals(order.PaymentProvider, "hooshpay", StringComparison.OrdinalIgnoreCase):
-                    result = await RecoverOwnerHooshPayOrderAsync(order, cancellationToken);
+                    result = await RecoverHooshPayOrderAsync(order, OwnerGatewayRecoverySource, authorization, cancellationToken);
                     break;
                 case var _ when string.Equals(order.PaymentProvider, "tetraminator", StringComparison.OrdinalIgnoreCase):
-                    result = await RecoverOwnerTetraminatorOrderAsync(order, cancellationToken);
+                    result = await RecoverTetraminatorOrderAsync(order, OwnerGatewayRecoverySource, authorization, cancellationToken);
                     break;
                 case var _ when string.Equals(order.PaymentProvider, "nowpayments", StringComparison.OrdinalIgnoreCase):
-                    result = await RecoverOwnerNowPaymentsOrderAsync(order, cancellationToken);
+                    result = await RecoverNowPaymentsOrderAsync(order, OwnerGatewayRecoverySource, authorization, cancellationToken);
                     break;
                 default:
                     return BuildOwnerGatewayRecoveryResult(order, "درگاه این سفارش برای بررسی رسمی پشتیبانی نمی‌شود.");
@@ -194,14 +196,17 @@ public partial class TenantBotService
 
     /// <summary>Verifies HooshPay officially and enters the exact order's existing one-time settlement.</summary>
     /// <param name="order">Freshly authorized purchase or renewal.</param>
+    /// <param name="source">Internal label for the authenticated owner or global administrator check.</param>
+    /// <param name="authorization">Bot update authorization for a reviewed retry, or null if no durable update exists.</param>
     /// <param name="token">Cancellation of provider, persistence and fulfillment work.</param>
     /// <returns>Existing settlement result; no unpaid, mismatched or provisional row reaches fulfillment.</returns>
-    /// <remarks>The UID, original amount and original fee contract are checked before applying provider data. Only proven
-    /// payment constructs the durable owner retry authorization and enters the exact shared fulfillment core, avoiding
-    /// the historical OR order lookup in the provider overload.</remarks>
-    /// <example><code>var result = await RecoverOwnerHooshPayOrderAsync(order, token);</code></example>
+    /// <remarks>The order gate rechecks the HooshPay row id, store, customer, owner and sale price before funding.
+    /// The UID and fee contract are checked under the invoice lease; it is released before settlement.
+    /// Only the retry coordinator may consume the actor's authorization.</remarks>
+    /// <example><code>await RecoverHooshPayOrderAsync(order, OwnerGatewayRecoverySource, authorization, token);</code></example>
     /// <exception cref="OperationCanceledException">Provider or settlement work is cancelled.</exception>
-    private async Task<NowPaymentsSettlementResult> RecoverOwnerHooshPayOrderAsync(TenantBotOrder order, CancellationToken token)
+    private async Task<NowPaymentsSettlementResult> RecoverHooshPayOrderAsync(TenantBotOrder order, string source,
+        TenantProvisioningRetryAuthorization authorization, CancellationToken token)
     {
         var payment = await _workflow.ReadAsync(db => db.HooshPayPaymentInfos.SingleOrDefaultAsync(x => x.Id == order.HooshPayPaymentInfoId, token));
         if (payment == null) return NowPaymentsSettlementResult.NotFound();
@@ -214,39 +219,27 @@ public partial class TenantBotService
             return NowPaymentsSettlementResult.NotFound();
         if (order.IsFulfilled) return NowPaymentsSettlementResult.AlreadyAdded(order.OwnerBalanceAfter ?? 0);
         var response = await _hooshPay.VerifyInvoiceAsync(payment.InvoiceUid, token);
-        var data = response?.data;
-        var verification = data == null
-            ? Adminbot.Domain.Payments.PaymentVerificationResult.Rejected("provider_response_invalid")
-            : Adminbot.Domain.Payments.HooshPayVerificationPolicy.VerifyEvidence(
-                payment.OrderId, payment.InvoiceUid, payment.AmountToman, payment.FeeMode,
-                payment.PayableAmountToman, payment.MerchantCreditToman, payment.FeeAmountToman, payment.FeePercent,
-                providerSuccess: response.success == true,
-                actualOrderId: payment.OrderId, actualInvoiceUid: data.uid, actualAmountToman: data.amount,
-                actualFeeMode: data.fee_mode, actualPayableAmountToman: data.payable_amount,
-                actualMerchantCreditToman: data.merchant_credit, actualFeeAmountToman: data.fee_amount,
-                actualFeePercent: data.fee_percent, actualStatus: data.status,
-                explicitPaidFlag: response.paid, requireStrictStoredFeeContract: true);
+        var verification = await _workflow.RecordHooshPayAsync(payment, response, token);
         if (!verification.IsVerified)
             return string.Equals(verification.ErrorCode, "provider_not_paid", StringComparison.Ordinal)
                 ? NowPaymentsSettlementResult.ProviderNotPaid()
                 : NowPaymentsSettlementResult.InvalidAmount();
-        payment.Apply(data);
-        payment.PaidAtUtc ??= DateTime.UtcNow;
-        await _workflow.SaveAsync(token);
-        var authorization = TenantProvisioningRetryAuthorization.TryTelegramConfirmation(
-            TenantProvisioningRetryAuthorizationKind.OwnerExplicit, order.OwnerTelegramUserId, order.Id);
-        return await FULFILLPAIDTENANTORDERASYNC(order, OwnerGatewayRecoverySource, payment, null, false, token, authorization);
+        return await ApplyPaidTenantOrderAsync(payment, source, token, authorization);
     }
 
     /// <summary>Reuses the official Tetraminator verifier and exact-order fulfillment rather than callback or cached paid flags.</summary>
+    /// <param name="source">Internal label for the authenticated owner or global administrator check.</param>
+    /// <param name="authorization">Bot update authorization for a reviewed retry, or null if no durable update exists.</param>
     /// <param name="order">Freshly authorized purchase or renewal.</param>
     /// <param name="token">Cancellation of provider, persistence and fulfillment work.</param>
     /// <returns>Existing settlement result after full pay-id and toman-amount proof.</returns>
-    /// <remarks>Only verified payment constructs the durable owner retry authorization. Provider settlement markers are
-    /// written only after the existing financial core succeeds; no card receipt is created.</remarks>
-    /// <example><code>var result = await RecoverOwnerTetraminatorOrderAsync(order, token);</code></example>
+    /// <remarks>The order gate rechecks the Tetraminator row id, store, customer, owner and sale price before funding.
+    /// Verified settlement markers are written under the invoice lease after the financial core succeeds;
+    /// no card receipt is created.</remarks>
+    /// <example><code>await RecoverTetraminatorOrderAsync(order, OwnerGatewayRecoverySource, authorization, token);</code></example>
     /// <exception cref="OperationCanceledException">Provider or settlement work is cancelled.</exception>
-    private async Task<NowPaymentsSettlementResult> RecoverOwnerTetraminatorOrderAsync(TenantBotOrder order, CancellationToken token)
+    private async Task<NowPaymentsSettlementResult> RecoverTetraminatorOrderAsync(TenantBotOrder order, string source,
+        TenantProvisioningRetryAuthorization authorization, CancellationToken token)
     {
         var payment = await _workflow.ReadAsync(db => db.TetraminatorPaymentInfos.SingleOrDefaultAsync(x => x.Id == order.TetraminatorPaymentInfoId, token));
         if (payment == null) return NowPaymentsSettlementResult.NotFound();
@@ -257,35 +250,26 @@ public partial class TenantBotService
             string.IsNullOrWhiteSpace(payment.PayId) || payment.IsProvisionallyApproved) return NowPaymentsSettlementResult.NotFound();
         if (order.IsFulfilled) return NowPaymentsSettlementResult.AlreadyAdded(order.OwnerBalanceAfter ?? 0);
         var response = await _tetraminator.InquiryAsync(payment.PayId, token);
-        if (!TetraminatorPaymentVerifier.IsVerifiedPaid(payment, response, out _)) return NowPaymentsSettlementResult.ProviderNotPaid();
-        payment.Apply(response);
-        payment.PaidAtUtc ??= DateTime.UtcNow;
-        payment.ErrorCode = null;
-        payment.ErrorMessage = null;
-        await _workflow.SaveAsync(token);
-        var authorization = TenantProvisioningRetryAuthorization.TryTelegramConfirmation(
-            TenantProvisioningRetryAuthorizationKind.OwnerExplicit, order.OwnerTelegramUserId, order.Id);
-        var result = await FULFILLPAIDTENANTORDERASYNC(order, OwnerGatewayRecoverySource, null, null, false, token, authorization);
-        if (result.Status is NowPaymentsSettlementStatus.Applied or NowPaymentsSettlementStatus.AlreadyAdded)
-        {
-            payment.IsAddedToBalance = true;
-            payment.SettledAtUtc ??= order.FulfilledAtUtc ?? DateTime.UtcNow;
-            payment.UpdatedAtUtc = DateTime.UtcNow;
-            await _workflow.SaveAsync(token);
-        }
-        return result;
+        var proof = await _workflow.RecordTetraminatorAsync(payment, response, token);
+        if (!proof.IsVerified) return NowPaymentsSettlementResult.ProviderNotPaid();
+        return await ApplyPaidTenantOrderAsync(payment, source, token, authorization);
     }
 
     /// <summary>Refreshes NOWPayments and proves original invoice identity and immutable quoted currency/amount before settlement.</summary>
+    /// <param name="source">Internal label for the authenticated owner or global administrator check.</param>
+    /// <param name="authorization">Bot update authorization for a reviewed retry, or null if no durable update exists.</param>
     /// <param name="order">Freshly authorized purchase or renewal.</param>
     /// <param name="token">Cancellation of provider, persistence and fulfillment work.</param>
     /// <returns>Existing exact-order settlement result; partially-paid, unrelated and changed-price responses fail closed.</returns>
-    /// <remarks>Uses the original saved quote, never today's exchange rate. Provider lookup may find a payment for an
+    /// <remarks>The order gate rechecks the NowPayments row id, store, customer, owner and sale price before funding.
+    /// Uses the original saved quote, never today's exchange rate. Provider lookup may find a payment for an
     /// invoice without a saved payment id, but the returned order, invoice and price must still match before any write.
-    /// Only proven payment constructs the durable owner retry authorization.</remarks>
-    /// <example><code>var result = await RecoverOwnerNowPaymentsOrderAsync(order, token);</code></example>
+    /// The shared entry takes the invoice lease and forces an inquiry for both operator sources. Only a proven
+    /// payment can consume a durable operator retry authorization.</remarks>
+    /// <example><code>await RecoverNowPaymentsOrderAsync(order, OwnerGatewayRecoverySource, authorization, token);</code></example>
     /// <exception cref="OperationCanceledException">Provider or settlement work is cancelled.</exception>
-    private async Task<NowPaymentsSettlementResult> RecoverOwnerNowPaymentsOrderAsync(TenantBotOrder order, CancellationToken token)
+    private async Task<NowPaymentsSettlementResult> RecoverNowPaymentsOrderAsync(TenantBotOrder order, string source,
+        TenantProvisioningRetryAuthorization authorization, CancellationToken token)
     {
         var payment = await _workflow.ReadAsync(db => db.SwapinoPaymentInfos.SingleOrDefaultAsync(x => x.Id == order.NowPaymentsPaymentInfoId, token));
         if (payment == null) return NowPaymentsSettlementResult.NotFound();
@@ -299,28 +283,7 @@ public partial class TenantBotService
             !string.Equals(data.PriceCurrency, payment.BaseCurrency, StringComparison.OrdinalIgnoreCase) ||
             (!string.IsNullOrWhiteSpace(payment.PaymentId) && payment.PaymentId != data.PaymentId)) return NowPaymentsSettlementResult.NotFound();
         if (order.IsFulfilled) return NowPaymentsSettlementResult.AlreadyAdded(order.OwnerBalanceAfter ?? 0);
-        var remote = await REFRESHTENANTNOWPAYMENTSSTATUSASYNC(payment, data, token);
-        if (remote == null || string.IsNullOrWhiteSpace(remote.payment_id) ||
-            string.IsNullOrWhiteSpace(remote.order_id) || string.IsNullOrWhiteSpace(remote.invoice_id) ||
-            remote.price_amount <= 0 || string.IsNullOrWhiteSpace(remote.price_currency))
-            return NowPaymentsSettlementResult.InvalidAmount();
-        var verification = Adminbot.Domain.Payments.NowPaymentsVerificationPolicy.VerifyEvidence(
-            order.OrderId, payment.InvoiceId, payment.PaymentId, data.PriceAmount, data.PriceCurrency,
-            remote.order_id, remote.invoice_id, remote.payment_id, remote.price_amount, remote.price_currency,
-            remote.payment_status, remote.pay_amount, remote.actually_paid, requireFullCryptoTransfer: true);
-        if (!verification.IsVerified)
-            return string.Equals(verification.ErrorCode, "provider_not_paid", StringComparison.Ordinal)
-                ? NowPaymentsSettlementResult.ProviderNotPaid()
-                : NowPaymentsSettlementResult.InvalidAmount();
-        data.Apply(remote);
-        payment.SetNowPaymentsData(data);
-        payment.PaidAtUtc ??= DateTime.UtcNow;
-        payment.ErrorCode = null;
-        payment.ErrorMessage = null;
-        await _workflow.SaveAsync(token);
-        var authorization = TenantProvisioningRetryAuthorization.TryTelegramConfirmation(
-            TenantProvisioningRetryAuthorizationKind.OwnerExplicit, order.OwnerTelegramUserId, order.Id);
-        return await FULFILLPAIDTENANTORDERASYNC(order, OwnerGatewayRecoverySource, null, payment, false, token, authorization);
+        return await ApplyPaidTenantOrderAsync(payment, source, token, authorization);
     }
 
     /// <summary>Builds a safe owner-facing result without provider, panel or exception payloads.</summary>

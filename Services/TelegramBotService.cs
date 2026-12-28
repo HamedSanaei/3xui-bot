@@ -3438,164 +3438,38 @@ public partial class TelegramBotService
         await AnswerCallbackSafely(callbackQuery, cancellationToken);
     }
 
+    /// <summary>Routes an existing NOWPayments wallet button to the same verification used by payment returns.</summary>
+    /// <param name="callbackQuery">Telegram sender and an untrusted public order id from the wallet keyboard.</param>
+    /// <param name="cancellationToken">Cancels the scoped lookup, inquiry, receipt and Telegram reply.</param>
+    /// <returns>A task after acknowledging and checking the caller's own invoice, or a neutral refusal.</returns>
+    /// <remarks>Tenant direct orders use TN:CHK. Neither an order id nor a button from a different bot grants access.</remarks>
+    /// <example><code>await ProcessCryptoPaymentCallback(callback, token);</code></example>
+    /// <exception cref="OperationCanceledException">The callback update was cancelled.</exception>
     private async Task ProcessCryptoPaymentCallback(CallbackQuery callbackQuery, CancellationToken cancellationToken)
     {
-        var chatId = callbackQuery.Message?.Chat.Id ?? callbackQuery.From.Id;
-        var messageId = callbackQuery.Message?.MessageId ?? 0;
-        var orderId = callbackQuery.Data.Replace("check_crypto_payment_", "");
-        Console.WriteLine($"[NOWPayments ManualCheck] start user={callbackQuery.From.Id}, chat={chatId}, orderId={orderId}");
-
-        var payment = await _workflow.ReadAsync(async db => await db.SwapinoPaymentInfos.FirstOrDefaultAsync(
-            p => p.OrderId == orderId,
-            cancellationToken));
-        if (payment == null)
-        {
-            Console.WriteLine($"[NOWPayments ManualCheck] payment not found. orderId={orderId}");
-            await ActiveBotClient.CustomSendTextMessageAsync(
-                chatId: chatId,
-                text: "پرداخت مورد نظر پیدا نشد.",
-                parseMode: ParseMode.Html,
-                cancellationToken: cancellationToken);
-            await AnswerCallbackSafely(callbackQuery, cancellationToken);
-            return;
-        }
-
-        if (payment.IsAddedToBallance)
-        {
-            Console.WriteLine($"[NOWPayments ManualCheck] already added. orderId={payment.OrderId}, paymentId={payment.PaymentId}, user={payment.TelegramUserId}");
-            await ActiveBotClient.CustomSendTextMessageAsync(
-                chatId: chatId,
-                text: "اعتبار این پرداخت قبلاً به کیف پول شما اضافه شده است و دوباره شارژ نمی‌شود.",
-                parseMode: ParseMode.Html,
-                cancellationToken: cancellationToken);
-
-            if (messageId != 0)
-                await EditMessageWithCallback(ActiveBotClient, chatId, messageId);
-
-            await AnswerCallbackSafely(callbackQuery, cancellationToken);
-            return;
-        }
-
-        var data = payment.GetNowPaymentsData();
-        NowPaymentsPaymentStatusResult status;
-        try
-        {
-            var paymentId = payment.PaymentId ?? data.PaymentId;
-            if (!string.IsNullOrWhiteSpace(paymentId))
-            {
-                status = await _nowPayments.GetPaymentStatusAsync(paymentId, cancellationToken);
-                Console.WriteLine(
-                    $"[NOWPayments ManualCheck] remote status received by payment_id. orderId={payment.OrderId}, paymentId={paymentId}, status={status?.payment_status}, actuallyPaid={status?.actually_paid}, payAmount={status?.pay_amount}, payCurrency={status?.pay_currency}");
-            }
-            else
-            {
-                var invoiceId = payment.InvoiceId ?? data.InvoiceId;
-                Console.WriteLine(
-                    $"[NOWPayments ManualCheck] payment_id missing; searching NOWPayments by invoice/order. orderId={payment.OrderId}, invoiceId={invoiceId}, invoiceUrl={payment.InvoiceUrl ?? data.InvoiceUrl}");
-
-                status = await _nowPayments.FindPaymentStatusByInvoiceOrOrderAsync(
-                    invoiceId,
-                    payment.OrderId ?? data.OrderId,
-                    cancellationToken);
-
-                if (status == null)
-                {
-                    Console.WriteLine($"[NOWPayments ManualCheck] no remote payment found for invoice/order. orderId={payment.OrderId}, invoiceId={invoiceId}");
-                    await ActiveBotClient.CustomSendTextMessageAsync(
-                        chatId: chatId,
-                        text: "هنوز پرداختی برای این فاکتور در لیست پرداخت‌های NOWPayments پیدا نشد.\n" +
-                              "اگر پرداخت را تازه انجام داده‌اید چند دقیقه بعد دوباره بررسی کنید.\n\n" +
-                              $"<a href=\"{System.Net.WebUtility.HtmlEncode(payment.InvoiceUrl ?? data.InvoiceUrl ?? "")}\">باز کردن فاکتور</a>",
-                        parseMode: ParseMode.Html,
-                        cancellationToken: cancellationToken);
-                    await AnswerCallbackSafely(callbackQuery, cancellationToken);
-                    return;
-                }
-
-                Console.WriteLine(
-                    $"[NOWPayments ManualCheck] remote status received by invoice/order. orderId={payment.OrderId}, paymentId={status.payment_id}, invoiceId={status.invoice_id}, status={status.payment_status}, actuallyPaid={status.actually_paid}, payAmount={status.pay_amount}, payCurrency={status.pay_currency}");
-            }
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[NOWPayments ManualCheck] remote status failed. orderId={payment.OrderId}, paymentId={payment.PaymentId ?? data.PaymentId}, invoiceId={payment.InvoiceId ?? data.InvoiceId}, error={ex.Message}");
-            await ActiveBotClient.CustomSendTextMessageAsync(
-                chatId: chatId,
-                text: $"خطا در بررسی وضعیت پرداخت: <code>{System.Net.WebUtility.HtmlEncode(ex.Message)}</code>",
-                parseMode: ParseMode.Html,
-                cancellationToken: cancellationToken);
-            await AnswerCallbackSafely(callbackQuery, cancellationToken);
-            return;
-        }
-
-        data.Apply(status);
-        payment.SetNowPaymentsData(data);
-        payment.OutcomeAmount = data.PayAmount == 0 ? payment.OutcomeAmount : data.PayAmount;
-        payment.BaseAmount = data.PriceAmount == 0 ? payment.BaseAmount : data.PriceAmount;
-        await _workflow.SaveAsync(cancellationToken);
-        Console.WriteLine($"[NOWPayments ManualCheck] local payment updated. orderId={payment.OrderId}, paymentId={payment.PaymentId}, status={payment.PaymentStatus}, added={payment.IsAddedToBalance}");
-
-        if (NowPaymentsStatuses.IsPaid(data.PaymentStatus))
-        {
-            var settlement = await _nowPaymentsSettlementService.ApplyFinishedPaymentAsync(
-                payment,
-                "manual-check",
-                chatId,
-                cancellationToken);
-            Console.WriteLine($"[NOWPayments ManualCheck] settlement result. orderId={payment.OrderId}, paymentId={payment.PaymentId}, settlement={settlement.Status}, before={settlement.BeforeBalance}, after={settlement.AfterBalance}");
-
-            await ActiveBotClient.CustomSendTextMessageAsync(
-                chatId: chatId,
-                text: BuildCryptoManualCheckSettlementText(payment, data, settlement),
-                parseMode: ParseMode.Html,
-                replyMarkup: MainReplyMarkupKeyboardFa(),
-                cancellationToken: cancellationToken);
-
-            if (messageId != 0)
-                await EditMessageWithCallback(ActiveBotClient, chatId, messageId);
-        }
-        else if (NowPaymentsStatuses.IsPartiallyPaid(data.PaymentStatus))
-        {
-            var partialAmountToman = CalculatePartialCryptoChargeToman(payment, data);
-            var text = BuildPartialCryptoPaymentText(payment, data, partialAmountToman);
-            var replyMarkup = BuildPartialCryptoPaymentKeyboard(payment);
-            Console.WriteLine($"[NOWPayments ManualCheck] partial payment. orderId={payment.OrderId}, paymentId={payment.PaymentId}, partialAmountToman={partialAmountToman}");
-
-            await ActiveBotClient.CustomSendTextMessageAsync(
-                chatId: chatId,
-                text: text,
-                parseMode: ParseMode.Html,
-                replyMarkup: replyMarkup,
-                cancellationToken: cancellationToken);
-        }
-        else
-        {
-            var text = $"وضعیت فعلی پرداخت: <code>{System.Net.WebUtility.HtmlEncode(data.PaymentStatus ?? "unknown")}</code>\n" +
-                       "بعد از تایید شبکه، موجودی شما به صورت خودکار شارژ می‌شود.";
-
-            if (NowPaymentsStatuses.IsFinalFailure(data.PaymentStatus))
-                text = $"این پرداخت با وضعیت <code>{System.Net.WebUtility.HtmlEncode(data.PaymentStatus)}</code> بسته شده و قابل شارژ نیست.";
-
-            Console.WriteLine($"[NOWPayments ManualCheck] not settled. orderId={payment.OrderId}, paymentId={payment.PaymentId}, status={data.PaymentStatus}");
-
-            await ActiveBotClient.CustomSendTextMessageAsync(
-                chatId: chatId,
-                text: text,
-                parseMode: ParseMode.Html,
-                cancellationToken: cancellationToken);
-        }
-
+        var orderId = callbackQuery.Data["check_crypto_payment_".Length..];
+        var payment = await _workflow.ReadAsync(db => db.SwapinoPaymentInfos.FirstOrDefaultAsync(
+            p => p.OrderId == orderId && p.TelegramUserId == callbackQuery.From.Id, cancellationToken));
         await AnswerCallbackSafely(callbackQuery, cancellationToken);
+        await CheckAndSettleCryptoPaymentCoreAsync(payment, callbackQuery.Message?.Chat.Id ?? callbackQuery.From.Id,
+            callbackQuery.Message?.MessageId ?? 0, callbackQuery.From.Id, "manual-check", null, cancellationToken);
     }
 
+    /// <summary>Checks an existing wallet invoice from the payer's own bot before applying HooshPay settlement.</summary>
+    /// <param name="callbackQuery">Required Telegram callback with payer id and current or legacy invoice selector.</param>
+    /// <param name="cancellationToken">Cancels the provider, persistence and Telegram work for this update.</param>
+    /// <returns>A task after a scoped response. Missing or inconsistent evidence creates no credit or order.</returns>
+    /// <remarks>Use only for wallet funding. Tenant direct orders use TN:CHK and cannot use this callback.
+    /// The provider check uses the issued UID and unchanged toman amounts; duplicate credits reuse wallet receipts.</remarks>
+    /// <example><code>await ProcessHooshPayPaymentCallback(callback, token);</code></example>
+    /// <exception cref="OperationCanceledException">The callback handler is cancelled.</exception>
     private async Task ProcessHooshPayPaymentCallback(CallbackQuery callbackQuery, CancellationToken cancellationToken)
     {
         var chatId = callbackQuery.Message?.Chat.Id ?? callbackQuery.From.Id;
         var messageId = callbackQuery.Message?.MessageId ?? 0;
         var lookupValue = callbackQuery.Data.StartsWith("hpchk_", StringComparison.Ordinal)
-            ? callbackQuery.Data.Replace("hpchk_", "")
-            : callbackQuery.Data.Replace("check_hooshpay_payment_", "");
-        Console.WriteLine($"[HooshPay ManualCheck] start user={callbackQuery.From.Id}, chat={chatId}, lookup={lookupValue}");
+            ? callbackQuery.Data["hpchk_".Length..]
+            : callbackQuery.Data["check_hooshpay_payment_".Length..];
 
         HooshPayPaymentInfo payment = null;
         if (int.TryParse(lookupValue, out var paymentId))
@@ -3606,9 +3480,9 @@ public partial class TelegramBotService
         payment ??= await _workflow.ReadAsync(async db => await db.HooshPayPaymentInfos.FirstOrDefaultAsync(
             p => p.OrderId == lookupValue,
             cancellationToken));
-        if (payment == null)
+        if (payment == null || !OwnsWalletInvoice(callbackQuery.From.Id, payment.TelegramUserId,
+                payment.BotId, payment.PaymentPurpose, payment.TenantBotOrderId))
         {
-            Console.WriteLine($"[HooshPay ManualCheck] payment not found. lookup={lookupValue}");
             await ActiveBotClient.CustomSendTextMessageAsync(
                 chatId: chatId,
                 text: "پرداخت مورد نظر پیدا نشد.",
@@ -3622,7 +3496,6 @@ public partial class TelegramBotService
                                                    !payment.ProviderConfirmedAfterProvisionalAtUtc.HasValue;
         if (payment.IsAddedToBalance && !needsProvisionalProviderReconciliation)
         {
-            Console.WriteLine($"[HooshPay ManualCheck] already added. orderId={payment.OrderId}, invoiceUid={payment.InvoiceUid}, user={payment.TelegramUserId}");
             await ActiveBotClient.CustomSendTextMessageAsync(
                 chatId: chatId,
                 text: "اعتبار این پرداخت قبلاً به کیف پول شما اضافه شده است و دوباره شارژ نمی‌شود.",
@@ -3647,64 +3520,23 @@ public partial class TelegramBotService
             return;
         }
 
-        HooshPayVerifyResponse verify;
-        try
+        var proof = await _workflow.CheckHooshPayAsync(_hooshPay, payment, cancellationToken);
+        if (!proof.IsVerified && proof.ErrorCode != "provider_not_paid")
         {
-            var invoice = await _hooshPay.GetInvoiceAsync(payment.InvoiceUid, cancellationToken);
-            payment.Apply(invoice?.data);
-            payment.RawResponseJson = JsonConvert.SerializeObject(invoice);
-
-            verify = await _hooshPay.VerifyInvoiceAsync(payment.InvoiceUid, cancellationToken);
-            payment.Apply(verify?.data);
-            if (!string.IsNullOrWhiteSpace(verify?.status))
-                payment.PaymentStatus = verify.status;
-            payment.RawResponseJson = JsonConvert.SerializeObject(new
-            {
-                invoice,
-                verify
-            });
-
-            await _workflow.SaveAsync(cancellationToken);
-            Console.WriteLine($"[HooshPay ManualCheck] remote status received. orderId={payment.OrderId}, invoiceUid={payment.InvoiceUid}, status={payment.PaymentStatus}, paid={verify?.paid}");
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[HooshPay ManualCheck] remote status failed. orderId={payment.OrderId}, invoiceUid={payment.InvoiceUid}, error={ex.Message}");
-            payment.ErrorMessage = ex.Message;
-            payment.UpdatedAtUtc = DateTime.UtcNow;
-            await _workflow.SaveAsync(cancellationToken);
-
             await ActiveBotClient.CustomSendTextMessageAsync(
                 chatId: chatId,
-                text: $"خطا در بررسی وضعیت پرداخت: <code>{Html(ex.Message)}</code>",
-                parseMode: ParseMode.Html,
+                text: "فعلاً امکان تأیید اطلاعات فاکتور هوش‌پی نیست. کمی بعد دوباره بررسی کنید.",
                 cancellationToken: cancellationToken);
             await AnswerCallbackSafely(callbackQuery, cancellationToken);
             return;
         }
 
-        if (verify?.paid == true || HooshPayStatuses.IsPaid(payment.PaymentStatus))
+        if (proof.IsVerified)
         {
-            payment.PaymentStatus = HooshPayStatuses.Paid;
-            var isTenantOrder = string.Equals(payment.PaymentPurpose, TenantBotPaymentPurposes.TenantOrder, StringComparison.OrdinalIgnoreCase);
-            if (!isTenantOrder)
-                await _hooshPaySettlementService.RecordProviderConfirmationAfterProvisionalAsync(
-                    payment,
-                    "manual-check",
-                    cancellationToken);
-
-            var settlement = isTenantOrder
-                ? await _tenantBotService.ApplyPaidTenantOrderAsync(
-                    payment,
-                    "manual-check",
-                    cancellationToken)
-                : await _hooshPaySettlementService.ApplyFinishedPaymentAsync(
-                    payment,
-                    "manual-check",
-                    chatId,
-                    cancellationToken);
-
-            Console.WriteLine($"[HooshPay ManualCheck] settlement result. orderId={payment.OrderId}, invoiceUid={payment.InvoiceUid}, settlement={settlement.Status}, before={settlement.BeforeBalance}, after={settlement.AfterBalance}");
+            await _hooshPaySettlementService.RecordProviderConfirmationAfterProvisionalAsync(
+                payment, "manual-check", cancellationToken);
+            var settlement = await _hooshPaySettlementService.ApplyFinishedPaymentAsync(
+                payment, "manual-check", chatId, cancellationToken);
 
             await ActiveBotClient.CustomSendTextMessageAsync(
                 chatId: chatId,
@@ -3840,7 +3672,8 @@ public partial class TelegramBotService
     /// A success return is only a lookup trigger: wallet credit still requires the existing authoritative provider
     /// verification and idempotent settlement path. A cancellation return updates only the matching pending payment
     /// record; it does not debit or credit a wallet. Payment rows are filtered by Telegram user and active bot id so a
-    /// return link cannot settle another owned brand's invoice.
+    /// return link cannot settle another owned brand's invoice. Exclude direct orders and restrict unscoped
+    /// historical wallet rows to the original default bot, including on cancellation.
     /// </remarks>
     /// <example>
     /// <code>
@@ -3876,12 +3709,13 @@ public partial class TelegramBotService
         var isCancel = !isSuccess;
 
         var telegramUserId = message.From?.Id ?? credUser?.TelegramUserId ?? 0;
-        Console.WriteLine($"[NOWPayments ReturnUrl] received start. user={telegramUserId}, chat={message.Chat.Id}, text={message.Text}, success={isSuccess}, cancel={isCancel}");
+        var legacyBot = BotContextAccessor.CurrentBotId == BotContextAccessor.DefaultBotId;
 
         var payment = await _workflow.ReadAsync(async db => await db.SwapinoPaymentInfos
             .Where(p => p.TelegramUserId == telegramUserId &&
-                        !p.IsAddedToBalance &&
-                        (p.BotId == BotContextAccessor.CurrentBotId || string.IsNullOrWhiteSpace(p.BotId)))
+                        !p.IsAddedToBalance && p.TenantBotOrderId == null &&
+                        (p.PaymentPurpose == TenantBotPaymentPurposes.WalletCharge || string.IsNullOrWhiteSpace(p.PaymentPurpose)) &&
+                        (p.BotId == BotContextAccessor.CurrentBotId || (legacyBot && string.IsNullOrWhiteSpace(p.BotId))))
             .OrderByDescending(p => p.Id)
             .FirstOrDefaultAsync(cancellationToken));
 
@@ -3914,7 +3748,7 @@ public partial class TelegramBotService
 
         await botClient.SendMessage(
             chatId: message.Chat.Id,
-            text: "پرداخت از سمت درگاه پرداخت تایید شد.\nدر حال بررسی وضعیت پرداخت از NOWPayments هستم...",
+            text: "در حال بررسی وضعیت پرداخت از NOWPayments هستم...",
             cancellationToken: cancellationToken);
 
         await CheckAndSettleCryptoPaymentCoreAsync(
@@ -3960,6 +3794,19 @@ public partial class TelegramBotService
         out bool isSuccess) =>
         AppRouting.TelegramNavigationCommandParser.TryParsePaymentReturn(text, currentBotUsername, out isSuccess);
 
+    /// <summary>Checks the original payer's crypto invoice and routes full, partial and unpaid observations.</summary>
+    /// <param name="payment">Tracked users.db wallet invoice, or null when no permitted order was found.</param>
+    /// <param name="chatId">Current Telegram chat id for the scoped wallet response.</param>
+    /// <param name="messageId">Existing bot message id to update on success; zero on a payment return.</param>
+    /// <param name="actorUserId">Required numeric Telegram sender, never an id from callback data.</param>
+    /// <param name="source">Internal settlement trigger: manual check or customer return, never a raw URL.</param>
+    /// <param name="mainReplyMarkup">Return-flow menu; null for a callback, where only success restores the main menu.</param>
+    /// <param name="cancellationToken">Cancels the lookup, local writes and Telegram replies.</param>
+    /// <returns>A task after a safe response or handing full payment to receipt-keyed wallet settlement.</returns>
+    /// <remarks>Neither callback nor redirect is proof. Match the saved quote and provider identifiers before
+    /// updating users.db. Partial payment only offers a separately verified, explicit partial-credit action.</remarks>
+    /// <example><code>await CheckAndSettleCryptoPaymentCoreAsync(payment, chat, 0, actor, "success-url", menu, token);</code></example>
+    /// <exception cref="OperationCanceledException">The bot update was cancelled.</exception>
     private async Task CheckAndSettleCryptoPaymentCoreAsync(
         SwapinoPaymentInfo payment,
         long chatId,
@@ -3969,9 +3816,16 @@ public partial class TelegramBotService
         ReplyMarkup mainReplyMarkup,
         CancellationToken cancellationToken)
     {
+        if (payment == null || !OwnsWalletInvoice(actorUserId, payment.TelegramUserId,
+                payment.BotId, payment.PaymentPurpose, payment.TenantBotOrderId))
+        {
+            await ActiveBotClient.CustomSendTextMessageAsync(chatId: chatId, text: "پرداخت مورد نظر پیدا نشد.",
+                replyMarkup: mainReplyMarkup, cancellationToken: cancellationToken);
+            return;
+        }
+
         if (payment.IsAddedToBalance)
         {
-            Console.WriteLine($"[NOWPayments ManualCheck] already added. source={source}, actor={actorUserId}, orderId={payment.OrderId}, paymentId={payment.PaymentId}, user={payment.TelegramUserId}");
             await ActiveBotClient.CustomSendTextMessageAsync(
                 chatId: chatId,
                 text: "اعتبار این پرداخت قبلاً به کیف پول شما اضافه شده است و دوباره شارژ نمی‌شود.",
@@ -3993,14 +3847,10 @@ public partial class TelegramBotService
             if (!string.IsNullOrWhiteSpace(paymentId))
             {
                 status = await _nowPayments.GetPaymentStatusAsync(paymentId, cancellationToken);
-                Console.WriteLine(
-                    $"[NOWPayments ManualCheck] remote status received by payment_id. source={source}, orderId={payment.OrderId}, paymentId={paymentId}, status={status?.payment_status}, actuallyPaid={status?.actually_paid}, payAmount={status?.pay_amount}, payCurrency={status?.pay_currency}");
             }
             else
             {
                 var invoiceId = payment.InvoiceId ?? data.InvoiceId;
-                Console.WriteLine(
-                    $"[NOWPayments ManualCheck] payment_id missing; searching NOWPayments by invoice/order. source={source}, orderId={payment.OrderId}, invoiceId={invoiceId}, invoiceUrl={payment.InvoiceUrl ?? data.InvoiceUrl}");
 
                 status = await _nowPayments.FindPaymentStatusByInvoiceOrOrderAsync(
                     invoiceId,
@@ -4009,7 +3859,6 @@ public partial class TelegramBotService
 
                 if (status == null)
                 {
-                    Console.WriteLine($"[NOWPayments ManualCheck] no remote payment found for invoice/order. source={source}, orderId={payment.OrderId}, invoiceId={invoiceId}");
                     await ActiveBotClient.CustomSendTextMessageAsync(
                         chatId: chatId,
                         text: "هنوز پرداختی برای این فاکتور در لیست پرداخت‌های NOWPayments پیدا نشد.\n" +
@@ -4021,43 +3870,45 @@ public partial class TelegramBotService
                     return;
                 }
 
-                Console.WriteLine(
-                    $"[NOWPayments ManualCheck] remote status received by invoice/order. source={source}, orderId={payment.OrderId}, paymentId={status.payment_id}, invoiceId={status.invoice_id}, status={status.payment_status}, actuallyPaid={status.actually_paid}, payAmount={status.pay_amount}, payCurrency={status.pay_currency}");
             }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            Console.WriteLine($"[NOWPayments ManualCheck] remote status failed. source={source}, orderId={payment.OrderId}, paymentId={payment.PaymentId ?? data.PaymentId}, invoiceId={payment.InvoiceId ?? data.InvoiceId}, error={ex.Message}");
+            _logger.LogWarning("Crypto invoice inquiry unavailable. PaymentId={Id} ErrorType={ErrorType}", payment.Id, ex.GetType().Name);
             await ActiveBotClient.CustomSendTextMessageAsync(
                 chatId: chatId,
-                text: $"خطا در بررسی وضعیت پرداخت: <code>{System.Net.WebUtility.HtmlEncode(ex.Message)}</code>",
+                text: "فعلاً امکان بررسی وضعیت پرداخت نیست. کمی بعد دوباره بررسی کنید.",
                 parseMode: ParseMode.Html,
                 replyMarkup: mainReplyMarkup,
                 cancellationToken: cancellationToken);
             return;
         }
 
-        data.Apply(status);
-        payment.SetNowPaymentsData(data);
-        payment.OutcomeAmount = data.PayAmount == 0 ? payment.OutcomeAmount : data.PayAmount;
-        payment.BaseAmount = data.PriceAmount == 0 ? payment.BaseAmount : data.PriceAmount;
-        await _workflow.SaveAsync(cancellationToken);
-        Console.WriteLine($"[NOWPayments ManualCheck] local payment updated. source={source}, orderId={payment.OrderId}, paymentId={payment.PaymentId}, status={payment.PaymentStatus}, added={payment.IsAddedToBalance}");
+        var proof = await _workflow.RecordCryptoWalletAsync(payment, status, cancellationToken);
+        if (!proof.IsVerified && proof.ErrorCode != "provider_not_paid")
+        {
+            await ActiveBotClient.CustomSendTextMessageAsync(chatId: chatId,
+                text: "اطلاعات پرداخت با فاکتور تطبیق نداشت. کیف پول شارژ نشد.",
+                replyMarkup: mainReplyMarkup, cancellationToken: cancellationToken);
+            return;
+        }
 
-        if (NowPaymentsStatuses.IsPaid(data.PaymentStatus))
+        data = payment.GetNowPaymentsData();
+
+        if (proof.IsVerified)
         {
             var settlement = await _nowPaymentsSettlementService.ApplyFinishedPaymentAsync(
                 payment,
                 source,
                 chatId,
                 cancellationToken);
-            Console.WriteLine($"[NOWPayments ManualCheck] settlement result. source={source}, orderId={payment.OrderId}, paymentId={payment.PaymentId}, settlement={settlement.Status}, before={settlement.BeforeBalance}, after={settlement.AfterBalance}");
 
             await ActiveBotClient.CustomSendTextMessageAsync(
                 chatId: chatId,
                 text: BuildCryptoManualCheckSettlementText(payment, data, settlement),
                 parseMode: ParseMode.Html,
-                replyMarkup: mainReplyMarkup,
+                replyMarkup: mainReplyMarkup ?? MainReplyMarkupKeyboardFa(),
                 cancellationToken: cancellationToken);
 
             if (messageId != 0)
@@ -4065,10 +3916,9 @@ public partial class TelegramBotService
         }
         else if (NowPaymentsStatuses.IsPartiallyPaid(data.PaymentStatus))
         {
-            var partialAmountToman = CalculatePartialCryptoChargeToman(payment, data);
+            var partialAmountToman = payment.PartialQuote(data).Toman;
             var text = BuildPartialCryptoPaymentText(payment, data, partialAmountToman);
             var replyMarkup = BuildPartialCryptoPaymentKeyboard(payment);
-            Console.WriteLine($"[NOWPayments ManualCheck] partial payment. source={source}, orderId={payment.OrderId}, paymentId={payment.PaymentId}, partialAmountToman={partialAmountToman}");
 
             await ActiveBotClient.CustomSendTextMessageAsync(
                 chatId: chatId,
@@ -4085,7 +3935,6 @@ public partial class TelegramBotService
             if (NowPaymentsStatuses.IsFinalFailure(data.PaymentStatus))
                 text = $"این پرداخت با وضعیت <code>{System.Net.WebUtility.HtmlEncode(data.PaymentStatus)}</code> بسته شده و قابل شارژ نیست.";
 
-            Console.WriteLine($"[NOWPayments ManualCheck] not settled. source={source}, orderId={payment.OrderId}, paymentId={payment.PaymentId}, status={data.PaymentStatus}");
 
             await ActiveBotClient.CustomSendTextMessageAsync(
                 chatId: chatId,
@@ -4096,11 +3945,19 @@ public partial class TelegramBotService
         }
     }
 
+    /// <summary>Confirms partial wallet credit after independently refreshing the original crypto invoice.</summary>
+    /// <param name="callbackQuery">Telegram buyer and users.db id of a previously displayed partial-payment offer.</param>
+    /// <param name="cancellationToken">Cancels verification, wallet settlement and Telegram replies.</param>
+    /// <returns>A task after a refusal, full settlement or idempotent proportional credit in whole toman.</returns>
+    /// <remarks>Checks sender, originating bot and stored quote before calculating the original transfer ratio.
+    /// No credit is allowed from an unrelated invoice, a direct tenant order or a stale status alone.</remarks>
+    /// <example><code>await ProcessCryptoPartialSettlementCallback(callback, token);</code></example>
+    /// <exception cref="OperationCanceledException">The callback update was cancelled.</exception>
     private async Task ProcessCryptoPartialSettlementCallback(CallbackQuery callbackQuery, CancellationToken cancellationToken)
     {
         var chatId = callbackQuery.Message?.Chat.Id ?? callbackQuery.From.Id;
         var messageId = callbackQuery.Message?.MessageId ?? 0;
-        var idText = callbackQuery.Data.Replace("settle_crypto_partial_", "");
+        var idText = callbackQuery.Data["settle_crypto_partial_".Length..];
 
         if (!int.TryParse(idText, out var paymentDbId))
         {
@@ -4117,7 +3974,8 @@ public partial class TelegramBotService
             p => p.Id == paymentDbId,
             cancellationToken));
 
-        if (payment == null)
+        if (payment == null || !OwnsWalletInvoice(callbackQuery.From.Id, payment.TelegramUserId,
+                payment.BotId, payment.PaymentPurpose, payment.TenantBotOrderId))
         {
             await ActiveBotClient.CustomSendTextMessageAsync(
                 chatId: chatId,
@@ -4158,17 +4016,22 @@ public partial class TelegramBotService
         try
         {
             var status = await _nowPayments.GetPaymentStatusAsync(payment.PaymentId ?? data.PaymentId, cancellationToken);
-            data.Apply(status);
-            payment.SetNowPaymentsData(data);
-            payment.OutcomeAmount = data.PayAmount == 0 ? payment.OutcomeAmount : data.PayAmount;
-            payment.BaseAmount = data.PriceAmount == 0 ? payment.BaseAmount : data.PriceAmount;
-            await _workflow.SaveAsync(cancellationToken);
+            var proof = await _workflow.RecordCryptoWalletAsync(payment, status, cancellationToken);
+            if (!proof.IsVerified && proof.ErrorCode != "provider_not_paid")
+            {
+                await SafeAnswerCallbackQueryAsync(callbackQuery.Id, "اطلاعات پرداخت با فاکتور تطبیق نداشت.",
+                    showAlert: true, cancellationToken: cancellationToken);
+                return;
+            }
+            data = payment.GetNowPaymentsData();
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
+            _logger.LogWarning("Partial payment inquiry unavailable. PaymentId={Id} ErrorType={ErrorType}", payment.Id, ex.GetType().Name);
             await ActiveBotClient.CustomSendTextMessageAsync(
                 chatId: chatId,
-                text: $"خطا در بررسی مجدد پرداخت: <code>{System.Net.WebUtility.HtmlEncode(ex.Message)}</code>",
+                text: "فعلاً امکان بررسی مجدد پرداخت نیست. کمی بعد دوباره بررسی کنید.",
                 parseMode: ParseMode.Html,
                 cancellationToken: cancellationToken);
             await AnswerCallbackSafely(callbackQuery, cancellationToken);
@@ -4201,7 +4064,7 @@ public partial class TelegramBotService
             return;
         }
 
-        var partialAmountToman = CalculatePartialCryptoChargeToman(payment, data);
+        var partialAmountToman = payment.PartialQuote(data).Toman;
         if (partialAmountToman <= 0)
         {
             await ActiveBotClient.CustomSendTextMessageAsync(
@@ -4245,13 +4108,19 @@ public partial class TelegramBotService
         await AnswerCallbackSafely(callbackQuery, cancellationToken);
     }
 
+    /// <summary>Formats the verified underpayment and remaining crypto transfer for the original buyer.</summary>
+    /// <param name="payment">Current bot's authorized crypto wallet invoice, not a direct tenant sale.</param>
+    /// <param name="data">Matching provider detail recorded before offering a partial credit.</param>
+    /// <param name="partialAmountToman">Whole-toman proportional credit, zero if no usable pair was reported.</param>
+    /// <returns>Buyer-only Telegram HTML; sending it does not authorize credit.</returns>
+    /// <remarks>The settlement handler repeats this calculation on the persisted row before applying it.</remarks>
+    /// <example><code>var text = BuildPartialCryptoPaymentText(payment, data, payment.PartialQuote(data).Toman);</code></example>
     private static string BuildPartialCryptoPaymentText(
         SwapinoPaymentInfo payment,
         NowPaymentsPaymentRecordData data,
         long partialAmountToman)
     {
-        var expectedPayAmount = GetExpectedCryptoPayAmount(payment, data);
-        var actuallyPaid = GetActuallyPaidCryptoAmount(payment, data);
+        var (expectedPayAmount, actuallyPaid, _) = payment.PartialQuote(data);
         var remaining = expectedPayAmount > actuallyPaid
             ? expectedPayAmount - actuallyPaid
             : 0;
@@ -4309,63 +4178,6 @@ public partial class TelegramBotService
         });
 
         return new InlineKeyboardMarkup(rows);
-    }
-
-    private static long CalculatePartialCryptoChargeToman(SwapinoPaymentInfo payment, NowPaymentsPaymentRecordData data)
-    {
-        if (payment == null || payment.AmountToman <= 0 || data == null)
-            return 0;
-
-        var expectedPayAmount = GetExpectedCryptoPayAmount(payment, data);
-        var actuallyPaid = GetActuallyPaidCryptoAmount(payment, data);
-
-        if (expectedPayAmount <= 0 || actuallyPaid <= 0)
-        {
-            var baseAmount = payment.BaseAmount == 0 ? data.PriceAmount : payment.BaseAmount;
-            var actuallyPaidAtFiat = payment.ActuallyPaidAtFiat == 0 ? data.ActuallyPaidAtFiat : payment.ActuallyPaidAtFiat;
-            if (baseAmount <= 0 || actuallyPaidAtFiat <= 0)
-                return 0;
-
-            return ClampPartialTomanAmount(payment.AmountToman, actuallyPaidAtFiat / baseAmount);
-        }
-
-        return ClampPartialTomanAmount(payment.AmountToman, actuallyPaid / expectedPayAmount);
-    }
-
-    private static decimal GetExpectedCryptoPayAmount(SwapinoPaymentInfo payment, NowPaymentsPaymentRecordData data)
-    {
-        if (data?.PayAmount > 0)
-            return data.PayAmount;
-
-        if (payment?.OutcomeAmount > 0)
-            return payment.OutcomeAmount;
-
-        return 0;
-    }
-
-    private static decimal GetActuallyPaidCryptoAmount(SwapinoPaymentInfo payment, NowPaymentsPaymentRecordData data)
-    {
-        if (data?.ActuallyPaid > 0)
-            return data.ActuallyPaid;
-
-        if (data?.AmountReceived > 0)
-            return data.AmountReceived;
-
-        if (payment?.ActuallyPaid > 0)
-            return payment.ActuallyPaid;
-
-        return 0;
-    }
-
-    private static long ClampPartialTomanAmount(long originalAmountToman, decimal ratio)
-    {
-        if (ratio <= 0)
-            return 0;
-
-        if (ratio > 1)
-            ratio = 1;
-
-        return (long)Math.Floor(originalAmountToman * ratio);
     }
 
     private static string FormatCryptoDecimal(decimal value)
@@ -9625,8 +9437,10 @@ public partial class TelegramBotService
     /// <returns>A task that completes after the official inquiry result and safe retry controls are sent.</returns>
     /// <remarks>
     /// The callback payer must own the local row. The global creation switch is deliberately ignored so payments
-    /// issued before an operator disablement remain settleable.
+    /// issued before an operator disablement remain settleable. The current bot and wallet purpose must both match.
     /// </remarks>
+    /// <example><code>await ProcessUniquePayPaymentCallbackAsync(callback, token);</code></example>
+    /// <exception cref="OperationCanceledException">The payment check was cancelled.</exception>
     private async Task ProcessUniquePayPaymentCallbackAsync(
         CallbackQuery callbackQuery,
         CancellationToken cancellationToken)
@@ -9641,7 +9455,8 @@ public partial class TelegramBotService
                      x.TelegramUserId == callbackQuery.From.Id &&
                      x.PaymentPurpose == TenantBotPaymentPurposes.WalletCharge,
                 cancellationToken));
-        if (payment == null)
+        if (payment == null || !OwnsWalletInvoice(callbackQuery.From.Id, payment.TelegramUserId,
+                payment.BotId, payment.PaymentPurpose, payment.TenantBotOrderId))
         {
             await SafeAnswerCallbackQueryAsync(
                 callbackQuery.Id,
@@ -9845,9 +9660,11 @@ public partial class TelegramBotService
     /// <remarks>
     /// The callback user must own the payment row. The global enable switch is intentionally ignored so invoices
     /// created before an operator disables the gateway can still be settled.
-    /// An unpaid or unavailable inquiry redisplays both saved payment routes without issuing another invoice.
+    /// Only the originating bot may redisplay an unpaid invoice's two saved payment routes without issuing another invoice.
     /// </remarks>
     /// <returns>A task completing after the ownership-checked inquiry, existing idempotent settlement, or invoice redisplay.</returns>
+    /// <example><code>await ProcessTetraminatorPaymentCallbackAsync(callback, token);</code></example>
+    /// <exception cref="OperationCanceledException">The payment check was cancelled.</exception>
     private async Task ProcessTetraminatorPaymentCallbackAsync(
         CallbackQuery callbackQuery,
         CancellationToken cancellationToken)
@@ -9858,7 +9675,8 @@ public partial class TelegramBotService
         var payment = await _workflow.ReadAsync(async db => await db.TetraminatorPaymentInfos.FirstOrDefaultAsync(
             x => x.Id == paymentId && x.TelegramUserId == callbackQuery.From.Id,
             cancellationToken));
-        if (payment == null)
+        if (payment == null || !OwnsWalletInvoice(callbackQuery.From.Id, payment.TelegramUserId,
+                payment.BotId, payment.PaymentPurpose, payment.TenantBotOrderId))
         {
             await SafeAnswerCallbackQueryAsync(callbackQuery.Id, "فاکتور پیدا نشد.", showAlert: true, cancellationToken: cancellationToken);
             return;
@@ -9914,23 +9732,15 @@ public partial class TelegramBotService
     /// <param name="payment">Tracked users.db payment containing a non-empty provider pay id.</param>
     /// <param name="cancellationToken">Cancellation token for provider and database work.</param>
     /// <returns><c>true</c> only when provider status, pay id, and amount all match.</returns>
+    /// <remarks>Only a matching inquiry can set a paid flag. The caller routes settlement separately.</remarks>
+    /// <example><code>var confirmed = await RefreshTetraminatorPaymentAsync(payment, token);</code></example>
+    /// <exception cref="OperationCanceledException">The provider lookup or save was cancelled.</exception>
     private async Task<bool> RefreshTetraminatorPaymentAsync(
         TetraminatorPaymentInfo payment,
         CancellationToken cancellationToken)
     {
         var inquiry = await _tetraminator.InquiryAsync(payment.PayId, cancellationToken);
-        payment.RawResponseJson = JsonConvert.SerializeObject(inquiry);
-        payment.Apply(inquiry);
-        var verified = TetraminatorPaymentVerifier.IsVerifiedPaid(payment, inquiry, out var errorCode);
-        payment.ErrorCode = errorCode;
-        payment.ErrorMessage = verified ? null : errorCode;
-        if (verified)
-        {
-            payment.PaymentStatus = TetraminatorStatuses.Paid;
-            payment.PaidAtUtc ??= DateTime.UtcNow;
-        }
-        await _workflow.SaveAsync(cancellationToken);
-        return verified;
+        return (await _workflow.RecordTetraminatorAsync(payment, inquiry, cancellationToken)).IsVerified;
     }
 
     /// <summary>

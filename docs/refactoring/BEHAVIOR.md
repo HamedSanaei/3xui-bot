@@ -67,14 +67,23 @@ least `max(50,000, configured)`; `NowPaymentsRateRules` uses explicit canonical 
 units without magnitude guessing. A timeout, transport drop, redirect, malformed JSON or upstream 5xx is
 never proof of non-creation: all five Infrastructure clients send create/verify POSTs once and never issue
 a second invoice. Signed HooshPay and NOWPayments IPNs reject identity, amount, currency or fee mismatches
-with HTTP 409 before mutating saved rows, and callback persistence synchronizes with each settlement gate
-so concurrent webhooks, inquiries and provisional/partial approvals produce exactly one financial outcome.
+with HTTP 409 before importing financial fields. They may record a sanitized mismatch code. Invoice
+leases coordinate updates with status checks and provisional or partial approvals. The tenant order gate
+revalidates both foreign keys, exact issuer, customer, owner, purpose, expected principal and paid state.
+When both gates are needed, take invoice then order. Release an observation lease before settlement.
+A late pending signal cannot regress a verified row. An unrelated UniquePay root or nested reference
+cannot confirm or terminate the payment. Direct NOWPayments sales require the original quote and full
+crypto transfer. Partial wallet approval must still match the stored ratio and remain excluded from referrals.
 Direct `tenant_order` payments route only to `ITenantGatewayOrderFulfiller` and are blocked from official,
 provisional and partial wallet settlement. Anchors: `All_five_gateways_enforce_exact_currency_units_and_amount_bounds`,
 `Ambiguous_invoice_create_never_issues_a_second_post`,
 `Signed_ipns_with_mismatched_identity_amount_or_fee_return_conflict_without_mutation`,
 `Concurrent_webhook_inquiry_and_admin_verification_produce_one_financial_outcome_per_gateway`,
-`Direct_tenant_order_payments_never_convert_to_wallet_charges_across_all_five_gateways`.
+`Direct_tenant_order_payments_never_convert_to_wallet_charges_across_all_five_gateways`,
+`Customer_and_operator_checks_share_one_verified_sale`,
+`Paid_gateway_receipt_cannot_fund_another_tenant_customer`,
+`Now_signed_tenant_events_cannot_bypass_verification_or_downgrade_a_paid_invoice` and
+`Crypto_partial_offer_is_checked_against_the_persisted_verification`.
 
 | Event | Authority and invariant | Test anchor |
 |---|---|---|

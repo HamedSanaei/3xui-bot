@@ -26,7 +26,9 @@ internal sealed class NowPaymentsCallback(
     /// <param name="signal">Untrusted NowPayments evidence from the shared gateway routes. Do not log raw fields.</param>
     /// <param name="cancellationToken">Request lifetime for reads and handoff. A disconnect does not reverse persisted effects.</param>
     /// <returns>Public response disposition and provider-compatible acknowledgment, not a delivery or wallet instruction.</returns>
-    /// <remarks>The durable wallet receipt or original tenant order guards duplicate callbacks even after delivery errors. Network calls are outside the invoice save.</remarks>
+    /// <remarks>A signature authenticates the sender, not the transfer amount. Require the original quote,
+    /// both references and full crypto payment for tenant sales, exactly as for a manual inquiry. Late unpaid
+    /// observations must not undo an accepted receipt. Wallet credit and delivery stay outside the invoice save.</remarks>
     /// <exception cref="OperationCanceledException">The caller cancelled a cancellable read or gate acquisition.</exception>
     /// <example><code>var reply = await handler.HandleAsync(signal, cancellationToken);</code></example>
     public async Task<CallbackReply> HandleAsync(NowPaymentsEvidence signal, CancellationToken cancellationToken)
@@ -53,24 +55,15 @@ internal sealed class NowPaymentsCallback(
         {
             var updateStore = new UserWorkflowStore(_userDbContextFactory);
             payment = await updateStore.ReadAsync(async db => await db.SwapinoPaymentInfos.SingleAsync(x => x.Id == paymentId, cancellationToken));
-            // Verify signed IPN identity, quote currency, and quote amount before updating or settling the saved row.
-            nowVerification = NowPaymentsVerificationPolicy.VerifyEvidence(
-                payment.OrderId,
-                payment.InvoiceId,
-                payment.PaymentId,
-                payment.BaseAmount,
-                payment.BaseCurrency,
-                ipn.order_id,
-                ipn.invoice_id,
-                ipn.payment_id,
-                ipn.price_amount,
-                ipn.price_currency,
-                ipn.payment_status);
-            if (!nowVerification.IsVerified &&
-                !string.Equals(nowVerification.ErrorCode, "provider_not_paid", StringComparison.Ordinal))
+            nowVerification = payment.VerifyNotification(ipn);
+            // A stale pending event cannot regress a verified row or erase a durable partial wallet credit.
+            if (!nowVerification.IsVerified && (payment.IsAddedToBalance || NowPaymentsStatuses.IsPaid(payment.PaymentStatus)))
             {
-                payment.ErrorCode = nowVerification.ErrorCode;
-                payment.ErrorMessage = nowVerification.ErrorCode;
+                _logger.LogDebug("NOWPayments ignored a late non-paying event. PaymentId={PaymentId}", paymentId);
+            }
+            else if (!nowVerification.IsVerified && nowVerification.ErrorCode != "provider_not_paid")
+            {
+                payment.ErrorCode = payment.ErrorMessage = nowVerification.ErrorCode;
                 payment.UpdatedAtUtc = DateTime.UtcNow;
                 await updateStore.SaveAsync(cancellationToken);
             }
@@ -78,6 +71,9 @@ internal sealed class NowPaymentsCallback(
             {
                 ApplyIpnToPayment(payment, ipn);
                 payment.RawIpnJson = body;
+                // A full event arriving after partial credit may not change its referral classification.
+                if (payment.ErrorCode != "partial_settlement")
+                    payment.ErrorCode = payment.ErrorMessage = null;
                 await updateStore.SaveAsync(cancellationToken);
             }
         }
@@ -190,12 +186,16 @@ internal sealed class NowPaymentsCallback(
     /// </summary>
     /// <param name="payment">Local payment row to update.</param>
     /// <param name="ipn">Verified NOWPayments IPN payload.</param>
-    /// <remarks>Only mutates the loaded row after signed evidence passes identity checks. The caller saves it under the local invoice gate.</remarks>
+    /// <remarks>Only mutates a matched invoice. Keep the issued identifiers if a legacy wallet status
+    /// omits optional references. The caller saves the result under the payment lease.</remarks>
     /// <example><code>ApplyIpnToPayment(payment, ipn);</code></example>
     private static void ApplyIpnToPayment(SwapinoPaymentInfo payment, NowPaymentsIpn ipn)
     {
         var data = payment.GetNowPaymentsData();
         data.Apply(ipn);
+        data.InvoiceId ??= payment.InvoiceId;
+        data.InvoiceUrl ??= payment.InvoiceUrl;
+        data.OrderId ??= payment.OrderId;
         payment.SetNowPaymentsData(data);
 
         payment.IpnCallbackUrl ??= data.InvoiceUrl;
