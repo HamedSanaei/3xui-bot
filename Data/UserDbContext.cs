@@ -198,10 +198,12 @@ public class UserDbContext : DbContext
     /// Campaign promises use a provider/local-payment composite key and a due-recovery index; there is no historical backfill.
     /// Release receipt keys isolate the same sender across bots and order versions for downgrade suppression.
     /// Owned order IDs bind the bot-scoped purchase session to immutable item keys without backfilling historical purchases.
+    /// Daily reminder barriers and paged broadcast cursors are additive and start empty; no historical sends are inferred.
     /// </remarks>
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         Adminbot.Persistence.Orders.PurchaseOrderMapping.Configure(modelBuilder);
+        Adminbot.Persistence.Background.BackgroundMapping.Configure(modelBuilder);
         modelBuilder.Entity<ReleaseNoticeReceipt>(entity =>
         {
             entity.HasKey(x => new { x.BotId, x.TelegramUserId, x.VersionKey });

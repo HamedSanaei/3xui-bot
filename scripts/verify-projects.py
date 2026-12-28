@@ -11,9 +11,11 @@ APPLICATION = Path("src/Adminbot.Application/Adminbot.Application.csproj")
 TELEGRAM = Path("src/Adminbot.Telegram/Adminbot.Telegram.csproj")
 INFRASTRUCTURE = Path("src/Adminbot.Infrastructure/Adminbot.Infrastructure.csproj")
 PERSISTENCE = Path("src/Adminbot.Persistence/Adminbot.Persistence.csproj")
+WORKERS = Path("src/Adminbot.Workers/Adminbot.Workers.csproj")
 LEGACY_TESTS = Path("Adminbot.Tests/Adminbot.Tests.csproj")
 ALLOWED = {
-    HOST: {APPLICATION, DOMAIN, TELEGRAM, INFRASTRUCTURE, PERSISTENCE},
+    HOST: {APPLICATION, DOMAIN, TELEGRAM, INFRASTRUCTURE, PERSISTENCE, WORKERS},
+    WORKERS: {APPLICATION},
     PERSISTENCE: {APPLICATION, DOMAIN},
     INFRASTRUCTURE: {APPLICATION, DOMAIN},
     TELEGRAM: {APPLICATION},
@@ -58,9 +60,9 @@ def verify():
             if project == DOMAIN and (items["PackageReference"] or any(
                     ref["Identity"] != "Microsoft.NETCore.App" for ref in items["FrameworkReference"])):
                 raise ValueError("Domain must use the base class library only")
-            if project == APPLICATION and (items["PackageReference"] or any(
+            if project in (APPLICATION, WORKERS) and (items["PackageReference"] or any(
                     ref["Identity"] != "Microsoft.NETCore.App" for ref in items["FrameworkReference"])):
-                raise ValueError("Application must not reference external SDK packages")
+                raise ValueError(f"{project.stem} must not reference external SDK packages")
             if project == TELEGRAM and (any(
                     pkg["Identity"] not in TELEGRAM_ALLOWED_PACKAGES for pkg in items["PackageReference"]) or any(
                     ref["Identity"] != "Microsoft.NETCore.App" for ref in items["FrameworkReference"])):

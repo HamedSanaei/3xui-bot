@@ -9,6 +9,19 @@ using Xunit;
 /// <remarks>Complements the evaluated MSBuild project graph. The transitional host still owns legacy adapters.</remarks>
 public sealed class ArchitectureTests
 {
+    /// <summary>Keep the scheduler adapter independent of the host, storage, transport and domain implementation.</summary>
+    /// <remarks>The compiled worker uses only the application job contract and runtime primitives. Approved ports flow inward.</remarks>
+    [Fact]
+    public void Background_workers_depend_on_application_not_telegram_or_storage()
+    {
+        var scheduler = typeof(Adminbot.Workers.WorkerLoop).Assembly;
+        Assert.Equal("Adminbot.Workers", scheduler.GetName().Name);
+        var references = scheduler.GetReferencedAssemblies().Select(name => name.Name!).ToArray();
+        Assert.Contains("Adminbot.Application", references);
+        Assert.All(references, name => Assert.True(name == "Adminbot.Application" ||
+            name.StartsWith("System.", StringComparison.Ordinal), name));
+    }
+
     /// <summary>Enforces the wallet port direction and provider-independent promotion rules.</summary>
     /// <remarks>Persistence may depend on the inward contract but never on the host, panel transport, bot SDK or web controllers.</remarks>
     [Fact]
@@ -119,6 +132,7 @@ public sealed class ArchitectureTests
     [Theory]
     [InlineData("Telegram.Bot.Types", true)]
     [InlineData("Adminbot.Telegram.Downloads", true)]
+    [InlineData("Adminbot.Workers", true)]
     [InlineData("Adminbot.Infrastructure.Xui", true)]
     [InlineData("Microsoft.EntityFrameworkCore", true)]
     [InlineData("System.Net.Http", true)]
@@ -137,6 +151,7 @@ public sealed class ArchitectureTests
     [InlineData("Microsoft.Data.Sqlite", true)]
     [InlineData("Microsoft.Extensions.Configuration", true)]
     [InlineData("Microsoft.Extensions.Hosting", true)]
+    [InlineData("Adminbot.Workers", true)]
     [InlineData("Adminbot.Infrastructure.Xui", true)]
     [InlineData("Microsoft.AspNetCore.Http", true)]
     [InlineData("Adminbot.Services", true)]
@@ -157,7 +172,7 @@ public sealed class ArchitectureTests
     /// <example><code>Assert.True(IsAdapterNamespace("Telegram.Bot"));</code></example>
     private static bool IsAdapterNamespace(string candidate)
     {
-        string[] forbidden = ["Telegram", "Adminbot.Telegram", "Adminbot.Infrastructure", "Adminbot.Persistence", "Adminbot.Services", "Adminbot.Data", "System.Net.Http",
+        string[] forbidden = ["Telegram", "Adminbot.Telegram", "Adminbot.Infrastructure", "Adminbot.Workers", "Adminbot.Persistence", "Adminbot.Services", "Adminbot.Data", "System.Net.Http",
             "Microsoft.EntityFrameworkCore", "Microsoft.Data.Sqlite", "Microsoft.Extensions.Configuration"];
         return MatchesPrefix(candidate, forbidden);
     }
@@ -167,7 +182,7 @@ public sealed class ArchitectureTests
     /// <returns>True when the namespace belongs to host, storage, web, worker, HTTP, or configuration adapters.</returns>
     private static bool IsForbiddenForTelegramNamespace(string candidate)
     {
-        string[] forbidden = ["Adminbot.Infrastructure", "Adminbot.Persistence", "Adminbot.Services", "Adminbot.Data", "System.Net.Http", "Newtonsoft.Json",
+        string[] forbidden = ["Adminbot.Infrastructure", "Adminbot.Workers", "Adminbot.Persistence", "Adminbot.Services", "Adminbot.Data", "System.Net.Http", "Newtonsoft.Json",
             "Microsoft.EntityFrameworkCore", "Microsoft.Data.Sqlite", "Microsoft.Extensions.Configuration",
             "Microsoft.Extensions.Hosting", "Microsoft.AspNetCore"];
         return MatchesPrefix(candidate, forbidden);

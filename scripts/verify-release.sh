@@ -51,7 +51,7 @@ verify_release() {
     assert_tutorial_assets "$canonical_output/publish" || exit $?
     [[ -s "$canonical_output/publish/Adminbot.Domain.dll" && -s "$canonical_output/publish/Adminbot.Application.dll" &&
        -s "$canonical_output/publish/Adminbot.Telegram.dll" && -s "$canonical_output/publish/Adminbot.Infrastructure.dll" &&
-       -s "$canonical_output/publish/Adminbot.Persistence.dll" ]] \
+       -s "$canonical_output/publish/Adminbot.Persistence.dll" && -s "$canonical_output/publish/Adminbot.Workers.dll" ]] \
       || fail "published host is missing a required layer library."
     run_bounded 180 "$canonical_output/publish/Adminbot" --migration-check || exit $?
     local identity

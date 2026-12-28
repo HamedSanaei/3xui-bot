@@ -7,6 +7,23 @@ namespace Adminbot.Services.Telemetry;
 /// <remarks>Times are UTC; durations are monotonic milliseconds. Null means unavailable, never zero. Dimensions must be internal bounded identifiers, not user/chat ids, URLs, text, SQL or exception messages. Inclusive stages overlap and must not be summed.</remarks>
 public sealed record LatencyTelemetryEvent
 {
+    /// <summary>Creates a new empty event for ordinary producers and JSON materialization.</summary>
+    public LatencyTelemetryEvent() { }
+
+    /// <summary>Captures the identity of a single stage or Telegram request without allocating a second envelope.</summary>
+    /// <param name="eventType">Required allowlisted event family selected by instrumentation, never user input.</param>
+    /// <param name="scope">Current handler scope containing only an internal bot id, trace and numeric update identifiers.</param>
+    /// <remarks>No reference to the mutable scope is retained. A non-positive inbox sequence means not admitted.</remarks>
+    /// <example><code>var sample = new LatencyTelemetryEvent("latency_stage_completed", scope) { DurationMs = elapsed };</code></example>
+    internal LatencyTelemetryEvent(string eventType, TelegramUpdateLatencyScope scope)
+    {
+        EventType = eventType;
+        TraceId = scope.TraceId;
+        BotId = scope.BotId;
+        UpdateId = scope.UpdateId;
+        Sequence = scope.Sequence > 0 ? scope.Sequence : null;
+    }
+
     /// <summary>JSONL schema version; this implementation writes version one.</summary>
     public int SchemaVersion { get; init; } = 1;
     /// <summary>Writer-owned random process session id for aggregating cumulative health gauges across restarts; never a customer identifier.</summary>

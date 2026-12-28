@@ -1,4 +1,5 @@
 using System.Globalization;
+using Adminbot.Workers;
 using System.Linq.Expressions;
 using Adminbot.Domain;
 using Adminbot.Domain.Logging;
@@ -13,19 +14,25 @@ using Telegram.Bot.Types.Enums;
 /// <remarks>
 /// The database unique key is the final concurrency guard. The service never uses <c>credentials.db</c> and every
 /// operation owns an independent EF context so Telegram receivers and hosted workers do not share tracking state.
-/// Global reports retain their processing lease; tenant reports use a non-reclaimable SendStarted HTTP boundary.
+/// Only global preparation has a reclaimable lease. All photo sends use a non-reclaimable SendStarted boundary.
 /// </remarks>
 public sealed class UsageReportDispatchStore
 {
     private readonly UserDbContextFactory _contextFactory;
+    /// <summary>UTC source shared by lease admission, report acknowledgements and flood-wait deadlines.</summary>
+    private readonly TimeProvider _clock;
 
     /// <summary>
     /// Creates the dispatch store.
     /// </summary>
     /// <param name="contextFactory">Per-operation users.db context factory.</param>
-    public UsageReportDispatchStore(UserDbContextFactory contextFactory)
+    /// <param name="clock">Optional UTC deadline clock; defaults to system time, unrelated to Tehran reporting boundaries.</param>
+    /// <remarks>One context per conditional write; the clock is never substituted for a bot's reporting period.</remarks>
+    /// <example><code>var reports = new UsageReportDispatchStore(factory);</code></example>
+    public UsageReportDispatchStore(UserDbContextFactory contextFactory, TimeProvider clock = null)
     {
         _contextFactory = contextFactory;
+        _clock = clock ?? TimeProvider.System;
     }
 
     /// <summary>
@@ -35,44 +42,46 @@ public sealed class UsageReportDispatchStore
     /// <param name="periodStartUtc">Inclusive UTC reporting boundary.</param>
     /// <param name="periodEndUtc">Exclusive UTC reporting boundary.</param>
     /// <param name="cancellationToken">Token used for all users.db operations.</param>
-    /// <returns><c>true</c> when this caller owns the processing lease; otherwise <c>false</c>.</returns>
+    /// <returns>The UTC preparation lease deadline to present at the send barrier, or null when another owner or prior send wins.</returns>
     /// <remarks>
-    /// Failed generation or delivery attempts release their lease and can be reclaimed later with the same unique
-    /// report key. The unique key and atomic update prevent concurrent workers from sending the period together.
+    /// Failed preparation and explicit rejections can be reclaimed after their retry time. Before a Telegram call,
+    /// atomically replace the exact live preparation lease with a non-expiring send barrier. Only preparation
+    /// under the new protocol can expire safely. Legacy failures/leases are held for review by the migration.
     /// Existing reports that cannot be claimed are checked read-only and never queue for SQLite writer admission.
     /// </remarks>
-    /// <exception cref="ArgumentException">The report key is blank.</exception>
+    /// <exception cref="ArgumentException">The key is empty or outside the global weekly namespace.</exception>
     /// <exception cref="OperationCanceledException">The caller cancels the claim.</exception>
     /// <exception cref="Microsoft.Data.Sqlite.SqliteException">SQLite rejects the read or claim, including writer-admission timeout.</exception>
     /// <example>
     /// <code>
-    /// if (!await store.TryClaimAsync("weekly:20260718", startUtc, endUtc, cancellationToken))
+    /// if (await store.TryClaimAsync("weekly:20260718", startUtc, endUtc, cancellationToken) is not DateTime lease)
     ///     return;
     /// </code>
     /// </example>
-    public async Task<bool> TryClaimAsync(
+    public async Task<DateTime?> TryClaimAsync(
         string reportKey,
         DateTime periodStartUtc,
         DateTime periodEndUtc,
         CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(reportKey))
-            throw new ArgumentException("Usage report key is required.", nameof(reportKey));
+        if (string.IsNullOrWhiteSpace(reportKey) || !reportKey.StartsWith("weekly:", StringComparison.Ordinal))
+            throw new ArgumentException("A global weekly key is required.", nameof(reportKey));
 
-        var now = DateTime.UtcNow;
+        var now = _clock.GetUtcNow().UtcDateTime;
         await using var context = _contextFactory.CreateDbContext();
         var report = context.UsageReportDispatches.Where(x => x.ReportKey == reportKey);
         Expression<Func<UsageReportDispatch, bool>> canClaim = x =>
-            x.Status == UsageReportDispatchStatuses.Pending ||
-            x.Status == UsageReportDispatchStatuses.Failed ||
-            (x.Status == UsageReportDispatchStatuses.Processing &&
-             (x.LeaseUntilUtc == null || x.LeaseUntilUtc < now));
+            x.TelegramMessageId == null && x.SentAtUtc == null &&
+            (x.Status == UsageReportDispatchStatuses.Pending ||
+             (x.Status == UsageReportDispatchStatuses.Failed && (x.LeaseUntilUtc == null || x.LeaseUntilUtc <= now)) ||
+             (x.Status == UsageReportDispatchStatuses.Processing &&
+              (x.LeaseUntilUtc == null || x.LeaseUntilUtc < now)));
 
         // Even a zero-row UPDATE queues for a writer turn. Keep the common completed-report poll read-only.
         var eligible = await report.Select(canClaim).Select(value => (bool?)value)
             .SingleOrDefaultAsync(cancellationToken);
         if (eligible == false)
-            return false;
+            return null;
         if (eligible == null)
             await EnsureRowExistsAsync(reportKey, periodStartUtc, periodEndUtc, now, cancellationToken);
 
@@ -86,14 +95,34 @@ public sealed class UsageReportDispatchStore
                 .SetProperty(x => x.LastError, (string)null)
                 .SetProperty(x => x.UpdatedAtUtc, now),
                 cancellationToken);
-        return affected == 1;
+        return affected == 1 ? leaseUntil : null;
+    }
+
+    /// <summary>Consumes the exact global generation lease before sending a photo to the central channel.</summary>
+    /// <param name="key">Required global period key in users.db, not a tenant or customer identifier.</param>
+    /// <param name="lease">UTC lease deadline returned by the successful preparation claim for this key.</param>
+    /// <param name="token">Host cancellation, forwarded only to the conditional database write.</param>
+    /// <returns>True for the only caller authorized to send. A stale generation, expired lease or existing barrier returns false.</returns>
+    /// <remarks>The send barrier survives a crash. Only a proven rejection, never a timeout or lease expiry, permits another send.</remarks>
+    /// <example><code>if (!await store.TryStartGlobalSendAsync(key, lease, token)) return;</code></example>
+    public async Task<bool> TryStartGlobalSendAsync(string key, DateTime lease, CancellationToken token)
+    {
+        var now = _clock.GetUtcNow().UtcDateTime;
+        if (!key.StartsWith("weekly:", StringComparison.Ordinal) || lease <= now) return false;
+        await using var db = _contextFactory.CreateDbContext();
+        // The lease, not just the report key, fences slow renderers overtaken by the next worker.
+        return await db.UsageReportDispatches.Where(x => x.ReportKey == key &&
+                x.Status == UsageReportDispatchStatuses.Processing && x.LeaseUntilUtc == lease)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, UsageReportDispatchStatuses.SendStarted)
+                .SetProperty(x => x.LeaseUntilUtc, (DateTime?)null)
+                .SetProperty(x => x.UpdatedAtUtc, now), token) == 1;
     }
 
     /// <summary>Loads already-consumed tenant keys before expensive weekly log parsing and chart generation.</summary>
     /// <param name="reportKeys">Bounded unique keys for the current inventory and latest completed week.</param>
     /// <param name="cancellationToken">Host cancellation token for the users.db read.</param>
     /// <returns>Non-retryable keys; an empty set means all supplied targets remain eligible.</returns>
-    /// <remarks>Any state other than Pending or Failed is conservatively consumed; SendStarted has no expiry.
+    /// <remarks>Any state other than Pending or Failed is consumed; SendStarted has no expiry. Future retry deadlines are honored.
     /// Recent Failed rows with definite recipient-unavailable codes are temporarily excluded for six hours. Historical
     /// generic telegram_400 rejections remain consumed; this method never repairs or replays them.</remarks>
     /// <example><code>var consumed = await store.GetNonRetryableKeysAsync(keys, cancellationToken);</code></example>
@@ -102,12 +131,14 @@ public sealed class UsageReportDispatchStore
     {
         if (reportKeys.Count == 0)
             return new HashSet<string>(StringComparer.Ordinal);
-        var recipientCutoff = DateTime.UtcNow - TenantWeeklyDeliveryPolicy.RecipientRetryDelay;
+        var now = _clock.GetUtcNow().UtcDateTime;
+        var recipientCutoff = now - TenantWeeklyDeliveryPolicy.RecipientRetryDelay;
         var recipientCodes = TenantWeeklyDeliveryPolicy.RecipientFailureCodes.ToArray();
         await using var context = _contextFactory.CreateDbContext();
         var keys = await context.UsageReportDispatches.AsNoTracking()
             .Where(x => reportKeys.Contains(x.ReportKey) &&
                         ((x.Status != UsageReportDispatchStatuses.Pending && x.Status != UsageReportDispatchStatuses.Failed) ||
+                 (x.Status == UsageReportDispatchStatuses.Failed && x.LeaseUntilUtc > now) ||
                          (x.ReportKey.StartsWith("tenantweekly:") && x.Status == UsageReportDispatchStatuses.Failed &&
                           recipientCodes.Contains(x.LastError) && x.UpdatedAtUtc > recipientCutoff)))
             .Select(x => x.ReportKey).ToListAsync(cancellationToken);
@@ -132,7 +163,7 @@ public sealed class UsageReportDispatchStore
         if (string.IsNullOrEmpty(reportKey) || !reportKey.StartsWith("tenantweekly:", StringComparison.Ordinal) || reportKey.Length > 64 ||
             string.IsNullOrWhiteSpace(errorCode) || errorCode.Length > 100 || errorCode.Any(c => !(char.IsAsciiLetterOrDigit(c) || c == '_')))
             throw new ArgumentException("A tenant report key and sanitized failure code are required.");
-        var now = DateTime.UtcNow;
+        var now = _clock.GetUtcNow().UtcDateTime;
         await EnsureRowExistsAsync(reportKey, periodStartUtc, periodEndUtc, now, cancellationToken);
         await using var context = _contextFactory.CreateDbContext();
         // Never release another worker's crossed send barrier or turn an old terminal row into a retry.
@@ -149,7 +180,7 @@ public sealed class UsageReportDispatchStore
     /// <param name="cancellationToken">Token for the database operation, before any Telegram request.</param>
     /// <returns>True only for the caller that atomically changes Pending or Failed to SendStarted.</returns>
     /// <remarks>
-    /// Generate the chart and validate ownership first. SendStarted is deliberately never leased or reclaimed:
+    /// a crash after this barrier requires reconciliation, not a blind resend. Failed rows respect Telegram's retry deadline.
     /// a crash after this barrier requires reconciliation, not a blind resend. The global lease API is unchanged.
     /// </remarks>
     /// <exception cref="ArgumentException">The key is empty or exceeds the existing database limit.</exception>
@@ -157,15 +188,16 @@ public sealed class UsageReportDispatchStore
     public async Task<bool> TryStartTenantSendAsync(
         string reportKey, DateTime periodStartUtc, DateTime periodEndUtc, CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(reportKey) || reportKey.Length > 64)
-            throw new ArgumentException("A bounded usage report key is required.", nameof(reportKey));
-        var now = DateTime.UtcNow;
+        if (string.IsNullOrWhiteSpace(reportKey) || !reportKey.StartsWith("tenantweekly:", StringComparison.Ordinal) || reportKey.Length > 64)
+            throw new ArgumentException("A bounded tenant usage report key is required.", nameof(reportKey));
+        var now = _clock.GetUtcNow().UtcDateTime;
         await EnsureRowExistsAsync(reportKey, periodStartUtc, periodEndUtc, now, cancellationToken);
         await using var context = _contextFactory.CreateDbContext();
         // The unique insert plus this database CAS protects multiple hosted cycles and processes, without a lease.
         var affected = await context.UsageReportDispatches
             .Where(x => x.ReportKey == reportKey &&
-                        (x.Status == UsageReportDispatchStatuses.Pending || x.Status == UsageReportDispatchStatuses.Failed))
+                    (x.Status == UsageReportDispatchStatuses.Pending ||
+                     (x.Status == UsageReportDispatchStatuses.Failed && (x.LeaseUntilUtc == null || x.LeaseUntilUtc <= now))))
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(x => x.Status, UsageReportDispatchStatuses.SendStarted)
                 .SetProperty(x => x.AttemptCount, x => x.AttemptCount + 1)
@@ -175,30 +207,34 @@ public sealed class UsageReportDispatchStore
         return affected == 1;
     }
 
-    /// <summary>Records the outcome of a tenant send without releasing ambiguous requests for retry.</summary>
+    /// <summary>Records a global or tenant send outcome without releasing an ambiguous request for retry.</summary>
     /// <param name="reportKey">Exact key whose SendStarted transition this caller won.</param>
     /// <param name="status">Failed for definite no-send/429, Rejected for permanent rejection, or DeliveryUncertain.</param>
     /// <param name="errorCode">Sanitized diagnostic code or exception type, never raw API messages or credentials.</param>
     /// <param name="cancellationToken">Token for persistence; callers normally use an independent cleanup token.</param>
+    /// <param name="retryAfterSeconds">Optional Telegram flood-wait in seconds; an additional second prevents early retries.</param>
     /// <returns>A task completing after the outcome is durable, or no change if the send was already acknowledged.</returns>
-    /// <exception cref="ArgumentException">The requested state is not an allowed tenant failure outcome.</exception>
+    /// <exception cref="ArgumentException">The requested state is not an allowed report failure outcome.</exception>
     /// <remarks>Only SendStarted is updated. A failed persistence leaves that non-retryable boundary in place.</remarks>
-    /// <example><code>await store.MarkTenantSendOutcomeAsync(key, UsageReportDispatchStatuses.DeliveryUncertain, "telegram_500", token);</code></example>
-    public async Task MarkTenantSendOutcomeAsync(
-        string reportKey, string status, string errorCode, CancellationToken cancellationToken)
+    /// <example><code>await store.MarkSendOutcomeAsync(key, UsageReportDispatchStatuses.DeliveryUncertain, "telegram_500", token);</code></example>
+    public async Task MarkSendOutcomeAsync(
+        string reportKey, string status, string errorCode, CancellationToken cancellationToken, int? retryAfterSeconds = null)
     {
         if (status != UsageReportDispatchStatuses.Failed &&
             status != UsageReportDispatchStatuses.Rejected &&
             status != UsageReportDispatchStatuses.DeliveryUncertain)
-            throw new ArgumentException("Invalid tenant send outcome.", nameof(status));
-        var now = DateTime.UtcNow;
-        var safeError = string.IsNullOrWhiteSpace(errorCode) ? "tenant_delivery_failure" :
+            throw new ArgumentException("Invalid report send outcome.", nameof(status));
+        var now = _clock.GetUtcNow().UtcDateTime;
+        DateTime? next = status == UsageReportDispatchStatuses.Failed && retryAfterSeconds.HasValue
+            ? now.AddSeconds(Math.Max(0, retryAfterSeconds.Value) + 1L) : null;
+        var safeError = string.IsNullOrWhiteSpace(errorCode) ? "report_delivery_failure" :
             errorCode.Length <= 1800 ? errorCode : errorCode[..1800];
         await using var context = _contextFactory.CreateDbContext();
         await context.UsageReportDispatches.Where(x => x.ReportKey == reportKey &&
                 x.Status == UsageReportDispatchStatuses.SendStarted)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(x => x.Status, status)
+                .SetProperty(x => x.LeaseUntilUtc, next)
                 .SetProperty(x => x.LastError, safeError)
                 .SetProperty(x => x.UpdatedAtUtc, now), cancellationToken);
     }
@@ -209,13 +245,15 @@ public sealed class UsageReportDispatchStore
     /// <param name="reportKey">Stable report key previously claimed by the worker.</param>
     /// <param name="telegramMessageId">Positive Telegram message id returned for the logger channel or exact tenant owner.</param>
     /// <param name="cancellationToken">Token used for the users.db update.</param>
-    /// <returns>A task that completes after the sent state is durable.</returns>
+    /// <returns>A task completing after the send has been recorded or an already terminal row has been left intact.</returns>
+    /// <remarks>Only an outstanding send barrier accepts an acknowledgement. A slow writer cannot replace a final outcome.</remarks>
+    /// <example><code>await store.MarkSentAsync(key, messageId, token);</code></example>
     public async Task MarkSentAsync(string reportKey, int telegramMessageId, CancellationToken cancellationToken)
     {
-        var now = DateTime.UtcNow;
+        var now = _clock.GetUtcNow().UtcDateTime;
         await using var context = _contextFactory.CreateDbContext();
         await context.UsageReportDispatches
-            .Where(x => x.ReportKey == reportKey)
+            .Where(x => x.ReportKey == reportKey && x.Status == UsageReportDispatchStatuses.SendStarted)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(x => x.Status, UsageReportDispatchStatuses.Sent)
                 .SetProperty(x => x.TelegramMessageId, telegramMessageId)
@@ -230,12 +268,24 @@ public sealed class UsageReportDispatchStore
     /// Releases a report for a later retry after a definite generation or pre-delivery failure.
     /// </summary>
     /// <param name="reportKey">Stable report key previously claimed by the worker.</param>
-    /// <param name="error">Sanitized diagnostic text; it is truncated before persistence.</param>
-    /// <param name="cancellationToken">Token used for the users.db update.</param>
-    /// <returns>A task that completes after the retryable failure is durable.</returns>
-    public Task MarkFailedAsync(string reportKey, string error, CancellationToken cancellationToken)
+    /// <param name="lease">Exact UTC preparation lease from the failed generator; never a send barrier.</param>
+    /// <param name="error">Sanitized failure class, not an exception message, channel name or report content.</param>
+    /// <param name="cancellationToken">Cancellation token for the database update.</param>
+    /// <returns>Completes after releasing the matching preparation lease, or without changing a newer or terminal claim.</returns>
+    /// <remarks>Once the photo might be in transit, this path cannot authorize a resend.</remarks>
+    /// <example><code>await store.MarkFailedAsync(key, lease, "chart_generation", token);</code></example>
+    public async Task MarkFailedAsync(string reportKey, DateTime lease, string error, CancellationToken cancellationToken)
     {
-        return MarkFailureStateAsync(reportKey, UsageReportDispatchStatuses.Failed, error, cancellationToken);
+        var now = _clock.GetUtcNow().UtcDateTime;
+        var safeError = string.IsNullOrWhiteSpace(error) ? "report_generation_failed" :
+            error.Length <= 1800 ? error : error[..1800];
+        await using var context = _contextFactory.CreateDbContext();
+        await context.UsageReportDispatches
+            .Where(x => x.ReportKey == reportKey && x.Status == UsageReportDispatchStatuses.Processing && x.LeaseUntilUtc == lease)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, UsageReportDispatchStatuses.Failed)
+                .SetProperty(x => x.LeaseUntilUtc, (DateTime?)null)
+                .SetProperty(x => x.LastError, safeError)
+                .SetProperty(x => x.UpdatedAtUtc, now), cancellationToken);
     }
 
     /// <summary>
@@ -247,13 +297,13 @@ public sealed class UsageReportDispatchStore
     /// <param name="cancellationToken">Token used for this best-effort users.db update.</param>
     /// <returns>A task that completes after the duplicate-prevention state is persisted.</returns>
     /// <remarks>
-    /// The row is removed from the retryable state set because Telegram delivery is known to have succeeded. Retrying
+    /// Only a still outstanding send barrier is updated. A durable Sent result takes precedence over this fallback. Retrying
     /// the send after a database-only failure would duplicate the weekly report for its channel or exact owner.
     /// </remarks>
     /// <example>
     /// <code>
     /// await store.MarkDeliveryRecordedWithErrorAsync(
-    ///     "weekly:20260718", telegramMessageId, persistenceError.Message, CancellationToken.None);
+    ///     "weekly:20260718", telegramMessageId, persistenceError.GetType().Name, CancellationToken.None);
     /// </code>
     /// </example>
     public async Task MarkDeliveryRecordedWithErrorAsync(
@@ -262,13 +312,13 @@ public sealed class UsageReportDispatchStore
         string error,
         CancellationToken cancellationToken)
     {
-        var now = DateTime.UtcNow;
+        var now = _clock.GetUtcNow().UtcDateTime;
         var safeError = string.IsNullOrWhiteSpace(error)
             ? "Weekly usage report was delivered but sent-state persistence failed."
             : error.Length <= 1800 ? error : error[..1800];
         await using var context = _contextFactory.CreateDbContext();
         await context.UsageReportDispatches
-            .Where(x => x.ReportKey == reportKey)
+            .Where(x => x.ReportKey == reportKey && x.Status == UsageReportDispatchStatuses.SendStarted)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(x => x.Status, UsageReportDispatchStatuses.DeliveryRecordedWithError)
                 .SetProperty(x => x.TelegramMessageId, telegramMessageId)
@@ -325,35 +375,6 @@ public sealed class UsageReportDispatchStore
             }
         }
     }
-
-    /// <summary>
-    /// Persists a retryable or ambiguous failure state and releases the processing lease.
-    /// </summary>
-    /// <param name="reportKey">Stable report key.</param>
-    /// <param name="status">Failure status from <see cref="UsageReportDispatchStatuses"/>.</param>
-    /// <param name="error">Sanitized diagnostic text.</param>
-    /// <param name="cancellationToken">Token used for the users.db update.</param>
-    /// <returns>A task that completes after persistence.</returns>
-    private async Task MarkFailureStateAsync(
-        string reportKey,
-        string status,
-        string error,
-        CancellationToken cancellationToken)
-    {
-        var now = DateTime.UtcNow;
-        var safeError = string.IsNullOrWhiteSpace(error)
-            ? "Unknown usage report failure."
-            : error.Length <= 1800 ? error : error[..1800];
-        await using var context = _contextFactory.CreateDbContext();
-        await context.UsageReportDispatches
-            .Where(x => x.ReportKey == reportKey)
-            .ExecuteUpdateAsync(setters => setters
-                .SetProperty(x => x.Status, status)
-                .SetProperty(x => x.LeaseUntilUtc, (DateTime?)null)
-                .SetProperty(x => x.LastError, safeError)
-                .SetProperty(x => x.UpdatedAtUtc, now),
-                cancellationToken);
-    }
 }
 
 /// <summary>
@@ -407,37 +428,30 @@ public sealed class WeeklyUsageReportHostedService : BackgroundService
     /// </summary>
     /// <param name="stoppingToken">Host shutdown token.</param>
     /// <returns>A task representing the worker lifetime.</returns>
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-    {
-        while (!stoppingToken.IsCancellationRequested)
+    /// <remarks>A serial one-minute schedule retries scans only. A report past its send barrier is not automatically resent.</remarks>
+    protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
+        WorkerLoop.RunAsync(async ct =>
         {
-            try
-            {
-                var config = _configuration.Get<AppConfig>() ?? new AppConfig();
-                if (config.WeeklyUsageReportEnabled)
-                    await TrySendLatestDueReportAsync(config, stoppingToken);
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Weekly usage report worker iteration failed.");
-            }
-
-            await Task.Delay(TimeSpan.FromMinutes(1), stoppingToken);
-        }
-    }
+            var config = _configuration.Get<AppConfig>() ?? new AppConfig();
+            if (config.WeeklyUsageReportEnabled)
+                await TrySendLatestDueReportAsync(config, ct);
+            return TimeSpan.FromMinutes(1);
+        }, error =>
+        {
+            _logger.LogError("Weekly usage report worker iteration failed. ErrorType={ErrorType}", error.GetType().Name);
+            return TimeSpan.FromMinutes(1);
+        }, stoppingToken);
 
     /// <summary>
     /// Claims, builds, and sends the latest Saturday-to-Saturday report whose 00:01 due time has passed.
     /// </summary>
     /// <param name="config">Current application configuration snapshot.</param>
     /// <param name="cancellationToken">Host shutdown token.</param>
-    /// <returns>A task that completes after the report is skipped, sent, or recorded for retry.</returns>
-    /// <remarks>Only contention during the users.db claim is deferred to the next scheduled poll without delivery.
-    /// Generation, Telegram delivery and final persistence retain their existing outcome handling.</remarks>
+    /// <returns>Completes after an idle poll, a safe preparation failure, or one fenced send attempt.</returns>
+    /// <remarks>Busy admission defers without rendering. A preparation lease is consumed before Telegram. Explicit flood
+    /// waits retain their deadline; an unknown outcome, including host interruption, cannot revive a report.</remarks>
+    /// <exception cref="OperationCanceledException">The host requested shutdown.</exception>
+    /// <example><code>await TrySendLatestDueReportAsync(current, stoppingToken);</code></example>
     private async Task TrySendLatestDueReportAsync(AppConfig config, CancellationToken cancellationToken)
     {
         var nowIran = _analytics.GetIranNow();
@@ -447,14 +461,12 @@ public sealed class WeeklyUsageReportHostedService : BackgroundService
         var periodStartUtc = _analytics.ConvertIranTimeToUtc(periodStartIran);
         var periodEndUtc = _analytics.ConvertIranTimeToUtc(periodEndIran);
 
+        DateTime lease;
         try
         {
-            if (!await _dispatchStore.TryClaimAsync(
-                    reportKey,
-                    periodStartUtc,
-                    periodEndUtc,
-                    cancellationToken))
+            if (await _dispatchStore.TryClaimAsync(reportKey, periodStartUtc, periodEndUtc, cancellationToken) is not DateTime deadline)
                 return;
+            lease = deadline;
         }
         catch (Exception ex) when (SqliteOperation.IsBusy(ex) && !cancellationToken.IsCancellationRequested)
         {
@@ -463,6 +475,7 @@ public sealed class WeeklyUsageReportHostedService : BackgroundService
             return;
         }
 
+        var started = false;
         int? deliveredMessageId = null;
         try
         {
@@ -491,6 +504,9 @@ public sealed class WeeklyUsageReportHostedService : BackgroundService
 
             var botClient = _botClientProvider.GetClient(defaultBot.Id);
             await using var imageStream = new MemoryStream(png, writable: false);
+            if (!await _dispatchStore.TryStartGlobalSendAsync(reportKey, lease, cancellationToken))
+                return;
+            started = true;
             var sentMessage = await botClient.SendPhoto(
                 chatId: new ChatId(loggerChannel),
                 photo: InputFile.FromStream(imageStream, $"weekly-usage-{periodEndIran:yyyyMMdd}.png"),
@@ -528,17 +544,26 @@ public sealed class WeeklyUsageReportHostedService : BackgroundService
                 await TryMarkDeliveredReportForManualReconciliationAsync(
                     reportKey,
                     deliveredMessageId.Value,
-                    ex.Message);
+                    ex.GetType().Name);
                 _logger.LogError(
-                    ex,
-                    "Weekly usage report reached Telegram but final users.db state needs reconciliation. reportKey={ReportKey}, messageId={MessageId}",
+                    "Weekly usage report requires acknowledgement recovery. ErrorType={ErrorType}, reportKey={ReportKey}, messageId={MessageId}",
+                    ex.GetType().Name,
                     reportKey,
                     deliveredMessageId.Value);
             }
             else
             {
-                await _dispatchStore.MarkFailedAsync(reportKey, ex.Message, CancellationToken.None);
-                _logger.LogError(ex, "Weekly usage report generation or delivery failed. reportKey={ReportKey}", reportKey);
+                var code = ex.GetType().Name;
+                if (!started)
+                    await _dispatchStore.MarkFailedAsync(reportKey, lease, code, CancellationToken.None);
+                else if (ex is Telegram.Bot.Exceptions.ApiRequestException { ErrorCode: 429 } limited)
+                    await _dispatchStore.MarkSendOutcomeAsync(reportKey, UsageReportDispatchStatuses.Failed,
+                        "telegram_429", CancellationToken.None, limited.Parameters?.RetryAfter);
+                else
+                    await _dispatchStore.MarkSendOutcomeAsync(reportKey, UsageReportDispatchStatuses.DeliveryUncertain,
+                        code, CancellationToken.None);
+                _logger.LogError("Weekly usage report failed. reportKey={ReportKey}, started={Started}, ErrorType={ErrorType}",
+                    reportKey, started, code);
             }
         }
     }

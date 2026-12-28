@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Adminbot.Workers;
 using Adminbot.Services.Renewals;
 using System.Net;
 using Adminbot.Domain;
@@ -328,6 +329,14 @@ public sealed class TenantOrderNotificationWorker : BackgroundService
     private readonly ILogger<TenantOrderNotificationWorker> _logger;
     private readonly int _retentionDays;
 
+    /// <summary>Wires durable, tenant-scoped order notifications to per-attempt Telegram scopes.</summary>
+    /// <param name="contextFactory">Required users.db factory shared across stores, never a credentials writer.</param>
+    /// <param name="scopeFactory">Host scope factory used to resolve the authorized tenant sender per attempt.</param>
+    /// <param name="configuration">Host settings containing the retention period for completed payloads in days.</param>
+    /// <param name="logger">Required diagnostic sink for sanitized outcomes, never customer content.</param>
+    /// <remarks>No dispatch runs in the constructor. Delivery failure cannot change the payment or fulfillment status.</remarks>
+    /// <exception cref="ArgumentNullException">A required factory or logger was not supplied.</exception>
+    /// <example><code>var worker = new TenantOrderNotificationWorker(db, scopes, settings, logger);</code></example>
     public TenantOrderNotificationWorker(
         UserDbContextFactory contextFactory,
         IServiceScopeFactory scopeFactory,
@@ -339,6 +348,14 @@ public sealed class TenantOrderNotificationWorker : BackgroundService
             logger,
             (configuration.Get<AppConfig>() ?? new AppConfig()).TenantOrderNotificationRetentionDays) { }
 
+    /// <summary>Creates the same notification scanner with an explicit delivery port and compaction period.</summary>
+    /// <param name="contextFactory">Required factory for isolated users.db claim and completion contexts.</param>
+    /// <param name="sender">Required sender that respects the tenant identity on each claimed row.</param>
+    /// <param name="logger">Required diagnostic sink for safe error categories and counts.</param>
+    /// <param name="retentionDays">Age of delivered payloads in days, capped at 36500; non-positive disables compaction.</param>
+    /// <remarks>Construction does not start a scan, create an order, or retry a financial effect.</remarks>
+    /// <exception cref="ArgumentNullException">A required dependency is missing.</exception>
+    /// <example><code>using var worker = new TenantOrderNotificationWorker(db, sender, logger, 30);</code></example>
     internal TenantOrderNotificationWorker(
         UserDbContextFactory contextFactory,
         ITenantOrderNotificationSender sender,
@@ -350,29 +367,37 @@ public sealed class TenantOrderNotificationWorker : BackgroundService
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _retentionDays = retentionDays;
     }
+
+    /// <summary>Runs serial scans of tenant delivery receipts outside the payment and fulfillment handlers.</summary>
+    /// <param name="stoppingToken">Host stop signal passed through to each tenant-scoped claim and send.</param>
+    /// <returns>Completes after the last scan and shutdown, without attempting settlement or recreating orders.</returns>
+    /// <remarks>A scan failure delays the next scan by the normal interval. The store, not the scheduler, owns retry eligibility.</remarks>
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        while (!stoppingToken.IsCancellationRequested)
+        await WorkerLoop.RunAsync(async ct =>
         {
-            try { await ProcessOnceAsync(stoppingToken); }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
-            catch (Exception ex)
-            {
-                _logger.LogError("Tenant order notification scan failed. ErrorType={ErrorType}", ex.GetType().Name);
-            }
-
-            try { await Task.Delay(ScanInterval, stoppingToken); }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
-        }
+            await ProcessOnceAsync(ct);
+            return ScanInterval;
+        }, error =>
+        {
+            _logger.LogError("Tenant order notification scan failed. ErrorType={ErrorType}", error.GetType().Name);
+            return ScanInterval;
+        }, stoppingToken);
     }
 
+    /// <summary>Recovers expired claims, attempts one bounded batch and compacts already delivered rows.</summary>
+    /// <param name="cancellationToken">Optional scan cancellation signal; an interrupted send keeps its durable fence.</param>
+    /// <returns>Number of assigned rows, including unsuccessful and uncertain deliveries. Zero for an idle scan.</returns>
+    /// <remarks>Only untouched claims can be recycled. One bot's failed delivery never resubmits its order or stops the batch.</remarks>
+    /// <exception cref="OperationCanceledException">The host stops the scan or the active transport.</exception>
+    /// <example><code>var assigned = await worker.ProcessOnceAsync(token);</code></example>
     internal async Task<int> ProcessOnceAsync(CancellationToken cancellationToken = default)
     {
         await RecoverExpiredClaimsBeforeSendAsync(cancellationToken);
         await MarkExpiredClaimsUncertainAsync(cancellationToken);
         var rows = await ClaimDueBatchAsync(cancellationToken);
-        foreach (var row in rows)
-            await DeliverAsync(row, cancellationToken);
+        await WorkerLoop.VisitAsync(rows, DeliverAsync,
+            (_, error) => _logger.LogError("Tenant order delivery interrupted. ErrorType={ErrorType}", error.GetType().Name), cancellationToken);
         await CompactDeliveredAsync(cancellationToken);
         return rows.Count;
     }

@@ -3203,11 +3203,18 @@ public partial class TelegramBotService
                $"زمان: <code>{Html(entry.CreatedAtUtc.AddMinutes(210).ConvertToHijriShamsi())}</code>";
     }
 
+    /// <summary>Refreshes the original broadcast progress message without scheduling a second delivery.</summary>
+    /// <param name="callbackQuery">Telegram callback from the status message; neither callback data nor job id grants access.</param>
+    /// <param name="cancellationToken">Cancellation for the detached status read, Telegram edit and acknowledgement.</param>
+    /// <returns>Completes after an authorized edit or a private rejection.</returns>
+    /// <remarks>Only the requesting owner or a super-admin in the exact management bot and chat may refresh.
+    /// A reused internal bot id cannot redirect edits; the sender adapter also verifies numeric identity.</remarks>
     private async Task ProcessBroadcastStatusCallback(CallbackQuery callbackQuery, CancellationToken cancellationToken)
     {
         var jobId = callbackQuery.Data.Replace("broadcast_status_", "");
-        var job = _broadcastManager.GetJob(jobId);
-        if (job == null)
+        var job = await _broadcastManager.GetJobAsync(jobId, cancellationToken);
+        if (job == null || !string.Equals(job.StatusBotId, BotContextAccessor.CurrentBotId, StringComparison.OrdinalIgnoreCase) ||
+            callbackQuery.Message?.Chat.Id != job.AdminChatId || callbackQuery.Message.MessageId != job.StatusMessageId)
         {
             await SafeAnswerCallbackQueryAsync(
                 callbackQuery.Id,
@@ -3234,6 +3241,14 @@ public partial class TelegramBotService
             cancellationToken: cancellationToken);
     }
 
+    /// <summary>Creates a progress message and accepts one durable owned-bot audience for the administrator confirmation.</summary>
+    /// <param name="botClient">Current owned Telegram transport for management responses.</param>
+    /// <param name="message">Authenticated administrator confirmation; the chat and message id identify the submission.</param>
+    /// <param name="allUsers">Already filtered recipient chat ids from the authorized audience, possibly empty.</param>
+    /// <param name="template">Private text or forward source, not a recipient list.</param>
+    /// <param name="cancellationToken">Cancellation for management messages, independent of the accepted local submission.</param>
+    /// <returns>Completes after admission and UI feedback, not after delivery to customers.</returns>
+    /// <remarks>Redelivery of a confirmation resolves the existing cursor, even if another status message was created.</remarks>
     private async Task StartBroadcastJobAsync(
         ITelegramBotClient botClient,
         Message message,
@@ -3256,6 +3271,7 @@ public partial class TelegramBotService
                 message.Chat.Id,
                 statusMessage.MessageId,
                 message.From.Id,
+                message.MessageId,
                 CancellationToken.None);
 
             await _broadcastManager.RefreshStatusMessageAsync(job.Id, cancellationToken);

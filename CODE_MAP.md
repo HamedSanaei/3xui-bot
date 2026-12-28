@@ -100,6 +100,12 @@
   reverse row id and gross sale before fees. `RenewalDelivery` guards initial delivery and resends: external or
   unbound historical renewals get a receipt, not the private account card. Never mirror an external account
   into the paying profile. Profit origin always comes from the durable order, even outside a bot session.
+- Phase 14: `src/Adminbot.Workers` coordinates serial wake/cancel/drain, never Telegram, EF or money.
+  `Application/Background` dispatches durable campaigns via `Persistence/Background`. The
+  `AddBackgroundDelivery` migration stores jobs, private audience pages and daily expiry receipts.
+  Old global `weekly:` processing/failed attempts become `delivery_uncertain`: they predate the send fence.
+  Quiesce previous workers and drain volatile campaigns before upgrade. Never downgrade or replay
+  a campaign across a send fence. See `BackgroundDeliveryTests` and `ReminderDeliveryTests`.
 
 - Issues #9/#11 connection guide: `ConnectionGuideFlow` renders the shared Android/v2rayNG, iOS/V2Box and Windows/v2rayN
   chooser for owned and tenant home menus, legacy installation entries and new-purchase delivery. The guide opens a
@@ -619,7 +625,9 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
   preserving the buyer's panel `tguserid`; missing tenant ownership fails closed.
 - `Services/XuiV3LinkChangeOperationStore.cs`: per-operation users.db contexts, atomic confirmation, active-client uniqueness, leases, and bounded recovery state for link changes.
 - `Services/XuiV3LinkChangeRecoveryService.cs`: hosted worker that resumes the exact persisted email/UUID/subId after ambiguous XUI responses or process restarts.
-- `Services/BroadcastManager.cs`: queued broadcast engine with progress/status tracking and retry behavior.
+- `Services/BroadcastManager.cs`: a repeated confirmation keeps the original audience. Pin sender, tenant owner
+  and management identity. Expired send fences become uncertain, not pending; only proven deferrals may retry.
+  Payload and audience pages are cleared at completion. The final admin summary has a distinct send fence.
 - `Services/SalesAssistantService.cs`: central assistant bot for tenant sale notifications and manual receipt approval.
   Receipt captions/details include an HTML-safe Telegram name link, username, numeric id, mapped payment provider, and
   catalog-aware plan label with historical-key fallback; photo-delivery fallback messages never expose raw exceptions.
@@ -645,7 +653,10 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
   explicit Y scales, every weekly/monthly date, adaptive value labels, point markers, and current-versus-previous weekly comparison. It uses
   the embedded OFL-licensed `Assets/Fonts/NotoSans-Regular.ttf`; never fall back to `SKTypeface.Default`, because
   minimal Linux hosts can silently render every chart label blank.
-- `Services/WeeklyUsageReportHostedService.cs`: Saturday 00:01 Tehran report scheduler, catch-up behavior, users.db claim/lease idempotency, and direct central logger delivery through the default owned bot. Completed reports and live leases are checked read-only; eligible reports still require an atomic claim. SQLite contention before delivery defers the global report to the next poll.
+- `Services/WeeklyUsageReportHostedService.cs`: Saturday 00:01 Tehran, direct central logger through
+  the default owned bot; tenant reports keep their own Saturday 00:00 schedule and destinations.
+  Expired preparation can be reclaimed, not a crossed send boundary. Preserve the exact claim generation
+  on completion and persist flood waits. Contention before delivery defers the global report to the next poll.
 - `Services/PaymentSettlementNotificationWorker.cs` + `Domain/PaymentSettlementNotification.cs`: delivery-only owned-wallet
   success notification outbox. The first settlement credit and unique outbox row share one users.db save; a 15-second
   worker claims two-minute leases and performs bounded transient Telegram retries without any credentials.db, wallet,
@@ -1384,6 +1395,9 @@ provider-oriented external I/O (60 s per-attempt timeout x retry budget) and an 
   Volume eligibility persists a sanitized reason and per-expiry-source categories. A list/metadata expiry conflict is
   verified read-only by numeric client id plus normalized email; GET failure/mismatch is fail-closed with backoff, does
   not claim or advance 80/90/99, and no volume-reminder path may mutate an XUI account.
+  Daily receipts survive restart. Both scans exclude conflicting duplicate ids and verify the detail owner,
+  comment, origin bot and provisional status before claiming. Do not substitute the default bot for a missing shop.
+  Volume claims also compare the current stored owner, email and list bot in the conditional write.
 - Metered XUI pricing is centralized in `XuiV3PurchaseService.ResolvePurchase`: finite durations charge
   `trafficGb * rolePricePerGb + days * rolePricePerDay`, while zero-day lifetime durations charge
   `trafficGb * rolePricePerGb * lifetimePriceMultiplier` and round upward to whole toman. Missing daily prices,

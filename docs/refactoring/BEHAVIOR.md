@@ -108,6 +108,16 @@ The receipt and ledger rules differ from the direct gateway route even when the 
 - `XuiV3ClientUsageResolver` separates time expiry from quota exhaustion. Volume checks select only
   the highest new 80/90/99 threshold for the current client cycle. Keep daily time grouping separate.
   Identity-checked `UserComment` enrichment precedes delivery claims; do not expose raw panel metadata.
+  Exclude conflicting numeric ids before lookup. An incomplete detail fails only that client. The live
+  originating bot must exist and still own the route; an unknown shop is never the default bot.
+- Calendar keys survive restart. A changed recipient invalidates an outstanding volume candidate.
+  Work may resume before dispatch, not across an unacknowledged Telegram send. A proven 429 permits
+  Pre-migration global report failures and preparation leases lack this proof: hold those keys for
+  review, retaining original attempts and error evidence. No tenant or completed report is reclassified.
+  delay, not an additional financial operation. Notification retries are not settlement retries.
+- Re-delivering a broadcast confirmation must not replace its audience. Recheck the numeric bot id
+  and shop owner for each recipient. Never replay an expired send or final summary. Release the
+  private audience pages and message after completion; retain unresolved evidence.
 - `DatabaseCleanupService` prunes bounded terminal payloads/inbox and eligible endpoint history/alerts
   with retention and evidence checks. It is not a catch-all payment or operation history purge.
 - Keep `TelegramEndpointCoordinator` state, Cloud control ownership, identity checks and health evidence.

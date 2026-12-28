@@ -1,4 +1,5 @@
-using System.Collections.Concurrent;
+using Adminbot.Persistence.Background;
+using Adminbot.Workers;
 using System.Net;
 using System.Text;
 using Adminbot.Domain;
@@ -17,7 +18,7 @@ using Telegram.Bot.Types.ReplyMarkups;
 /// <remarks>
 /// This service remains responsible only for positive absolute expiry dates. Accounts whose finite traffic is already
 /// exhausted are excluded so the independent volume-reminder worker owns 80/90/99 percent consumption messaging.
-/// Existing scheduling, grouping, Persian text, callback buttons, and in-memory once-per-day deduplication are retained.
+/// Scheduling, grouping and renewal actions are unchanged. Daily owner/client send barriers survive restarts in users.db.
 /// </remarks>
 public class XuiV3AccountExpiryReminderService : IHostedService, IDisposable
 {
@@ -30,7 +31,8 @@ public class XuiV3AccountExpiryReminderService : IHostedService, IDisposable
     private readonly AppConfig _appConfig;
     private readonly TimeZoneInfo _iranTimeZone;
     private readonly CancellationTokenSource _shutdown = new();
-    private readonly ConcurrentDictionary<string, byte> _sentKeys = new(StringComparer.Ordinal);
+    /// <summary>Durable daily send barriers, scoped by the selected bot and verified Telegram owner.</summary>
+    private readonly DailyReminderJournal _journal;
     private Task _workerTask;
     private int _disposed;
 
@@ -41,14 +43,16 @@ public class XuiV3AccountExpiryReminderService : IHostedService, IDisposable
     /// <param name="botContextAccessor">Restores the correct bot identity during each reminder delivery.</param>
     /// <param name="credentialsDbContext">Factory-backed global profile store; every read is detached.</param>
     /// <param name="purchaseService">Shared catalog and account formatting service.</param>
-    /// <remarks>Construction performs no database or Telegram write. The tracked worker owns its shutdown lifetime.</remarks>
+    /// <param name="journal">Shared send journal in users.db; never retains customer comments or account links.</param>
+    /// <remarks>Construction performs no database or Telegram write. The worker owns each calendar wait and daily send attempt.</remarks>
     public XuiV3AccountExpiryReminderService(
         IConfiguration configuration,
         BotClientProvider botClientProvider,
         BotRegistry botRegistry,
         BotContextAccessor botContextAccessor,
         CredentialsStore credentialsDbContext,
-        XuiV3PurchaseService purchaseService)
+        XuiV3PurchaseService purchaseService,
+        DailyReminderJournal journal)
     {
         _configuration = configuration;
         _botClientProvider = botClientProvider;
@@ -56,6 +60,7 @@ public class XuiV3AccountExpiryReminderService : IHostedService, IDisposable
         _botContextAccessor = botContextAccessor;
         _credentialsDbContext = credentialsDbContext;
         _purchaseService = purchaseService;
+        _journal = journal;
         _appConfig = configuration.Get<AppConfig>() ?? new AppConfig();
         _iranTimeZone = ResolveIranTimeZone();
     }
@@ -89,28 +94,23 @@ public class XuiV3AccountExpiryReminderService : IHostedService, IDisposable
         }
     }
 
-    private async Task RunLoopAsync(CancellationToken cancellationToken)
-    {
-        while (!cancellationToken.IsCancellationRequested)
+    /// <summary>Waits for the configured Iran wall-clock hour and recomputes the next deadline after each serial scan.</summary>
+    /// <param name="cancellationToken">Host shutdown signal for the timer, read-only panel checks and delivery.</param>
+    /// <returns>Completes on shutdown; a failed scan waits fifteen minutes before recomputing the calendar.</returns>
+    /// <remarks>The initial delay prevents immediate daytime catch-up. The daily dispatch key remains authoritative across instances.</remarks>
+    private Task RunLoopAsync(CancellationToken cancellationToken) =>
+        WorkerLoop.RunAsync(async ct =>
         {
-            try
-            {
-                var delay = GetDelayUntilNextRun();
-                Console.WriteLine($"[XUIv3 ExpiryReminder] Next run in {delay:g}.");
-                await Task.Delay(delay, cancellationToken);
-                await RunReminderAsync(cancellationToken);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[XUIv3 ExpiryReminder] Unexpected error: {ex}");
-                await Task.Delay(TimeSpan.FromMinutes(15), cancellationToken);
-            }
-        }
-    }
+            var delay = GetDelayUntilNextRun();
+            Console.WriteLine($"[XUIv3 ExpiryReminder] Next run in {delay:g}.");
+            await Task.Delay(delay, ct);
+            await RunReminderAsync(ct);
+            return TimeSpan.Zero;
+        }, error =>
+        {
+            Console.WriteLine($"[XUIv3 ExpiryReminder] Unexpected error: {error.GetType().Name}");
+            return TimeSpan.FromMinutes(15);
+        }, cancellationToken);
 
     /// <summary>
     /// Performs one complete daily expiry scan and sends the existing grouped time reminders.
@@ -121,15 +121,17 @@ public class XuiV3AccountExpiryReminderService : IHostedService, IDisposable
     /// The complete list request remains the source of truth. Before evaluating days remaining, the shared usage
     /// resolver excludes a finite account that consumed its quota or whose traffic row was disabled at/above 99
     /// percent. For each due account, an identity-checked detail GET supplies only the customer-authored comment;
-    /// failure defers that account before daily deduplication. No volume threshold message is generated here.
-    /// </remarks>
-    private async Task RunReminderAsync(CancellationToken cancellationToken)
+    /// failure defers that account before daily deduplication. The verified origin and owner bind every group.
+    /// An interrupted Telegram request cannot run again for those accounts on the same Tehran date.</remarks>
+    /// <exception cref="OperationCanceledException">Shutdown interrupted panel reads or delivery.</exception>
+    /// <example><code>await reminders.RunReminderAsync(token);</code></example>
+    internal async Task RunReminderAsync(CancellationToken cancellationToken)
     {
         var serverInfo = BuildConfiguredPanelServerInfo();
         var clientsResponse = await ApiServicev3.GetClientsAsync(serverInfo, _configuration, cancellationToken);
         if (!clientsResponse.Success)
         {
-            Console.WriteLine($"[XUIv3 ExpiryReminder] Could not fetch clients. msg={clientsResponse.Msg}");
+            Console.WriteLine("[XUIv3 ExpiryReminder] Could not fetch clients.");
             return;
         }
 
@@ -137,12 +139,12 @@ public class XuiV3AccountExpiryReminderService : IHostedService, IDisposable
         var todayIran = nowIran.Date;
         var reminderDays = GetReminderDays().ToHashSet();
         var enabledServices = _purchaseService.GetEnabledServices();
-        var dueByUser = new Dictionary<string, List<ExpiryReminderItem>>(StringComparer.Ordinal);
+        var dueByUser = new Dictionary<(string BotId, long UserId), List<ExpiryReminderItem>>();
         var commentDeferred = 0;
 
-        foreach (var client in clientsResponse.Obj ?? new List<XuiV3Client>())
+        foreach (var client in XuiV3ReminderCommentResolver.UniqueClients(clientsResponse.Obj))
         {
-            if (client == null || client.Enable == false)
+            if (client.Enable == false)
                 continue;
 
             var usageSnapshot = XuiV3ClientUsageResolver.Resolve(client);
@@ -166,7 +168,7 @@ public class XuiV3AccountExpiryReminderService : IHostedService, IDisposable
                 continue;
 
             var expiryTime = GetExpiryTime(client);
-            if (expiryTime <= 0)
+            if (expiryTime <= 0 || expiryTime > DateTimeOffset.MaxValue.ToUnixTimeMilliseconds())
                 continue;
 
             var expiryUtc = DateTimeOffset.FromUnixTimeMilliseconds(expiryTime).UtcDateTime;
@@ -180,7 +182,8 @@ public class XuiV3AccountExpiryReminderService : IHostedService, IDisposable
                 _configuration,
                 client,
                 cancellationToken);
-            if (!commentResolution.Success)
+            if (!commentResolution.Success || commentResolution.Provisional ||
+                (commentResolution.OwnerId > 0 && commentResolution.OwnerId != ownerTelegramUserId))
             {
                 // The daily dedup key is intentionally untouched: a later same-day retry can still notify this
                 // account after the read-only detail endpoint becomes available.
@@ -190,19 +193,21 @@ public class XuiV3AccountExpiryReminderService : IHostedService, IDisposable
                 continue;
             }
 
+            // A list may omit the bot metadata. The matched detail is the authoritative route, never an arbitrary fallback.
+            var origin = !string.IsNullOrWhiteSpace(commentResolution.OriginBotId)
+                ? commentResolution.OriginBotId
+                : string.IsNullOrWhiteSpace(metadata?.CreatedByBotId) ? BotContextAccessor.DefaultBotId : metadata.CreatedByBotId;
             var item = new ExpiryReminderItem
             {
                 Email = client.Email ?? "",
                 ClientId = client.Id,
                 DaysLeft = daysLeft,
                 ExpiryIranDate = expiryIranDate,
-                BotId = string.IsNullOrWhiteSpace(metadata?.CreatedByBotId)
-                    ? BotContextAccessor.DefaultBotId
-                    : metadata.CreatedByBotId,
+                BotId = origin,
                 UserComment = commentResolution.UserComment
             };
 
-            var groupKey = BuildReminderGroupKey(item.BotId, ownerTelegramUserId);
+            var groupKey = (item.BotId, ownerTelegramUserId);
             if (!dueByUser.TryGetValue(groupKey, out var items))
             {
                 items = new List<ExpiryReminderItem>();
@@ -216,53 +221,41 @@ public class XuiV3AccountExpiryReminderService : IHostedService, IDisposable
         var skipped = 0;
         foreach (var group in dueByUser)
         {
-            var (botId, telegramUserId) = ParseReminderGroupKey(group.Key);
-            var credUser = await _credentialsDbContext.GetUserStatusWithId(telegramUserId);
-            if (credUser == null || credUser.IsBlocked)
-            {
-                skipped++;
-                continue;
-            }
-
-            var bot = _botRegistry.GetById(botId);
-            var botClient = _botClientProvider.GetClient(bot?.Id);
-            var chatId = credUser.ChatID > 0 ? credUser.ChatID : credUser.TelegramUserId;
-            if (chatId <= 0)
-            {
-                skipped++;
-                continue;
-            }
-
-            var freshItems = group.Value
-                .OrderBy(item => item.DaysLeft)
-                .ThenBy(item => item.Email, StringComparer.OrdinalIgnoreCase)
-                .Where(item => MarkNotSent(todayIran, botId, telegramUserId, item))
-                .ToList();
-
-            if (freshItems.Count == 0)
-                continue;
-
+            var (botId, telegramUserId) = group.Key;
             try
             {
-                using (_botContextAccessor.Push(new BotRuntimeContext { Config = bot, Client = botClient }))
+                var bot = _botRegistry.GetById(botId);
+                if (bot?.Enabled != true || !string.Equals(bot.Id, botId, StringComparison.OrdinalIgnoreCase) ||
+                    TelegramBotTokenIdentity.ExtractBotId(bot.Token) is not long identity)
                 {
-                    await botClient.SendMessage(
-                        chatId: chatId,
-                        text: BuildReminderMessage(freshItems),
-                        parseMode: ParseMode.Html,
-                        replyMarkup: BuildReminderKeyboard(freshItems),
-                        cancellationToken: cancellationToken);
+                    skipped++;
+                    continue;
                 }
-                sent++;
+                var owner = await _credentialsDbContext.GetUserStatusWithId(telegramUserId);
+                if (owner == null || owner.IsBlocked)
+                {
+                    skipped++;
+                    continue;
+                }
+
+                var client = _botClientProvider.GetClient(bot.Id, identity);
+                var chat = owner.ChatID > 0 ? owner.ChatID : telegramUserId;
+                using var scope = _botContextAccessor.Push(new BotRuntimeContext { Config = bot, Client = client });
+                foreach (var page in Pages(group.Value))
+                {
+                    var keys = await _journal.ClaimAsync(DateOnly.FromDateTime(todayIran), bot.Id, telegramUserId,
+                        page.Select(item => item.ClientId), cancellationToken);
+                    var fresh = page.Where(item => keys.Contains(item.ClientId)).ToList();
+                    if (fresh.Count == 0) continue;
+                    await SendPageAsync(client, chat, fresh, cancellationToken);
+                    sent++;
+                }
             }
-            catch (ApiRequestException ex) when (ex.ErrorCode == 403)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (Exception ex)
             {
-                Console.WriteLine($"[XUIv3 ExpiryReminder] User blocked bot. chatId={chatId}");
-                skipped++;
-            }
-            catch (ApiRequestException ex)
-            {
-                Console.WriteLine($"[XUIv3 ExpiryReminder] Telegram error. chatId={chatId}, code={ex.ErrorCode}, message={ex.Message}");
+                // A bad route or an ambiguous send must not terminate other bot/owner groups or expose the message.
+                Console.WriteLine($"[XUIv3 ExpiryReminder] Group deferred. errorType={ex.GetType().Name}");
                 skipped++;
             }
         }
@@ -318,10 +311,52 @@ public class XuiV3AccountExpiryReminderService : IHostedService, IDisposable
             .OrderByDescending(day => day);
     }
 
-    private bool MarkNotSent(DateTime todayIran, string botId, long telegramUserId, ExpiryReminderItem item)
+    /// <summary>Splits only oversized daily owner groups, retaining the original ordering and one renewal button per account.</summary>
+    /// <param name="items">All enriched accounts of one bot and owner, before daily deduplication.</param>
+    /// <returns>Nonempty pages with HTML headroom; empty for an empty source. Page content must remain private.</returns>
+    /// <remarks>Count normalized UTF-16 units conservatively before sending. Duplicate client rows cannot create duplicate buttons.</remarks>
+    /// <example><code>var messages = Pages(due).Select(BuildReminderMessage);</code></example>
+    private static IEnumerable<List<ExpiryReminderItem>> Pages(IEnumerable<ExpiryReminderItem> items)
     {
-        var key = $"{todayIran:yyyyMMdd}:{botId}:{telegramUserId}:{item.DaysLeft}:{item.Email}";
-        return _sentKeys.TryAdd(key, 0);
+        var page = new List<ExpiryReminderItem>();
+        foreach (var item in items.OrderBy(x => x.DaysLeft).ThenBy(x => x.Email, StringComparer.OrdinalIgnoreCase)
+                     .DistinctBy(x => x.ClientId))
+        {
+            page.Add(item);
+            if (page.Count == 1 || BuildReminderMessage(page).Length <= 3800) continue;
+            page.RemoveAt(page.Count - 1);
+            yield return page;
+            page = [item];
+        }
+        if (page.Count > 0) yield return page;
+    }
+
+    /// <summary>Sends an already fenced reminder page, retrying only a proven Telegram flood rejection.</summary>
+    /// <param name="bot">Telegram client pinned to the exact enabled bot and numeric identity.</param>
+    /// <param name="chat">Positive private chat of the verified owner, not an arbitrary callback destination.</param>
+    /// <param name="items">Nonempty bounded list of accounts freshly claimed for this bot, owner and date.</param>
+    /// <param name="token">Host cancellation signal for transport and flood waits.</param>
+    /// <returns>Completes after acknowledgement. Failure leaves the daily barrier consumed.</returns>
+    /// <remarks>Wait at most one minute per rejection. Long rate limits do not hold up unrelated bot groups.
+    /// Timeouts and server errors are never replayed.</remarks>
+    /// <exception cref="ApiRequestException">Telegram rejected delivery or exhausted the immediate retry budget.</exception>
+    /// <exception cref="OperationCanceledException">The host stopped during a send or bounded wait.</exception>
+    /// <example><code>await SendPageAsync(client, chatId, claimed, token);</code></example>
+    private static async Task SendPageAsync(ITelegramBotClient bot, long chat, List<ExpiryReminderItem> items, CancellationToken token)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await bot.SendMessage(chat, BuildReminderMessage(items), parseMode: ParseMode.Html,
+                    replyMarkup: BuildReminderKeyboard(items), cancellationToken: token);
+                return;
+            }
+            catch (ApiRequestException ex) when (attempt < 3 && ex.ErrorCode == 429 && ex.Parameters?.RetryAfter is >= 0 and < 60)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(ex.Parameters.RetryAfter.Value + 1), token);
+            }
+        }
     }
 
     private bool IsSuperAdmin(long telegramUserId)
@@ -361,19 +396,6 @@ public class XuiV3AccountExpiryReminderService : IHostedService, IDisposable
         return metadata?.TelegramUserId > 0 ? metadata.TelegramUserId : 0;
     }
 
-    private static string BuildReminderGroupKey(string botId, long telegramUserId)
-    {
-        return $"{(string.IsNullOrWhiteSpace(botId) ? BotContextAccessor.DefaultBotId : botId)}:{telegramUserId}";
-    }
-
-    private static (string BotId, long TelegramUserId) ParseReminderGroupKey(string key)
-    {
-        var parts = (key ?? "").Split(':', 2);
-        if (parts.Length == 2 && long.TryParse(parts[1], out var userId))
-            return (parts[0], userId);
-
-        return (BotContextAccessor.DefaultBotId, 0);
-    }
 
     private static XuiV3ClientMetadata TryReadMetadata(string comment)
     {

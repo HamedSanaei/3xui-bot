@@ -229,6 +229,7 @@ public class Program
     /// <param name="appConfig">Validated application options with resolved absolute database paths.</param>
     /// <param name="contentRootPath">Absolute host root for isolated settings readers and logging outbox paths.</param>
     /// <remarks>Singletons never capture scoped database contexts. Legacy coordinated handler graphs are scoped to one execution; state and wallet stores own shorter contexts.
+    /// Broadcast cursors and daily reminder receipts resolve a new users.db context per barrier, independent of Telegram I/O.
     /// Owner handlers share the bounded token-probe cache but retain isolated tenant selections.
     /// The immutable product catalog and notice handler are shared, but receipt claims use bot plus sender.
     /// Release readiness observes the existing scheduler and receiver generations; it never starts another poller.
@@ -439,6 +440,8 @@ public class Program
         services.AddSingleton<XuiV3LinkChangeOperationStore>();
         services.AddScoped<XuiV3BotFlowService>();
         services.AddScoped<XuiV3AdminFlowService>();
+        services.AddSingleton(sp => new Adminbot.Persistence.Background.DailyReminderJournal(
+            sp.GetRequiredService<UserDbContextFactory>().CreateDbContext));
         services.AddHostedService<XuiV3AccountExpiryReminderService>();
         services.AddHostedService<XuiV3VolumeExpirationReminderService>();
         services.AddHostedService<XuiV3LinkChangeRecoveryService>();
@@ -512,6 +515,8 @@ public class Program
             return new CredentialsDbContextFactory(options);
         });
         services.AddSingleton<CredentialsStore>();
+        services.AddSingleton<Adminbot.Application.Background.IBroadcastOutbox>(sp =>
+            new Adminbot.Persistence.Background.BroadcastOutbox(sp.GetRequiredService<UserDbContextFactory>().CreateDbContext));
         services.AddSingleton<BroadcastManager>();
         services.AddHostedService(sp => sp.GetRequiredService<BroadcastManager>());
         services.AddSingleton<PublicChannelPostManager>();

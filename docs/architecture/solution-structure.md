@@ -8,7 +8,8 @@
 [Domain](../../src/Adminbot.Domain/Adminbot.Domain.csproj), [Application](../../src/Adminbot.Application/Adminbot.Application.csproj),
 [Telegram](../../src/Adminbot.Telegram/Adminbot.Telegram.csproj),
 [Infrastructure](../../src/Adminbot.Infrastructure/Adminbot.Infrastructure.csproj),
-[Persistence](../../src/Adminbot.Persistence/Adminbot.Persistence.csproj)
+[Persistence](../../src/Adminbot.Persistence/Adminbot.Persistence.csproj),
+[Workers](../../src/Adminbot.Workers/Adminbot.Workers.csproj)
 and the non-publishable [xUnit suite](../../Adminbot.Tests/Adminbot.Tests.csproj). The suite explicitly
 compiles only top-level `*.cs` files. [Shared library defaults](../../src/Directory.Build.props) enable
 nullable analysis without changing the transitional executable. The root `Domain/` still contains
@@ -110,6 +111,14 @@ Phase 13 separates [renewal target and evidence](../../src/Adminbot.Domain/Renew
   the one-shot foreground sender. [Recovery policy and settlement](../../src/Adminbot.Application/Renewals)
   have no dependency on that sender. [Adapters](../../Services/Renewals) restore original terms and
   reconcile exact local/site receipts or the original paid tenant order. No replay for missing evidence.
+
+Phase 14: [WorkerLoop](../../src/Adminbot.Workers/WorkerLoop.cs) owns serial scheduling, per-target
+isolation and bounded draining. [WorkCycle](../../src/Adminbot.Application/Background/WorkCycle.cs)
+describes waits; the host owns actual transports and scopes. [BroadcastDispatch](../../src/Adminbot.Application/Background/BroadcastDispatch.cs)
+uses [durable cursors and calendar keys](../../src/Adminbot.Persistence/Background) and
+[progress rules](../../src/Adminbot.Domain/Background). Telegram can acknowledge a message just before a
+crash. An abandoned send fence is evidence of uncertainty, not permission to resend. Background scans
+have no authority to retry a charge, create a new account or change a paid order.
 
 For pricing, [the catalog adapter](../../Services/XuiV3PurchaseService.cs) resolves eligibility and
 two rates from one catalog. [Domain pricing](../../src/Adminbot.Domain/Pricing) handles unit arithmetic;

@@ -8,13 +8,13 @@ using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 
 namespace Adminbot.Migrations
 {
-    /// <summary>Current users.db model including owned purchase terms, item evidence and delivery claims.</summary>
+    /// <summary>Current users.db model including purchase evidence, daily barriers and durable broadcast progress.</summary>
     [DbContext(typeof(UserDbContext))]
     partial class UserDbContextModelSnapshot : ModelSnapshot
     {
         /// <summary>Describes current schema for future additive migration comparisons.</summary>
         /// <param name="modelBuilder">EF model builder; no data reads, approvals or financial effects occur.</param>
-        /// <remarks>Review/order/saga references are logical, without cascading audit deletion or historical backfill.</remarks>
+        /// <remarks>Only disposable broadcast pages cascade with their parent. Financial and operational audit links remain unchanged.</remarks>
         protected override void BuildModel(ModelBuilder modelBuilder)
         {
 #pragma warning disable 612, 618
@@ -239,6 +239,116 @@ namespace Adminbot.Migrations
                     b.HasIndex("WebhookReceivedAtUtc", "WebhookProcessedAtUtc");
 
                     b.ToTable("AtlasPayPaymentInfos", (string)null);
+                });
+
+            modelBuilder.Entity("Adminbot.Domain.Background.BroadcastJob", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("AdminChatId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("Blocked")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime?>("CompletedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Failed")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("IsForward")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("LastError")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("LastErrorCode")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("MarkdownFallbackSent")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime>("NotBeforeUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("OriginMessageId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("PositionRetries")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("Processed")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long>("RequestedByTelegramUserId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("RetryAttempts")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long>("Revision")
+                        .IsConcurrencyToken()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime?>("SendStartedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("SenderBotId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("SenderIdentity")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("Sent")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("SourceChat")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("SourceMessageId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("StatusBotId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("StatusIdentity")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("StatusMessageId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("SummaryUncertain")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("Text")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Total")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("Uncertain")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime>("UpdatedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CompletedAtUtc", "NotBeforeUtc");
+
+                    b.HasIndex("SenderIdentity", "CompletedAtUtc", "CreatedAtUtc");
+
+                    b.HasIndex("StatusIdentity", "AdminChatId", "OriginMessageId")
+                        .IsUnique();
+
+                    b.ToTable("BroadcastJobs", (string)null);
                 });
 
             modelBuilder.Entity("Adminbot.Domain.BotInstance", b =>
@@ -3935,6 +4045,42 @@ namespace Adminbot.Migrations
                 b.ToTable("TelegramEndpointHistory");
             });
 
+            modelBuilder.Entity("Adminbot.Persistence.Background.BroadcastPage", b =>
+                {
+                    b.Property<string>("JobId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Page")
+                        .HasColumnType("INTEGER");
+
+                    b.PrimitiveCollection<string>("Addresses")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("JobId", "Page");
+
+                    b.ToTable("BroadcastPages", (string)null);
+                });
+
+            modelBuilder.Entity("Adminbot.Persistence.Background.DailyReminderReceipt", b =>
+                {
+                    b.Property<int>("IranDay")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("BotId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("UserId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("ClientId")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("IranDay", "BotId", "UserId", "ClientId");
+
+                    b.ToTable("DailyReminderReceipts", (string)null);
+                });
+
             modelBuilder.Entity("Adminbot.Services.TelegramEndpoints.TelegramEndpointAlert", b =>
             {
                 b.Property<long>("Id").ValueGeneratedOnAdd().HasColumnType("INTEGER");
@@ -3976,6 +4122,15 @@ namespace Adminbot.Migrations
                         .WithMany("Items")
                         .HasForeignKey("OrderId")
                         .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Adminbot.Persistence.Background.BroadcastPage", b =>
+                {
+                    b.HasOne("Adminbot.Domain.Background.BroadcastJob", null)
+                        .WithMany()
+                        .HasForeignKey("JobId")
+                        .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });
 

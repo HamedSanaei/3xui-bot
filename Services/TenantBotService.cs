@@ -3773,7 +3773,8 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// Delivery itself is delegated to <see cref="BroadcastManager"/> so tenant owners get the same retry,
     /// refresh, live progress, and final summary behavior as super-admin broadcasts. The status message is
     /// edited by the owned bot that received the owner callback, while each recipient receives the message
-    /// from the tenant bot configured by the colleague.
+    /// from the tenant bot configured by the colleague. The original preview id prevents a repeated callback from
+    /// queuing the same audience under a second job after a host interruption.
     /// </remarks>
     /// <returns>A task completing after broadcast submission to the tracked sender and its owner response.</returns>
     private async Task SENDTENANTBROADCASTASYNC(
@@ -3809,6 +3810,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
             callbackQuery.Message.Chat.Id,
             callbackQuery.Message.MessageId,
             owner.TelegramUserId,
+            callbackQuery.Message.MessageId,
             cancellationToken,
             senderBotId: tenant.Id);
 

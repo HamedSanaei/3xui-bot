@@ -1,4 +1,5 @@
 using System.Globalization;
+using Adminbot.Workers;
 using System.Security.Cryptography;
 using System.Text;
 using Adminbot.Domain;
@@ -52,25 +53,25 @@ public sealed class TenantWeeklyUsageReportHostedService : BackgroundService
     /// <remarks>
     /// Computes the next scan deadline before generation, so a cycle crossing Saturday midnight immediately scans
     /// the newly completed week rather than adding another minute. The global 00:01 schedule/flag are unaffected.
-    /// </remarks>
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    /// An overrun yields before the next scan; a failed cycle uses the same calendar deadline.</remarks>
+    protected override Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        while (!stoppingToken.IsCancellationRequested)
+        return WorkerLoop.RunAsync(async ct =>
         {
             var nowIran = _analytics.GetIranNow();
-            var nextScanIran = nowIran + GetNextScanDelay(nowIran);
-            try { await ProcessOnceAsync(nowIran, stoppingToken); }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-            catch (Exception ex)
+            var due = nowIran + GetNextScanDelay(nowIran);
+            try { await ProcessOnceAsync(nowIran, ct); }
+            catch (Exception error) when (!ct.IsCancellationRequested)
             {
-                _logger.LogWarning("Tenant weekly cycle failed. failureType={FailureType}", ex.GetType().Name);
+                _logger.LogWarning("Tenant weekly cycle failed. failureType={FailureType}", error.GetType().Name);
             }
-            var delay = nextScanIran - _analytics.GetIranNow();
-            if (delay <= TimeSpan.Zero)
-                continue;
-            try { await Task.Delay(delay, stoppingToken); }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-        }
+            var remaining = due - _analytics.GetIranNow();
+            return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+        }, error =>
+        {
+            _logger.LogWarning("Tenant weekly cycle failed. failureType={FailureType}", error.GetType().Name);
+            return TimeSpan.FromMinutes(1);
+        }, stoppingToken);
     }
 
     /// <summary>Processes the latest completed week at a supplied Tehran wall clock, independently per storefront.</summary>
@@ -80,7 +81,7 @@ public sealed class TenantWeeklyUsageReportHostedService : BackgroundService
     /// <remarks>
     /// Queries consumed keys once before a single batched 14-day scan. Generates each chart and verifies ownership
     /// before the atomic send barrier. The scoped assistant repeats ownership validation before its one HTTP call.
-    /// Known 429/no-route outcomes and proven pre-dispatch endpoint fences may retry next cycle; permanent rejection
+    /// Known 429 outcomes wait through the Telegram deadline. No-route and proven pre-dispatch fences may retry next cycle; permanent rejection
     /// and ambiguous outcomes cannot. A fence resets the dispatch barrier only because no HTTP send occurred.
     /// One read-only private-chat probe per owner per cycle precedes chart generation. Definite missing/blocked recipients
     /// wait six hours using existing dispatch timestamps and local Debug diagnostics, not repeated photo requests or warnings.
@@ -194,7 +195,8 @@ public sealed class TenantWeeklyUsageReportHostedService : BackgroundService
                     var status = TenantWeeklyDeliveryPolicy.IsRecipientUnavailable(code) || ex is ApiRequestException { ErrorCode: 429 } ? UsageReportDispatchStatuses.Failed :
                         ex is ApiRequestException { ErrorCode: >= 400 and < 500 and not 408 } ? UsageReportDispatchStatuses.Rejected :
                         UsageReportDispatchStatuses.DeliveryUncertain;
-                    await RecordOutcomeAsync(target.Key, status, code);
+                    await RecordOutcomeAsync(target.Key, status, code,
+                        ex is ApiRequestException { ErrorCode: 429 } limited ? limited.Parameters?.RetryAfter : null);
                 }
                 else if (stage == "recipient_probe" && (code == TenantWeeklyDeliveryPolicy.RecipientIdentityMismatch ||
                          ex is ApiRequestException { ErrorCode: >= 400 and < 500 and not 408 and not 429 }))
@@ -247,10 +249,13 @@ public sealed class TenantWeeklyUsageReportHostedService : BackgroundService
     /// <param name="key">Exact bounded dispatch key whose barrier was crossed.</param>
     /// <param name="status">Retryable definite failure, permanent rejection or delivery uncertainty.</param>
     /// <param name="code">Sanitized diagnostic code or exception type.</param>
+    /// <param name="retryAfterSeconds">Telegram's optional rate-limit duration in seconds; persisted across restarts.</param>
     /// <returns>A task completing after best-effort persistence without stopping other tenants.</returns>
-    private async Task RecordOutcomeAsync(string key, string status, string code)
+    /// <remarks>Persistence failures leave the consumed barrier in place; only proven no-send outcomes may be retried.</remarks>
+    /// <example><code>await RecordOutcomeAsync(key, status, code, retryAfterSeconds);</code></example>
+    private async Task RecordOutcomeAsync(string key, string status, string code, int? retryAfterSeconds = null)
     {
-        try { await _dispatchStore.MarkTenantSendOutcomeAsync(key, status, code, CancellationToken.None); }
+        try { await _dispatchStore.MarkSendOutcomeAsync(key, status, code, CancellationToken.None, retryAfterSeconds); }
         catch (Exception ex)
         {
             _logger.LogWarning("Tenant weekly outcome persistence failed. reportKey={ReportKey}, failureType={FailureType}", key, ex.GetType().Name);
