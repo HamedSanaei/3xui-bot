@@ -1,3 +1,5 @@
+using Adminbot.Application.Renewals;
+using Adminbot.Services.Renewals;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Telegram.Bot;
@@ -365,6 +367,10 @@ public class Program
         services.AddSingleton<UsageReportDispatchStore>();
         services.AddSingleton<XuiV3VolumeReminderStateStore>();
         services.AddSingleton<XuiV3RenewalOperationStore>();
+        // Owned callbacks and isolated workers use the same durable receipt and ledger path.
+        services.AddScoped<IRenewalFunding, OwnedRenewalFunding>();
+        services.AddScoped<SettleOwnedRenewal>();
+        services.AddScoped<OwnedRenewalRecovery>();
         // One shared router to the existing owned/tenant exactly-once settlement implementation. Background recovery and
         // administrator manual-review confirmation both go through it, so an operator-confirmed renewal can never debit
         // through a second financial path. It is a singleton because it holds no state beyond the registry snapshot and
@@ -400,6 +406,7 @@ public class Program
         services.AddScoped<TenantOwnerNotificationTransportResolver>();
         services.AddScoped<TenantOrderNotificationDeliveryService>();
         services.AddScoped<TenantBotService>();
+        services.AddScoped<ITenantRenewalSettlement>(sp => sp.GetRequiredService<TenantBotService>());
         services.AddScoped<ITenantGatewayOrderFulfiller>(sp => sp.GetRequiredService<TenantBotService>());
         services.AddSingleton<TenantDiscountService>();
         services.AddSingleton<TenantCustomerWalletPolicy>();

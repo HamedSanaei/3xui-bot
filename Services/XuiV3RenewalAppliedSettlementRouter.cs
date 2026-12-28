@@ -3,6 +3,8 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Adminbot.Domain;
+using Adminbot.Domain.Renewals;
+using Adminbot.Services.Renewals;
 using Microsoft.Extensions.DependencyInjection;
 
 /// <summary>
@@ -67,8 +69,8 @@ public class XuiV3RenewalAppliedSettlementRouter
     /// <remarks>
     /// <para>
     /// A tenant operation keeps the order-level fulfillment gate and the order <c>IsFulfilled</c> check as its financial
-    /// idempotency boundary. An owned operation restores the originating bot context before the shared settlement
-    /// service writes ledger and log metadata, because the ledger reference and Telegram notification belong to that bot.
+    /// idempotency boundary. Owned recovery restores the bot context before the same receipt-based settlement
+    /// service writes the ledger. The notification belongs to the original payer and bot, never the panel owner.
     /// </para>
     /// <para>
     /// <c>false</c> is never a failure signal on its own. Both callers treat it as "still locked, try again later", and
@@ -90,14 +92,14 @@ public class XuiV3RenewalAppliedSettlementRouter
         XuiV3RenewalOperation operation,
         CancellationToken cancellationToken)
     {
-        if (operation == null || operation.Status != XuiV3RenewalOperationStatuses.Applied)
+        if (operation == null || !RenewalIdentity.CanSettle(operation))
             return false;
 
         await using var scope = _scopeFactory.CreateAsyncScope();
         if (!string.IsNullOrWhiteSpace(operation.TenantBotOrderId))
         {
             return await scope.ServiceProvider
-                .GetRequiredService<TenantBotService>()
+                .GetRequiredService<Adminbot.Application.Renewals.ITenantRenewalSettlement>()
                 .SettleRecoveredTenantRenewalAsync(operation, cancellationToken);
         }
 
@@ -110,8 +112,8 @@ public class XuiV3RenewalAppliedSettlementRouter
         using (_botContextAccessor.Push(new BotRuntimeContext { Config = bot, Client = botClient }))
         {
             return await scope.ServiceProvider
-                .GetRequiredService<XuiV3BotFlowService>()
-                .SettleRecoveredOwnedRenewalAsync(botClient, operation, cancellationToken);
+                .GetRequiredService<OwnedRenewalRecovery>()
+                .ExecuteAsync(botClient, operation, cancellationToken);
         }
     }
 }

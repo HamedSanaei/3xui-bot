@@ -245,7 +245,7 @@ public sealed partial class ConcurrencyTests
     /// Protects fix 3: the tenant renewal flow mirrors the purchase <c>fulfillmentCommitted</c> boundary. The XUI
     /// mutation and durable users.db commit (order fulfilled + ledger + notification intents) happen first; a later
     /// MarkSettledAsync failure must return Applied semantics, never revert the order, never repeat a mutation, and
-    /// the recovery worker must later settle the operation idempotently from its durable Applied state.
+    /// the recovery worker must later settle the operation idempotently from the matching, valid UUID and ledger.
     /// </remarks>
     [Fact]
     public async Task Renewal_post_commit_settlement_failure_keeps_fulfilled_order_exactly_once()
@@ -277,7 +277,7 @@ public sealed partial class ConcurrencyTests
             var tenant = new BotInstance { Id = "tenant-reset", Type = BotInstanceTypes.Tenant, Enabled = true };
             var payload = new XuiV3ClientPayload
             {
-                Email = "client@example.test", SubId = "sub-1", Uuid = "uuid-1",
+                Email = "client@example.test", SubId = "sub-1", Uuid = DelayUuid,
                 TotalGB = 10L * 1024 * 1024 * 1024, ExpiryTime = DateTimeOffset.UtcNow.AddDays(30).ToUnixTimeMilliseconds(),
                 Enable = true
             };
@@ -613,10 +613,12 @@ public sealed partial class ConcurrencyTests
     /// <summary>Builds an isolated renewal graph with synthetic Telegram delivery and identity probes.</summary>
     /// <param name="databases">Temporary SQLite fixture owning the user and credential databases.</param>
     /// <param name="renewalStore">Controlled production-derived operation store used to inject post-commit settlement failure.</param>
+    /// <param name="panelUrl">Optional loopback fake panel for recovery. No endpoint is contacted during construction.</param>
     /// <returns>A provider the caller must asynchronously dispose; no hosted receiver or live Telegram request starts.</returns>
     /// <remarks>The fake provider requires an explicit fake identity transport. Real financial stores and transactions remain unchanged so exactly-once settlement behavior is exercised.</remarks>
     /// <example><code>await using var provider = RenewalProvider(databases, failingStore);</code></example>
-    private static ServiceProvider RenewalProvider(Databases databases, XuiV3RenewalOperationStore renewalStore)
+    private static ServiceProvider RenewalProvider(Databases databases, XuiV3RenewalOperationStore renewalStore,
+        string? panelUrl = null)
     {
         var configuration = new ConfigurationBuilder()
             .AddJsonFile(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../Data/configuration.example.json")))
@@ -633,7 +635,8 @@ public sealed partial class ConcurrencyTests
                 ["salesAssistantBot:enabled"] = "true",
                 ["GozargahSiteSyncEnabled"] = "false",
                 ["GozargahSiteWalletPaymentsEnabled"] = "false",
-                ["XuiV3ApiBaseUrl"] = "http://127.0.0.1:1",
+                ["XuiV3ApiBaseUrl"] = panelUrl ?? "http://127.0.0.1:1",
+                ["xuiV3TransientRetryCount"] = "0",
                 ["XuiV3ApiToken"] = "test-only"
             }).Build();
         var appConfig = configuration.Get<AppConfig>()!;
@@ -652,6 +655,11 @@ public sealed partial class ConcurrencyTests
         return services.BuildServiceProvider();
     }
 
+    /// <summary>Stores a paid, unfulfilled tenant renewal for the settlement-only fixtures.</summary>
+    /// <param name="databases">Isolated stores without production identities or wallet references.</param>
+    /// <param name="publicOrderId">Synthetic public identifier shared with the matching renewal operation.</param>
+    /// <returns>Numeric local order key used by the fulfillment gate, not a provider invoice.</returns>
+    /// <remarks>No payment, provider or panel request is created by this fixture.</remarks>
     private static async Task<int> SeedRenewalOrderAsync(Databases databases, string publicOrderId)
     {
         await using var db = databases.Users.CreateDbContext();
@@ -672,7 +680,7 @@ public sealed partial class ConcurrencyTests
             OrderKind = TenantBotOrderKinds.Renew,
             ServiceKey = "tenant-service",
             TargetAccountEmail = "client@example.test",
-            TargetAccountUuid = "uuid-1",
+            TargetAccountUuid = DelayUuid,
             CreatedAtUtc = DateTime.UtcNow
         };
         db.TenantBotOrders.Add(order);
@@ -680,6 +688,12 @@ public sealed partial class ConcurrencyTests
         return order.Id;
     }
 
+    /// <summary>Simulates a fresh tenant renewal awaiting the settlement write after successful panel dispatch.</summary>
+    /// <param name="databases">Isolated users and credentials databases for this test.</param>
+    /// <param name="operationKey">Unique synthetic renewal key shared with the injected fault.</param>
+    /// <param name="publicOrderId">Public synthetic tenant order identifier, not its numeric primary key.</param>
+    /// <returns>Completion after saving an eligible operation; older rows must never be recovered automatically.</returns>
+    /// <remarks>No provider or real panel is contacted.</remarks>
     private static async Task SeedAppliedRenewalOperationAsync(Databases databases, string operationKey, string publicOrderId)
     {
         await using var db = databases.Users.CreateDbContext();
@@ -692,13 +706,14 @@ public sealed partial class ConcurrencyTests
             TenantBotOrderId = publicOrderId,
             TelegramUserId = 7468859738,
             TargetEmail = "client@example.test",
-            TargetUuid = "uuid-1",
+            TargetUuid = DelayUuid,
             ServiceKey = "tenant-service",
             AddedTrafficGb = 10,
             AddedTrafficBytes = 10L * 1024 * 1024 * 1024,
             AddedDurationDays = 30,
             PriceToman = 150_000,
             PaymentMethod = "tenant_order",
+            RecoveryEligible = true,
             Status = XuiV3RenewalOperationStatuses.Applied,
             SettlementStatus = XuiV3RenewalSettlementStatuses.Pending,
             AccountLockKey = "lock-" + operationKey,

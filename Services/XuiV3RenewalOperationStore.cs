@@ -4,6 +4,11 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Adminbot.Domain;
+using Adminbot.Application.Renewals;
+using Adminbot.Domain.Renewals;
+using Adminbot.Persistence.Renewals;
+using static Adminbot.Domain.Renewals.RenewalEvidence;
+using static Adminbot.Domain.Renewals.RenewalIdentity;
 using Adminbot.Domain.Logging;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
@@ -34,16 +39,10 @@ public class XuiV3RenewalOperationStore
     public static readonly TimeSpan RecoveryLease = TimeSpan.FromMinutes(2);
 
     /// <summary>Maximum automatic GET-only attempts before an inconclusive operation requires manual review.</summary>
-    public const int MaximumAutomaticReconcileAttempts = 12;
+    public const int MaximumAutomaticReconcileAttempts = RenewalRecoveryPolicy.MaximumAutomaticReconcileAttempts;
 
     /// <summary>Maximum age of an ambiguous operation before automatic recovery escalates it to manual review.</summary>
-    public static readonly TimeSpan MaximumAutomaticReconcileAge = TimeSpan.FromHours(24);
-
-    /// <summary>Minimum successful unchanged observations before a timed-out mutation can be declared not applied.</summary>
-    public const int MinimumPreMutationObservations = 3;
-
-    /// <summary>Conservative time over which an unchanged client must be observed before releasing its renewal lock.</summary>
-    public static readonly TimeSpan PreMutationCommitGrace = TimeSpan.FromMinutes(10);
+    public static readonly TimeSpan MaximumAutomaticReconcileAge = RenewalRecoveryPolicy.MaximumAutomaticReconcileAge;
 
     private readonly UserDbContextFactory _userDbContextFactory;
     private readonly ILogger<XuiV3RenewalOperationStore> _logger;
@@ -142,41 +141,6 @@ public class XuiV3RenewalOperationStore
     }
 
     /// <summary>
-    /// Detailed result of comparing one fresh panel client with the durable pre-mutation snapshot and absolute target.
-    /// </summary>
-    public sealed class RenewalComparisonResult
-    {
-        /// <summary>High-level state proven by the available read-only evidence.</summary>
-        public RecoveryOutcome Outcome { get; init; }
-
-        /// <summary>
-        /// Sanitized semicolon-separated field relations suitable for users.db and operational logs.
-        /// </summary>
-        public string Summary { get; init; }
-    }
-
-    /// <summary>
-    /// Minimal renewal-controlled panel state retained before mutation so a delayed timeout can be classified safely.
-    /// </summary>
-    private sealed class RenewalClientSnapshot
-    {
-        /// <summary>Quota in bytes before mutation.</summary>
-        public long TotalBytes { get; set; }
-
-        /// <summary>Expiry representation in panel milliseconds before mutation.</summary>
-        public long ExpiryTime { get; set; }
-
-        /// <summary>Client enabled state before mutation.</summary>
-        public bool Enable { get; set; }
-
-        /// <summary>Panel Telegram owner before mutation; compared only when renewal intentionally changes it.</summary>
-        public long TgId { get; set; }
-
-        /// <summary>Raw metadata before mutation; comparisons parse JSON semantically when possible.</summary>
-        public string Comment { get; set; }
-    }
-
-    /// <summary>
     /// Raised when another unresolved mutation or settlement already owns the account-level renewal lock.
     /// </summary>
     /// <remarks>
@@ -198,91 +162,6 @@ public class XuiV3RenewalOperationStore
     }
 
     /// <summary>
-    /// Normalizes an XUI account email for durable lock comparison.
-    /// </summary>
-    /// <param name="email">Panel client email; null and whitespace are allowed and normalize to an empty string.</param>
-    /// <returns>Trimmed lowercase invariant email, or an empty string when no usable email was supplied.</returns>
-    /// <remarks>The normalized value is database-only identity data and must not be written to callbacks or logs.</remarks>
-    /// <example><code>NormalizeEmail(" Demo@Example ") == "demo@example"</code></example>
-    public static string NormalizeEmail(string email) => (email ?? string.Empty).Trim().ToLowerInvariant();
-
-    /// <summary>
-    /// Normalizes a panel UUID for primary account-lock comparison.
-    /// </summary>
-    /// <param name="uuid">Raw UUID from the freshly loaded panel client; null or invalid values are allowed.</param>
-    /// <returns>Canonical lowercase UUID, or an empty string when the value is not a valid UUID.</returns>
-    /// <remarks>UUID is preferred over email because account email may be edited without rebuilding the client.</remarks>
-    /// <example><code>NormalizeUuid("550E8400-E29B-41D4-A716-446655440000")</code></example>
-    public static string NormalizeUuid(string uuid) =>
-        Guid.TryParse((uuid ?? string.Empty).Trim(), out var parsed)
-            ? parsed.ToString("D").ToLowerInvariant()
-            : string.Empty;
-
-    /// <summary>
-    /// Builds the nullable unique lock key held by an unresolved renewal operation.
-    /// </summary>
-    /// <param name="uuid">Raw or normalized panel UUID; preferred when valid.</param>
-    /// <param name="email">Raw or normalized client email used only when UUID is unavailable.</param>
-    /// <returns>A stable UUID/email-prefixed key, or null when neither identity is usable.</returns>
-    /// <remarks>The returned value is sensitive database identity data and must never be logged.</remarks>
-    /// <example><code>BuildAccountLockKey(client.Uuid, client.Email)</code></example>
-    public static string BuildAccountLockKey(string uuid, string email)
-    {
-        var normalizedUuid = NormalizeUuid(uuid);
-        if (!string.IsNullOrEmpty(normalizedUuid))
-            return "uuid:" + normalizedUuid;
-
-        var normalizedEmail = NormalizeEmail(email);
-        return string.IsNullOrEmpty(normalizedEmail) ? null : "email:" + normalizedEmail;
-    }
-
-    /// <summary>
-    /// Outcome of a detailed read-only comparison between a panel client, its pre-mutation snapshot, and target.
-    /// </summary>
-    public enum RecoveryOutcome
-    {
-        /// <summary>The panel provably holds the absolute target values; the operation may be marked applied.</summary>
-        Applied,
-
-        /// <summary>
-        /// Every controlled field still exactly matches the stored pre-mutation snapshot. Several observations across
-        /// the commit-grace window are required before the operation can be failed and unlocked.
-        /// </summary>
-        DefinitelyPreMutation,
-
-        /// <summary>
-        /// At least one controlled field shows the target mutation while another required field does not. Settlement
-        /// is forbidden and the account must stay locked for manual review.
-        /// </summary>
-        PartiallyApplied,
-
-        /// <summary>
-        /// Identity or controlled state differs from both the stored pre-mutation snapshot and complete target without
-        /// proving this mutation. The account remains locked for manual review.
-        /// </summary>
-        Drifted,
-
-        /// <summary>The panel or required comparison evidence was unavailable; the operation stays locked.</summary>
-        Unavailable
-    }
-
-    /// <summary>Durable action taken after persisting one background comparison result.</summary>
-    public enum ReconciliationDisposition
-    {
-        /// <summary>Another GET-only attempt was scheduled and the account remains locked.</summary>
-        RetryScheduled,
-
-        /// <summary>The operation moved to manual review and remains locked.</summary>
-        ManualReview,
-
-        /// <summary>Repeated unchanged observations proved NotApplied; settlement stayed untouched and lock cleared.</summary>
-        DefinitivelyFailed,
-
-        /// <summary>The recovery lease was lost or the row was no longer eligible; no transition occurred.</summary>
-        NoChange
-    }
-
-    /// <summary>
     /// Serializes the exact renewal-controlled pre-mutation state without retaining passwords, SubIds, inbound
     /// attachments, links, or other credentials.
     /// </summary>
@@ -301,14 +180,7 @@ public class XuiV3RenewalOperationStore
         if (client == null)
             throw new ArgumentNullException(nameof(client));
 
-        return JsonConvert.SerializeObject(new RenewalClientSnapshot
-        {
-            TotalBytes = ReadTotalBytes(client),
-            ExpiryTime = ReadExpiryTime(client),
-            Enable = client.Enable,
-            TgId = client.TgId,
-            Comment = client.Comment
-        }, Formatting.None);
+        return JsonConvert.SerializeObject(Observe(client), Formatting.None);
     }
 
     /// <summary>
@@ -321,9 +193,13 @@ public class XuiV3RenewalOperationStore
     /// must treat the returned row as a duplicate and branch on its status instead of mutating XUI again.
     /// </returns>
     /// <remarks>
-    /// The unique index on <see cref="XuiV3RenewalOperation.OperationKey"/> is the database-level duplicate guard:
-    /// concurrent duplicate confirmations race here and only one insert wins.
+    /// The SQLite writer transaction repeats the account-level check before inserting. It covers both
+    /// normalized identities and unresolved manual-review rows, even without a physical lock key.
     /// </remarks>
+    /// <exception cref="ArgumentException">The target cannot be identified or includes a malformed UUID.</exception>
+    /// <exception cref="AccountRenewalLockedException">An unresolved operation or conflicting actor owns the key.</exception>
+    /// <exception cref="DbUpdateException">An unrelated persistence failure prevented admission.</exception>
+    /// <example><code>var (row, first) = await store.CreateOrGetAsync(frozenDraft, token);</code></example>
     public async Task<(XuiV3RenewalOperation Operation, bool Created)> CreateOrGetAsync(
         RenewalOperationDraft draft,
         CancellationToken cancellationToken = default)
@@ -331,7 +207,8 @@ public class XuiV3RenewalOperationStore
         var normalizedUuid = NormalizeUuid(draft.TargetUuid);
         var normalizedEmail = NormalizeEmail(draft.TargetEmail);
         var accountLockKey = BuildAccountLockKey(normalizedUuid, normalizedEmail);
-        if (string.IsNullOrEmpty(accountLockKey))
+        if (string.IsNullOrEmpty(accountLockKey) ||
+            (!string.IsNullOrWhiteSpace(draft.TargetUuid) && string.IsNullOrEmpty(normalizedUuid)))
             throw new ArgumentException("A renewal operation requires a valid target UUID or email.", nameof(draft));
 
         var operationId = "renew-" + Guid.NewGuid().ToString("N");
@@ -378,31 +255,10 @@ public class XuiV3RenewalOperationStore
         };
 
         await using var context = _userDbContextFactory.CreateDbContext();
-        context.XuiV3RenewalOperations.Add(row);
-        try
-        {
-            await context.SaveChangesAsync(cancellationToken);
-            return (row, true);
-        }
-        catch (DbUpdateException)
-        {
-            // Either the same confirmation key or the same account lock won concurrently. Resolve both cases from
-            // users.db; never infer that a failed insert permits a panel mutation.
-            await using var recovery = _userDbContextFactory.CreateDbContext();
-            var existing = await recovery.XuiV3RenewalOperations
-                .AsNoTracking()
-                .FirstOrDefaultAsync(x => x.OperationKey == draft.OperationKey, cancellationToken);
-            if (existing != null)
-                return (existing, false);
-
-            var blocker = await FindBlockingOperationCoreAsync(
-                recovery,
-                normalizedUuid,
-                normalizedEmail,
-                excludedOperationKey: null,
-                cancellationToken);
-            throw new AccountRenewalLockedException(blocker?.OperationId ?? "unresolved");
-        }
+        var admission = await RenewalAdmission.ReserveAsync(context, row, cancellationToken);
+        if (admission.Operation == null)
+            throw new AccountRenewalLockedException(admission.BlockerId ?? "unresolved");
+        return (admission.Operation, admission.Created);
     }
 
     /// <summary>
@@ -427,48 +283,12 @@ public class XuiV3RenewalOperationStore
         CancellationToken cancellationToken = default)
     {
         await using var context = _userDbContextFactory.CreateDbContext();
-        return await FindBlockingOperationCoreAsync(
+        return await RenewalAdmission.FindBlockerAsync(
             context,
             NormalizeUuid(targetUuid),
             NormalizeEmail(targetEmail),
             excludedOperationKey,
             cancellationToken);
-    }
-
-    /// <summary>
-    /// Executes the account-level unresolved lookup on an existing users.db context.
-    /// </summary>
-    /// <param name="context">Independent users.db context owned by the caller.</param>
-    /// <param name="normalizedUuid">Canonical UUID or empty string.</param>
-    /// <param name="normalizedEmail">Canonical email or empty string.</param>
-    /// <param name="excludedOperationKey">Optional operation key excluded from the result.</param>
-    /// <param name="cancellationToken">Token that cancels the query.</param>
-    /// <returns>The oldest detached blocking row, or null.</returns>
-    /// <remarks>Called by both the preflight read and the unique-index collision path on independent contexts.</remarks>
-    private static Task<XuiV3RenewalOperation> FindBlockingOperationCoreAsync(
-        UserDbContext context,
-        string normalizedUuid,
-        string normalizedEmail,
-        string excludedOperationKey,
-        CancellationToken cancellationToken)
-    {
-        return context.XuiV3RenewalOperations
-            .AsNoTracking()
-            .Where(x => excludedOperationKey == null || x.OperationKey != excludedOperationKey)
-            .Where(x =>
-                x.Status == XuiV3RenewalOperationStatuses.Pending ||
-                x.Status == XuiV3RenewalOperationStatuses.Processing ||
-                x.Status == XuiV3RenewalOperationStatuses.Ambiguous ||
-                x.Status == XuiV3RenewalOperationStatuses.ManualReview ||
-                (x.Status == XuiV3RenewalOperationStatuses.Applied &&
-                 x.SettlementStatus != XuiV3RenewalSettlementStatuses.Settled))
-            .Where(x =>
-                (!string.IsNullOrEmpty(normalizedUuid) && x.NormalizedTargetUuid == normalizedUuid) ||
-                (!string.IsNullOrEmpty(normalizedEmail) &&
-                 (string.IsNullOrEmpty(normalizedUuid) || string.IsNullOrEmpty(x.NormalizedTargetUuid)) &&
-                 x.NormalizedTargetEmail == normalizedEmail))
-            .OrderBy(x => x.CreatedAtUtc)
-            .FirstOrDefaultAsync(cancellationToken);
     }
 
     /// <summary>
@@ -493,53 +313,14 @@ public class XuiV3RenewalOperationStore
     /// <param name="operation">Operation just created by this executor.</param>
     /// <param name="cancellationToken">Token that cancels the conditional update.</param>
     /// <returns>
-    /// <c>true</c> when this executor now holds the processing lease and may send the XUI mutation; otherwise
-    /// <c>false</c> because another executor already claimed the row.
+    /// <c>true</c> when this executor now holds an unexpired processing lease. A separate committed
+    /// mutation marker is still mandatory before contacting XUI. On loss the supplied row is left unchanged.
     /// </returns>
     /// <remarks>
-    /// A fresh row is only claimable while it is pending, so the creating executor wins unless a concurrent
-    /// duplicate took over an already-expired pending lease first.
+    /// A pending row without a mutation marker can be claimed once. An expired lease is never revived.
     /// </remarks>
+    /// <example><code>if (!await store.TryClaimFreshAsync(row, token)) return;</code></example>
     public async Task<bool> TryClaimFreshAsync(
-        XuiV3RenewalOperation operation,
-        CancellationToken cancellationToken = default)
-    {
-        var claimToken = Guid.NewGuid().ToString("N");
-        var leaseUntil = DateTime.UtcNow.Add(ClaimLease);
-        await using var context = _userDbContextFactory.CreateDbContext();
-        var updated = await context.XuiV3RenewalOperations
-            .Where(x => x.OperationKey == operation.OperationKey &&
-                        x.Status == XuiV3RenewalOperationStatuses.Pending)
-            .ExecuteUpdateAsync(
-                setters => setters
-                    .SetProperty(x => x.Status, XuiV3RenewalOperationStatuses.Processing)
-                    .SetProperty(x => x.InboxSequence, TelegramUpdateExecutionScope.CurrentSequence)
-                    .SetProperty(x => x.LeaseUntilUtc, leaseUntil)
-                    .SetProperty(x => x.ClaimToken, claimToken)
-                    .SetProperty(x => x.UpdatedAtUtc, DateTime.UtcNow),
-                cancellationToken);
-
-        operation.Status = XuiV3RenewalOperationStatuses.Processing;
-        operation.LeaseUntilUtc = leaseUntil;
-        operation.ClaimToken = claimToken;
-        operation.UpdatedAtUtc = DateTime.UtcNow;
-        return updated == 1;
-    }
-
-    /// <summary>
-    /// Claims an abandoned pending operation that has never started its panel mutation.
-    /// </summary>
-    /// <param name="operation">Pending operation whose mutation-start marker is still null.</param>
-    /// <param name="cancellationToken">Token that cancels the conditional update.</param>
-    /// <returns>
-    /// <c>true</c> when this executor now holds the processing lease; otherwise <c>false</c> because another
-    /// executor already claimed it or the mutation-start marker proves the POST may have begun.
-    /// </returns>
-    /// <remarks>
-    /// Processing operations are deliberately excluded even after lease expiry: the previous POST outcome may be
-    /// delayed, so replaying it would risk a duplicate renewal. Such rows are recovered by GET only.
-    /// </remarks>
-    public async Task<bool> TryClaimStaleAsync(
         XuiV3RenewalOperation operation,
         CancellationToken cancellationToken = default)
     {
@@ -549,22 +330,24 @@ public class XuiV3RenewalOperationStore
         await using var context = _userDbContextFactory.CreateDbContext();
         var updated = await context.XuiV3RenewalOperations
             .Where(x => x.OperationKey == operation.OperationKey &&
-                        x.Status == XuiV3RenewalOperationStatuses.Pending &&
-                        x.MutationStartedAtUtc == null &&
-                        x.LeaseUntilUtc < now)
+                        x.RecoveryEligible && x.LeaseUntilUtc > now && x.MutationStartedAtUtc == null &&
+                        x.Status == XuiV3RenewalOperationStatuses.Pending)
             .ExecuteUpdateAsync(
                 setters => setters
                     .SetProperty(x => x.Status, XuiV3RenewalOperationStatuses.Processing)
+                    .SetProperty(x => x.InboxSequence, TelegramUpdateExecutionScope.CurrentSequence)
                     .SetProperty(x => x.LeaseUntilUtc, leaseUntil)
                     .SetProperty(x => x.ClaimToken, claimToken)
                     .SetProperty(x => x.UpdatedAtUtc, now),
                 cancellationToken);
 
+        if (updated != 1)
+            return false;
         operation.Status = XuiV3RenewalOperationStatuses.Processing;
         operation.LeaseUntilUtc = leaseUntil;
         operation.ClaimToken = claimToken;
         operation.UpdatedAtUtc = now;
-        return updated == 1;
+        return true;
     }
 
     /// <summary>
@@ -577,7 +360,7 @@ public class XuiV3RenewalOperationStore
     /// <c>POST /UpdateClient</c>; <c>false</c> means no mutation may be sent.
     /// </returns>
     /// <remarks>
-    /// The marker is written before network I/O. A crash after this write is treated as ambiguous even if the request
+    /// Only an eligible, unexpired lease can write the marker before I/O. A later crash is ambiguous even if the request
     /// may not have left the process; safety prefers a locked manual review over a possible duplicate mutation.
     /// </remarks>
     /// <example><code>if (await store.MarkMutationStartedAsync(operation, token)) await SendOnceAsync();</code></example>
@@ -589,6 +372,7 @@ public class XuiV3RenewalOperationStore
         await using var context = _userDbContextFactory.CreateDbContext();
         var updated = await context.XuiV3RenewalOperations
             .Where(x => x.OperationKey == operation.OperationKey &&
+                        x.RecoveryEligible && x.LeaseUntilUtc > now && x.ClaimToken != null &&
                         x.Status == XuiV3RenewalOperationStatuses.Processing &&
                         x.ClaimToken == operation.ClaimToken &&
                         x.MutationStartedAtUtc == null)
@@ -614,14 +398,14 @@ public class XuiV3RenewalOperationStore
     /// <param name="operation">Operation whose claim token this executor holds.</param>
     /// <param name="cancellationToken">Token that cancels the conditional update.</param>
     /// <returns>
-    /// <c>true</c> when this executor performed the pending/processing to applied transition and is therefore the
-    /// only executor allowed to run settlement and success logging; <c>false</c> when another executor already
-    /// applied the operation.
+    /// True if the original executor recorded acceptance of its single dispatch. Settlement has a separate claim;
+    /// losing this transition never permits another POST.
     /// </returns>
     /// <remarks>
-    /// The transition is guarded by the claim token and the pending/processing status, so at most one executor in
-    /// the whole process (and across restarts) observes <c>true</c>.
+    /// Requires a committed start marker and no competing recovery executor. Reserve a fresh foreground window
+    /// for verified counter repair before a restarted worker can take over financial settlement.
     /// </remarks>
+    /// <example><code>if (!await store.MarkAppliedAsync(operation, token)) return;</code></example>
     public async Task<bool> MarkAppliedAsync(
         XuiV3RenewalOperation operation,
         CancellationToken cancellationToken = default)
@@ -630,18 +414,20 @@ public class XuiV3RenewalOperationStore
         await using var context = _userDbContextFactory.CreateDbContext();
         var updated = await context.XuiV3RenewalOperations
             .Where(x => x.OperationKey == operation.OperationKey &&
-                        x.ClaimToken == operation.ClaimToken &&
-                        (x.Status == XuiV3RenewalOperationStatuses.Pending ||
-                         x.Status == XuiV3RenewalOperationStatuses.Processing))
+                        x.ClaimToken != null && x.ClaimToken == operation.ClaimToken &&
+                        x.RecoveryEligible && x.RecoveryClaimToken == null && x.MutationStartedAtUtc != null &&
+                        x.Status == XuiV3RenewalOperationStatuses.Processing)
             .ExecuteUpdateAsync(
                 setters => setters
                     .SetProperty(x => x.Status, XuiV3RenewalOperationStatuses.Applied)
+                .SetProperty(x => x.NextReconcileAtUtc, now.Add(SettlementClaimLease))
                     .SetProperty(x => x.UpdatedAtUtc, now),
                 cancellationToken);
 
         if (updated == 1)
         {
             operation.Status = XuiV3RenewalOperationStatuses.Applied;
+            operation.NextReconcileAtUtc = now.Add(SettlementClaimLease);
             operation.UpdatedAtUtc = now;
             return true;
         }
@@ -656,13 +442,15 @@ public class XuiV3RenewalOperationStore
     /// <param name="comparison">Applied comparison whose sanitized field summary is persisted with the transition.</param>
     /// <param name="cancellationToken">Token that cancels the conditional update.</param>
     /// <returns>
-    /// <c>true</c> when this executor performed the ambiguous to applied transition and is therefore the only
-    /// executor allowed to run settlement and success logging; <c>false</c> when another reconciler already applied it.
+    /// True for the winning eligible comparison; false on claim loss or a concurrent state change.
+    /// Settlement still needs independent authorization.
     /// </returns>
     /// <remarks>
     /// The conditional update accepts ambiguous rows and stale processing rows claimed by background recovery. Callers
     /// must have just performed a read-only read-back proving the absolute target; this method never sends a mutation.
     /// </remarks>
+    /// <exception cref="ArgumentException">The observation did not prove the absolute target.</exception>
+    /// <example><code>await store.ResolveAmbiguousToAppliedAsync(claimed, proof, token);</code></example>
     public async Task<bool> ResolveAmbiguousToAppliedAsync(
         XuiV3RenewalOperation operation,
         RenewalComparisonResult comparison,
@@ -675,6 +463,9 @@ public class XuiV3RenewalOperationStore
         await using var context = _userDbContextFactory.CreateDbContext();
         var updated = await context.XuiV3RenewalOperations
             .Where(x => x.OperationKey == operation.OperationKey &&
+                        x.RecoveryEligible && x.MutationStartedAtUtc != null &&
+                        x.RecoveryClaimToken == operation.RecoveryClaimToken &&
+                        (x.RecoveryLeaseUntilUtc == null || x.RecoveryLeaseUntilUtc > now) &&
                         (x.Status == XuiV3RenewalOperationStatuses.Ambiguous ||
                          x.Status == XuiV3RenewalOperationStatuses.Processing))
             .ExecuteUpdateAsync(
@@ -707,7 +498,7 @@ public class XuiV3RenewalOperationStore
     /// Failed operations are terminal: no settlement occurred and the mutation is never replayed. The user must
     /// start a fresh renewal flow for a new attempt.
     /// A caller may also release its fresh claim when global renewal admission closes before MutationStartedAtUtc.
-    /// This transition is forbidden for uncertain, accepted or applied mutations; their existing recovery must settle.
+    /// The conditional write cannot release an applied, ambiguous or recovered mutation, even with an old claim token.
     /// </remarks>
     /// <exception cref="OperationCanceledException">The database update is cancelled.</exception>
     /// <example><code>await store.MarkFailedAsync(operation, "Closed before mutation.", token);</code></example>
@@ -719,7 +510,8 @@ public class XuiV3RenewalOperationStore
         await using var context = _userDbContextFactory.CreateDbContext();
         await context.XuiV3RenewalOperations
             .Where(x => x.OperationKey == operation.OperationKey &&
-                        x.ClaimToken == operation.ClaimToken)
+                        x.RecoveryEligible && x.ClaimToken != null && x.RecoveryClaimToken == null &&
+                        x.Status == XuiV3RenewalOperationStatuses.Processing && x.ClaimToken == operation.ClaimToken)
             .ExecuteUpdateAsync(
                 setters => setters
                     .SetProperty(x => x.Status, XuiV3RenewalOperationStatuses.Failed)
@@ -736,12 +528,11 @@ public class XuiV3RenewalOperationStore
     /// </summary>
     /// <param name="operation">Operation whose mutation outcome is unknown.</param>
     /// <param name="error">Sanitized error text without panel secrets.</param>
-    /// <param name="cancellationToken">Token that cancels the update.</param>
-    /// <returns>A task that completes after the ambiguous status is persisted.</returns>
-    /// <remarks>
-    /// Ambiguous operations are never mutated again. A later confirmation performs a read-only read-back and either
-    /// resolves the operation to applied or leaves it ambiguous for operator reconciliation.
-    /// </remarks>
+    /// <param name="cancellationToken">Cancellation of users.db persistence; the start marker remains recoverable.</param>
+    /// <param name="comparison">Optional sanitized result of the first GET; partial or drifted proof requires review.</param>
+    /// <returns>Completion of the conditional transition; lost or historical claims cannot overwrite new evidence.</returns>
+    /// <remarks>Never replay. A partial effect must not subsequently age into a false unchanged release.</remarks>
+    /// <example><code>await store.MarkAmbiguousAsync(operation, "response missing", token, comparison);</code></example>
     public async Task MarkAmbiguousAsync(
         XuiV3RenewalOperation operation,
         string error,
@@ -749,15 +540,18 @@ public class XuiV3RenewalOperationStore
         RenewalComparisonResult comparison = null)
     {
         var now = DateTime.UtcNow;
+        var review = comparison?.Outcome is RecoveryOutcome.PartiallyApplied or RecoveryOutcome.Drifted;
         await using var context = _userDbContextFactory.CreateDbContext();
-        await context.XuiV3RenewalOperations
+        var updated = await context.XuiV3RenewalOperations
             .Where(x => x.OperationKey == operation.OperationKey &&
-                        x.Status == XuiV3RenewalOperationStatuses.Processing &&
+                        x.RecoveryEligible && x.ClaimToken != null && x.RecoveryClaimToken == null &&
+                        x.MutationStartedAtUtc != null && x.Status == XuiV3RenewalOperationStatuses.Processing &&
                         x.ClaimToken == operation.ClaimToken)
             .ExecuteUpdateAsync(
                 setters => setters
-                    .SetProperty(x => x.Status, XuiV3RenewalOperationStatuses.Ambiguous)
-                    .SetProperty(x => x.NextReconcileAtUtc, now.AddSeconds(15))
+                    .SetProperty(x => x.Status, review ? XuiV3RenewalOperationStatuses.ManualReview : XuiV3RenewalOperationStatuses.Ambiguous)
+                    .SetProperty(x => x.ManualReviewAtUtc, review ? now : (DateTime?)null)
+                    .SetProperty(x => x.NextReconcileAtUtc, review ? (DateTime?)null : now.AddSeconds(15))
                     .SetProperty(x => x.RecoveryLeaseUntilUtc, (DateTime?)null)
                     .SetProperty(x => x.RecoveryClaimToken, (string)null)
                     .SetProperty(x => x.LastComparisonOutcome, comparison == null ? null : comparison.Outcome.ToString())
@@ -765,6 +559,8 @@ public class XuiV3RenewalOperationStore
                     .SetProperty(x => x.LastError, Truncate(error))
                     .SetProperty(x => x.UpdatedAtUtc, now),
                 cancellationToken);
+        if (updated == 1)
+            operation.Status = review ? XuiV3RenewalOperationStatuses.ManualReview : XuiV3RenewalOperationStatuses.Ambiguous;
     }
 
     /// <summary>
@@ -794,7 +590,8 @@ public class XuiV3RenewalOperationStore
     {
         try
         {
-            var response = await ApiServicev3.GetClientAsync(serverInfo, configuration, operation.TargetEmail, cancellationToken);
+            var response = await ApiServicev3.GetClientAsync(serverInfo, configuration, operation.TargetEmail,
+                cancellationToken, suppressIdentifierBearingRetryLogs: true);
             var directReturnedClient = response.Success && response.Obj != null;
             var directIdentityMatched = directReturnedClient && ResponseIdentityMatches(response.Obj, operation);
             var client = directIdentityMatched
@@ -852,12 +649,15 @@ public class XuiV3RenewalOperationStore
                 comparison.Summary);
             return (comparison, client);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogWarning(
-                ex,
-                "Renewal operation read-back failed; keeping the operation ambiguous. operationId={OperationId}",
-                operation.OperationId);
+                "Renewal read-back unavailable. operationId={OperationId}, errorType={ErrorType}",
+                operation.OperationId, ex.GetType().Name);
             return (Unavailable("identity=unavailable;read=transport-failure"), null);
         }
     }
@@ -876,7 +676,7 @@ public class XuiV3RenewalOperationStore
     /// Telegram owner is mandatory only when the target intentionally changes it. LimitIp, password, SubId, protocol
     /// extras, traffic-row enable, and inbound membership are preserved rather than changed by renewal and therefore
     /// cannot reject an otherwise complete target. JSON metadata is compared semantically so object property order and
-    /// whitespace do not create false mismatches.
+    /// whitespace do not create false mismatches. Reject ambiguous keys, coerced scalars or a conflicting baseline.
     /// </remarks>
     /// <example><code>var result = CompareRenewalState(freshClient, operation);</code></example>
     public static RenewalComparisonResult CompareRenewalState(
@@ -886,173 +686,98 @@ public class XuiV3RenewalOperationStore
         if (client == null || operation == null || !operation.RecoveryEligible)
             return Unavailable("identity=unavailable;evidence=missing");
 
-        var operationUuid = NormalizeUuid(operation.TargetUuid);
-        var identityMatches = !string.IsNullOrEmpty(operationUuid)
-            ? string.Equals(NormalizeUuid(client.Uuid), operationUuid, StringComparison.Ordinal)
-            : string.Equals(NormalizeEmail(client.Email), NormalizeEmail(operation.TargetEmail), StringComparison.Ordinal);
-        if (!identityMatches)
+        if (!ResponseIdentityMatches(client, operation))
             return Result(RecoveryOutcome.Drifted, "identity=drifted;quota=unchecked;expiry=unchecked;enable=unchecked;metadata=unchecked;owner=unchecked");
 
-        XuiV3ClientPayload targetPayload;
-        RenewalClientSnapshot preSnapshot;
         try
         {
-            targetPayload = string.IsNullOrWhiteSpace(operation.MutationPayloadJson)
-                ? null
-                : JsonConvert.DeserializeObject<XuiV3ClientPayload>(operation.MutationPayloadJson);
-            preSnapshot = string.IsNullOrWhiteSpace(operation.PreMutationSnapshotJson)
-                ? null
-                : JsonConvert.DeserializeObject<RenewalClientSnapshot>(operation.PreMutationSnapshotJson);
+            if (string.IsNullOrWhiteSpace(operation.MutationPayloadJson))
+                return Unavailable("identity=target;evidence=target-missing");
+
+            // Missing JSON members cannot be allowed to deserialize to plausible zero, true or null values.
+            var settings = new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error };
+            var target = JObject.Parse(operation.MutationPayloadJson, settings);
+            if (!HasFields(target, "totalGB", "expiryTime", "enable", "tgId", "comment"))
+                return Unavailable("identity=target;evidence=target-incomplete");
+            var payload = target.ToObject<XuiV3ClientPayload>();
+            if (payload == null || payload.TotalGB != operation.TargetTotalBytes ||
+                payload.ExpiryTime != operation.TargetExpiryTime ||
+                !Matches(operation, payload.Uuid, payload.Email) ||
+                NormalizeEmail(payload.Email) != NormalizeEmail(operation.TargetEmail))
+                return Unavailable("identity=target;evidence=target-inconsistent");
+
+            RenewalClientSnapshot before = null;
+            if (!string.IsNullOrWhiteSpace(operation.PreMutationSnapshotJson))
+            {
+                var pre = JObject.Parse(operation.PreMutationSnapshotJson, settings);
+                if (!HasFields(pre, "TotalBytes", "ExpiryTime", "Enable", "TgId", "Comment"))
+                    return Unavailable("identity=target;evidence=pre-incomplete");
+                before = pre.ToObject<RenewalClientSnapshot>();
+                if (before == null || before.TotalBytes != operation.ExpectedTotalBytesBefore ||
+                    before.ExpiryTime != operation.ExpectedExpiryTimeBefore)
+                    return Unavailable("identity=target;evidence=pre-inconsistent");
+            }
+
+            return Compare(Observe(client), new RenewalClientSnapshot
+            {
+                TotalBytes = payload.TotalGB, ExpiryTime = payload.ExpiryTime,
+                Enable = payload.Enable, TgId = payload.TgId, Comment = payload.Comment
+            }, before);
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or FormatException or OverflowException or InvalidCastException)
         {
             return Unavailable("identity=target;evidence=malformed");
         }
-
-        if (targetPayload == null)
-            return Unavailable("identity=target;evidence=target-missing");
-
-        var totalBytes = ReadTotalBytes(client);
-        var expiry = ReadExpiryTime(client);
-        var quotaAtTarget = totalBytes >= operation.TargetTotalBytes;
-        var expiryAtTarget = ExpiryReached(expiry, operation.TargetExpiryTime);
-        var enableAtTarget = client.Enable == targetPayload.Enable;
-        var metadataAtTarget = SemanticJsonEquals(client.Comment, targetPayload.Comment);
-        var ownerChanged = preSnapshot != null && preSnapshot.TgId != targetPayload.TgId;
-        var ownerAtTarget = !ownerChanged || client.TgId == targetPayload.TgId;
-
-        var quotaAtPre = preSnapshot != null && totalBytes == preSnapshot.TotalBytes;
-        var expiryAtPre = preSnapshot != null && expiry == preSnapshot.ExpiryTime;
-        var enableAtPre = preSnapshot != null && client.Enable == preSnapshot.Enable;
-        var metadataAtPre = preSnapshot != null && SemanticJsonEquals(client.Comment, preSnapshot.Comment);
-        var ownerAtPre = preSnapshot != null && client.TgId == preSnapshot.TgId;
-
-        var summary = string.Join(";", new[]
-        {
-            "identity=target",
-            "quota=" + Relation(quotaAtTarget, quotaAtPre),
-            "expiry=" + Relation(expiryAtTarget, expiryAtPre),
-            "enable=" + Relation(enableAtTarget, enableAtPre),
-            "metadata=" + Relation(metadataAtTarget, metadataAtPre),
-            "owner=" + (ownerChanged ? Relation(ownerAtTarget, ownerAtPre) : "not-controlled")
-        });
-
-        if (quotaAtTarget && expiryAtTarget && enableAtTarget && metadataAtTarget && ownerAtTarget)
-            return Result(RecoveryOutcome.Applied, summary);
-
-        var completePreState = preSnapshot != null && quotaAtPre && expiryAtPre && enableAtPre && metadataAtPre && ownerAtPre;
-        if (completePreState)
-            return Result(RecoveryOutcome.DefinitelyPreMutation, summary);
-
-        var changedFieldShowsTarget =
-            (preSnapshot == null || operation.TargetTotalBytes != preSnapshot.TotalBytes) &&
-                (quotaAtTarget || HasMovedTowardTarget(totalBytes, preSnapshot?.TotalBytes, operation.TargetTotalBytes)) ||
-            (preSnapshot == null || operation.TargetExpiryTime != preSnapshot.ExpiryTime) &&
-                (expiryAtTarget || HasMovedTowardTarget(expiry, preSnapshot?.ExpiryTime, operation.TargetExpiryTime)) ||
-            (preSnapshot == null || targetPayload.Enable != preSnapshot.Enable) && enableAtTarget ||
-            (preSnapshot == null || !SemanticJsonEquals(targetPayload.Comment, preSnapshot.Comment)) && metadataAtTarget ||
-            ownerChanged && ownerAtTarget;
-        return Result(
-            changedFieldShowsTarget ? RecoveryOutcome.PartiallyApplied : RecoveryOutcome.Drifted,
-            summary);
     }
 
-    /// <summary>Detects a numeric value moving away from pre-state in the target direction without reaching target.</summary>
-    /// <param name="actual">Fresh observed quota or expiry representation.</param>
-    /// <param name="pre">Stored pre-mutation value, or null when historical evidence is insufficient.</param>
-    /// <param name="target">Absolute mutation target.</param>
-    /// <returns><c>true</c> only when the value moved from pre toward target.</returns>
-    private static bool HasMovedTowardTarget(long actual, long? pre, long target)
+    /// <summary>Refuses incomplete, ambiguous or coercible evidence before binding a financial decision.</summary>
+    /// <param name="value">Durable target or prior observation JSON object, never logged.</param>
+    /// <param name="fields">Required panel or snapshot names. Only an explicitly null comment is optional.</param>
+    /// <returns>True only for unambiguous integers, booleans and optional comment text in the two stored schemas.</returns>
+    /// <remarks>Historical evidence without fields cannot authorize a financial action or automatic release.</remarks>
+    /// <example><code>if (!HasFields(prior, "TotalBytes", "ExpiryTime", "Enable")) return Unavailable("incomplete");</code></example>
+    private static bool HasFields(JObject value, params string[] fields)
     {
-        if (!pre.HasValue || pre.Value == target)
+        // Binding is case-insensitive. A second spelling cannot be allowed to override a checked value.
+        if (value.Properties().Select(x => x.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != value.Count)
             return false;
 
-        return target > pre.Value
-            ? actual > pre.Value
-            : actual < pre.Value;
+        foreach (var name in fields)
+        {
+            if (!value.TryGetValue(name, StringComparison.OrdinalIgnoreCase, out var field))
+                return false;
+            var valid = name switch
+            {
+                "comment" or "Comment" => field.Type is JTokenType.Null or JTokenType.String,
+                "enable" or "Enable" => field.Type == JTokenType.Boolean,
+                _ => field.Type == JTokenType.Integer
+            };
+            if (!valid)
+                return false;
+        }
+        return true;
     }
+
+    /// <summary>Converts the panel DTO into the comparison shape used at admission and read-back.</summary>
+    /// <param name="client">Identity-checked observation with quota in bytes and signed expiry milliseconds.</param>
+    /// <returns>An in-memory snapshot containing private panel metadata. Do not log it.</returns>
+    /// <remarks>Uses the same traffic and extension fallbacks as the initial absolute target calculation.</remarks>
+    private static RenewalClientSnapshot Observe(XuiV3Client client) => new()
+    {
+        TotalBytes = XuiV3RenewalPolicy.GetTotalBytes(client),
+        ExpiryTime = XuiV3RenewalPolicy.GetExpiryTime(client),
+        Enable = client.Enable,
+        TgId = client.TgId,
+        Comment = client.Comment
+    };
 
     /// <summary>Checks exact response identity before a direct GET result is trusted.</summary>
     /// <param name="client">Direct endpoint response, which may be null or unrelated on affected panels.</param>
     /// <param name="operation">Operation supplying UUID-first identity and email fallback.</param>
     /// <returns><c>true</c> only when the response identifies the operation target.</returns>
-    private static bool ResponseIdentityMatches(XuiV3Client client, XuiV3RenewalOperation operation)
-    {
-        if (client == null || operation == null)
-            return false;
-
-        var uuid = NormalizeUuid(operation.TargetUuid);
-        return !string.IsNullOrEmpty(uuid)
-            ? string.Equals(NormalizeUuid(client.Uuid), uuid, StringComparison.Ordinal)
-            : string.Equals(NormalizeEmail(client.Email), NormalizeEmail(operation.TargetEmail), StringComparison.Ordinal);
-    }
-
-    /// <summary>Compares expiry using XUI's negative-duration, zero-lifetime, and positive absolute-time semantics.</summary>
-    /// <param name="actual">Fresh panel expiry in milliseconds.</param>
-    /// <param name="target">Durable target expiry in milliseconds.</param>
-    /// <returns><c>true</c> when the authoritative target representation has been reached.</returns>
-    private static bool ExpiryReached(long actual, long target) => target < 0 ? actual == target : target == 0 || actual >= target;
-
-    /// <summary>Semantically compares JSON metadata while retaining ordinal comparison for non-JSON legacy comments.</summary>
-    /// <param name="left">Observed metadata or legacy text.</param>
-    /// <param name="right">Stored target/pre metadata or legacy text.</param>
-    /// <returns><c>true</c> for semantically equal JSON regardless of whitespace/property order, or exact legacy text.</returns>
-    private static bool SemanticJsonEquals(string left, string right)
-    {
-        try
-        {
-            return JToken.DeepEquals(
-                CanonicalizeJson(JToken.Parse(left ?? "null")),
-                CanonicalizeJson(JToken.Parse(right ?? "null")));
-        }
-        catch (JsonReaderException)
-        {
-            return string.Equals(left ?? string.Empty, right ?? string.Empty, StringComparison.Ordinal);
-        }
-    }
-
-    /// <summary>Recursively sorts JSON object properties while preserving array order and scalar values.</summary>
-    /// <param name="token">Parsed metadata token.</param>
-    /// <returns>A detached canonical token suitable for semantic equality.</returns>
-    private static JToken CanonicalizeJson(JToken token)
-    {
-        if (token is JObject obj)
-        {
-            var canonical = new JObject();
-            foreach (var property in obj.Properties().OrderBy(x => x.Name, StringComparer.Ordinal))
-                canonical.Add(property.Name, CanonicalizeJson(property.Value));
-            return canonical;
-        }
-
-        if (token is JArray array)
-            return new JArray(array.Select(CanonicalizeJson));
-
-        return token.DeepClone();
-    }
-
-    /// <summary>Maps target/pre booleans to a non-sensitive field relation label.</summary>
-    /// <param name="target">Whether the observed value satisfies target semantics.</param>
-    /// <param name="pre">Whether the observed value equals the pre-mutation snapshot.</param>
-    /// <returns><c>target</c>, <c>pre</c>, or <c>other</c>.</returns>
-    private static string Relation(bool target, bool pre) => target ? "target" : pre ? "pre" : "other";
-
-    /// <summary>Creates a detailed result with bounded sanitized summary text.</summary>
-    /// <param name="outcome">Comparison outcome.</param>
-    /// <param name="summary">Per-field relation labels without sensitive values.</param>
-    /// <returns>Immutable result safe for persistence and logs.</returns>
-    private static RenewalComparisonResult Result(RecoveryOutcome outcome, string summary) =>
-        new()
-        {
-            Outcome = outcome,
-            Summary = string.IsNullOrWhiteSpace(summary)
-                ? null
-                : summary.Length <= 1000 ? summary : summary[..1000]
-        };
-
-    /// <summary>Creates an unavailable comparison result.</summary>
-    /// <param name="summary">Sanitized reason labels.</param>
-    /// <returns>Unavailable result safe for persistence and logs.</returns>
-    private static RenewalComparisonResult Unavailable(string summary) => Result(RecoveryOutcome.Unavailable, summary);
+    /// <remarks>Malformed stored identity is not a reason to downgrade UUID proof to email.</remarks>
+    private static bool ResponseIdentityMatches(XuiV3Client client, XuiV3RenewalOperation operation) =>
+        client != null && operation != null && Matches(operation, client.Uuid, client.Email);
 
     /// <summary>
     /// Claims due mutation reconciliation and applied-but-unsettled rows for the durable background worker.
@@ -1064,7 +789,7 @@ public class XuiV3RenewalOperationStore
     /// Ambiguous and stale processing rows are eligible only after their backoff time. Applied-but-unsettled rows are
     /// also returned so settlement can finish after a restart. Claiming never sends a panel mutation.
     /// Idle scans read eligibility first and never issue a zero-row expiry UPDATE. The write repeats the same
-    /// no-mutation predicate; a row becoming stale after the read is safely deferred to the next reconciliation scan.
+    /// no-mutation predicate for pending and processing leases. A stale executor can no longer record a start.
     /// </remarks>
     /// <example><code>var due = await store.ClaimDueReconciliationAsync(10, stoppingToken);</code></example>
     public async Task<IReadOnlyList<XuiV3RenewalOperation>> ClaimDueReconciliationAsync(
@@ -1075,11 +800,11 @@ public class XuiV3RenewalOperationStore
         var now = DateTime.UtcNow;
         await using var context = _userDbContextFactory.CreateDbContext();
 
-        // A pending row with no mutation marker cannot have called UpdateClient. Once its original lease is stale it
-        // is safe to fail and unlock; processing/mutation-started rows are never handled this way.
+        // The one-shot start marker, not the UI processing label, is the irreversible boundary. Both the
+        // expiry and start writes recheck the same row so no late sender can race this safe release.
         var expiredPending = context.XuiV3RenewalOperations
             .Where(x => x.RecoveryEligible &&
-                        x.Status == XuiV3RenewalOperationStatuses.Pending &&
+                        (x.Status == XuiV3RenewalOperationStatuses.Pending || x.Status == XuiV3RenewalOperationStatuses.Processing) &&
                         x.MutationStartedAtUtc == null &&
                         x.LeaseUntilUtc < now);
         if (await expiredPending.AnyAsync(cancellationToken))
@@ -1087,7 +812,8 @@ public class XuiV3RenewalOperationStore
                 setters => setters
                     .SetProperty(x => x.Status, XuiV3RenewalOperationStatuses.Failed)
                     .SetProperty(x => x.AccountLockKey, (string)null)
-                    .SetProperty(x => x.LastError, "Pending renewal expired before the panel mutation started.")
+                    .SetProperty(x => x.ClaimToken, (string)null)
+                    .SetProperty(x => x.LastError, "Renewal lease expired before the panel mutation started.")
                     .SetProperty(x => x.UpdatedAtUtc, now),
                 cancellationToken);
 
@@ -1096,16 +822,12 @@ public class XuiV3RenewalOperationStore
             .Where(x => x.RecoveryLeaseUntilUtc == null || x.RecoveryLeaseUntilUtc < now)
             .Where(x =>
                 x.RecoveryEligible &&
-                ((x.Status == XuiV3RenewalOperationStatuses.Ambiguous &&
-                  (x.NextReconcileAtUtc == null || x.NextReconcileAtUtc <= now)) ||
-                 (x.Status == XuiV3RenewalOperationStatuses.Processing &&
-                  x.MutationStartedAtUtc != null &&
-                  x.LeaseUntilUtc < now &&
-                  (x.NextReconcileAtUtc == null || x.NextReconcileAtUtc <= now)) ||
-                 (x.Status == XuiV3RenewalOperationStatuses.Applied &&
-                  x.SettlementStatus != XuiV3RenewalSettlementStatuses.Settled &&
-                  x.SettlementStatus != XuiV3RenewalSettlementStatuses.ManualReview &&
-                  (x.NextReconcileAtUtc == null || x.NextReconcileAtUtc <= now))))
+                x.SettlementStatus != XuiV3RenewalSettlementStatuses.Settled &&
+                x.SettlementStatus != XuiV3RenewalSettlementStatuses.ManualReview &&
+                (x.NextReconcileAtUtc == null || x.NextReconcileAtUtc <= now) &&
+                (x.Status == XuiV3RenewalOperationStatuses.Ambiguous ||
+                 (x.Status == XuiV3RenewalOperationStatuses.Processing && x.MutationStartedAtUtc != null && x.LeaseUntilUtc < now) ||
+                 x.Status == XuiV3RenewalOperationStatuses.Applied))
             .OrderBy(x => x.NextReconcileAtUtc ?? x.CreatedAtUtc)
             .Select(x => x.Id)
             .Take(maximumCount * 2)
@@ -1121,13 +843,13 @@ public class XuiV3RenewalOperationStore
             var updated = await context.XuiV3RenewalOperations
             .Where(x => x.Id == id &&
                             x.RecoveryEligible &&
+                            x.SettlementStatus != XuiV3RenewalSettlementStatuses.Settled &&
+                            x.SettlementStatus != XuiV3RenewalSettlementStatuses.ManualReview &&
+                            (x.NextReconcileAtUtc == null || x.NextReconcileAtUtc <= now) &&
                             (x.RecoveryLeaseUntilUtc == null || x.RecoveryLeaseUntilUtc < now) &&
                             (x.Status == XuiV3RenewalOperationStatuses.Ambiguous ||
-                             (x.Status == XuiV3RenewalOperationStatuses.Processing &&
-                              x.MutationStartedAtUtc != null && x.LeaseUntilUtc < now) ||
-                             (x.Status == XuiV3RenewalOperationStatuses.Applied &&
-                              x.SettlementStatus != XuiV3RenewalSettlementStatuses.Settled &&
-                              x.SettlementStatus != XuiV3RenewalSettlementStatuses.ManualReview)))
+                             (x.Status == XuiV3RenewalOperationStatuses.Processing && x.MutationStartedAtUtc != null && x.LeaseUntilUtc < now) ||
+                             x.Status == XuiV3RenewalOperationStatuses.Applied))
                 .ExecuteUpdateAsync(
                     setters => setters
                         .SetProperty(x => x.RecoveryClaimToken, claimToken)
@@ -1139,8 +861,9 @@ public class XuiV3RenewalOperationStore
 
             var row = await context.XuiV3RenewalOperations
                 .AsNoTracking()
-                .FirstAsync(x => x.Id == id, cancellationToken);
-            claimed.Add(row);
+                .SingleOrDefaultAsync(x => x.Id == id && x.RecoveryClaimToken == claimToken, cancellationToken);
+            if (row != null)
+                claimed.Add(row);
         }
 
         return claimed;
@@ -1172,30 +895,16 @@ public class XuiV3RenewalOperationStore
             throw new ArgumentException("A non-applied comparison is required.", nameof(comparison));
 
         var now = DateTime.UtcNow;
-        var attempt = operation.ReconcileAttemptCount + 1;
-        var preObservation = comparison.Outcome == RecoveryOutcome.DefinitelyPreMutation;
-        var preservePreEvidence = comparison.Outcome == RecoveryOutcome.Unavailable;
-        var preCount = preObservation
-            ? operation.PreMutationObservationCount + 1
-            : preservePreEvidence ? operation.PreMutationObservationCount : 0;
-        var firstPreObservedAt = preObservation
-            ? operation.FirstPreMutationObservedAtUtc ?? now
-            : preservePreEvidence ? operation.FirstPreMutationObservedAtUtc : (DateTime?)null;
-        var graceElapsed = preObservation &&
-                           preCount >= MinimumPreMutationObservations &&
-                           firstPreObservedAt.HasValue &&
-                           now - firstPreObservedAt.Value >= PreMutationCommitGrace &&
-                           operation.MutationStartedAtUtc.HasValue &&
-                           now - operation.MutationStartedAtUtc.Value >= PreMutationCommitGrace;
-        var manualReview = comparison.Outcome is RecoveryOutcome.PartiallyApplied or RecoveryOutcome.Drifted ||
-                           (!graceElapsed &&
-                            (attempt >= MaximumAutomaticReconcileAttempts ||
-                             operation.CreatedAtUtc <= now.Subtract(MaximumAutomaticReconcileAge)));
-        var delaySeconds = Math.Min(1800, 15 * Math.Pow(2, Math.Min(attempt - 1, 7)));
+        if (!operation.RecoveryEligible || string.IsNullOrEmpty(operation.RecoveryClaimToken))
+            return ReconciliationDisposition.NoChange;
+        var (attempt, preCount, firstPreObservedAt, action, nextAttempt) =
+            RenewalRecoveryPolicy.Decide(operation, comparison.Outcome, now);
+        var graceElapsed = action == ReconciliationDisposition.DefinitivelyFailed;
+        var manualReview = action == ReconciliationDisposition.ManualReview;
         await using var context = _userDbContextFactory.CreateDbContext();
         var updated = await context.XuiV3RenewalOperations
             .Where(x => x.OperationKey == operation.OperationKey &&
-                        x.RecoveryEligible &&
+                        x.RecoveryEligible && x.RecoveryLeaseUntilUtc > now &&
                         (x.Status == XuiV3RenewalOperationStatuses.Ambiguous ||
                          x.Status == XuiV3RenewalOperationStatuses.Processing) &&
                         x.RecoveryClaimToken == operation.RecoveryClaimToken)
@@ -1209,9 +918,7 @@ public class XuiV3RenewalOperationStore
                     .SetProperty(x => x.AccountLockKey, graceElapsed ? null : operation.AccountLockKey)
                     .SetProperty(x => x.ReconcileAttemptCount, attempt)
                     .SetProperty(x => x.LastReconcileAtUtc, now)
-                    .SetProperty(x => x.NextReconcileAtUtc, manualReview || graceElapsed
-                        ? (DateTime?)null
-                        : now.AddSeconds(delaySeconds))
+                    .SetProperty(x => x.NextReconcileAtUtc, nextAttempt)
                     .SetProperty(x => x.ManualReviewAtUtc, manualReview ? now : (DateTime?)null)
                     .SetProperty(x => x.PreMutationObservationCount, preCount)
                     .SetProperty(x => x.FirstPreMutationObservedAtUtc, firstPreObservedAt)
@@ -1228,9 +935,7 @@ public class XuiV3RenewalOperationStore
                 cancellationToken);
         if (updated != 1)
             return ReconciliationDisposition.NoChange;
-        if (graceElapsed)
-            return ReconciliationDisposition.DefinitivelyFailed;
-        return manualReview ? ReconciliationDisposition.ManualReview : ReconciliationDisposition.RetryScheduled;
+        return action;
     }
 
     /// <summary>
@@ -1248,7 +953,7 @@ public class XuiV3RenewalOperationStore
         await using var context = _userDbContextFactory.CreateDbContext();
         await context.XuiV3RenewalOperations
             .Where(x => x.OperationKey == operation.OperationKey &&
-                        x.RecoveryClaimToken == operation.RecoveryClaimToken)
+                        x.RecoveryClaimToken != null && x.RecoveryClaimToken == operation.RecoveryClaimToken)
             .ExecuteUpdateAsync(
                 setters => setters
                     .SetProperty(x => x.RecoveryLeaseUntilUtc, (DateTime?)null)
@@ -1278,6 +983,9 @@ public class XuiV3RenewalOperationStore
         await using var context = _userDbContextFactory.CreateDbContext();
         await context.XuiV3RenewalOperations
             .Where(x => x.OperationKey == operation.OperationKey &&
+                        x.RecoveryEligible && x.RecoveryClaimToken != null &&
+                        x.SettlementStatus != XuiV3RenewalSettlementStatuses.Settled &&
+                        x.SettlementStatus != XuiV3RenewalSettlementStatuses.ManualReview &&
                         x.Status == XuiV3RenewalOperationStatuses.Applied &&
                         x.RecoveryClaimToken == operation.RecoveryClaimToken)
             .ExecuteUpdateAsync(
@@ -1304,9 +1012,10 @@ public class XuiV3RenewalOperationStore
     /// executor is settling or settlement already finished.
     /// </returns>
     /// <remarks>
-    /// Only one executor can ever observe <c>true</c> for the same operation, which is what makes the wallet debit
-    /// exactly-once across concurrent duplicates and take-overs.
+    /// Only eligible operations or explicitly audited decisions can be claimed. The committed marker, immutable
+    /// receipt key and original payer protect the debit even across restarts. This claim itself never debits.
     /// </remarks>
+    /// <example><code>if (!await store.TryClaimSettlementAsync(operation, token)) return;</code></example>
     public async Task<bool> TryClaimSettlementAsync(
         XuiV3RenewalOperation operation,
         CancellationToken cancellationToken = default)
@@ -1316,6 +1025,9 @@ public class XuiV3RenewalOperationStore
         var updated = await context.XuiV3RenewalOperations
             .Where(x => x.OperationKey == operation.OperationKey &&
                         x.Status == XuiV3RenewalOperationStatuses.Applied &&
+                        (x.RecoveryEligible ||
+                         (x.ManualReviewResolution == XuiV3RenewalManualReviewResolutions.ConfirmedApplied &&
+                          x.ManualReviewResolvedByTelegramUserId > 0 && x.ManualReviewResolvedAtUtc != null)) &&
                         x.SettlementStatus == XuiV3RenewalSettlementStatuses.Pending)
             .ExecuteUpdateAsync(
                 setters => setters
@@ -1337,9 +1049,10 @@ public class XuiV3RenewalOperationStore
     /// parked in <see cref="XuiV3RenewalSettlementStatuses.ManualReview"/> so it is never automatically resumed.
     /// </returns>
     /// <remarks>
-    /// A stale settling claim is never auto-resumed: the previous executor may already have debited the wallet, and
-    /// automatically debiting again would double-charge the customer. The operation is parked for operator review.
+    /// Call only after a read-only receipt lookup found no proof. Missing evidence never permits a second debit;
+    /// a stale executor is parked. A proven receipt uses the separate idempotent projection path instead.
     /// </remarks>
+    /// <example><code>var state = await store.ResolveSettlementStateAsync(operation, token);</code></example>
     public async Task<string> ResolveSettlementStateAsync(
         XuiV3RenewalOperation operation,
         CancellationToken cancellationToken = default)
@@ -1355,6 +1068,8 @@ public class XuiV3RenewalOperationStore
         {
             await context.XuiV3RenewalOperations
                 .Where(x => x.OperationKey == operation.OperationKey &&
+                            x.Status == XuiV3RenewalOperationStatuses.Applied &&
+                            x.SettlementStartedAtUtc == persisted.SettlementStartedAtUtc &&
                             x.SettlementStatus == XuiV3RenewalSettlementStatuses.Settling)
                 .ExecuteUpdateAsync(
                     setters => setters
@@ -1373,15 +1088,25 @@ public class XuiV3RenewalOperationStore
     /// </summary>
     /// <param name="operation">Operation whose wallet debit and ledger write finished.</param>
     /// <param name="cancellationToken">Token that cancels the update.</param>
-    /// <returns>A task that completes after the settled status is persisted.</returns>
+    /// <returns>Completion after committing the first terminal marker or observing the identical previous result.</returns>
+    /// <remarks>Only a proven eligible application or audited administrator decision releases the global lock.
+    /// This writes no ledger or wallet. A repeated callback cannot move the original settlement timestamp.</remarks>
+    /// <exception cref="InvalidOperationException">A historical, unresolved or held operation lacks authority.</exception>
+    /// <example><code>await store.MarkSettledAsync(appliedOperation, token);</code></example>
     public virtual async Task MarkSettledAsync(
         XuiV3RenewalOperation operation,
         CancellationToken cancellationToken = default)
     {
         var now = DateTime.UtcNow;
         await using var context = _userDbContextFactory.CreateDbContext();
-        await context.XuiV3RenewalOperations
-            .Where(x => x.OperationKey == operation.OperationKey)
+        var updated = await context.XuiV3RenewalOperations
+            .Where(x => x.OperationKey == operation.OperationKey &&
+                        x.Status == XuiV3RenewalOperationStatuses.Applied &&
+                        (x.RecoveryEligible ||
+                         (x.ManualReviewResolution == XuiV3RenewalManualReviewResolutions.ConfirmedApplied &&
+                          x.ManualReviewResolvedByTelegramUserId > 0 && x.ManualReviewResolvedAtUtc != null)) &&
+                        (x.SettlementStatus == XuiV3RenewalSettlementStatuses.Pending ||
+                         x.SettlementStatus == XuiV3RenewalSettlementStatuses.Settling))
             .ExecuteUpdateAsync(
                 setters => setters
                     .SetProperty(x => x.SettlementStatus, XuiV3RenewalSettlementStatuses.Settled)
@@ -1392,23 +1117,34 @@ public class XuiV3RenewalOperationStore
                     .SetProperty(x => x.UpdatedAtUtc, now),
                 cancellationToken);
 
+        if (updated == 0)
+        {
+            var prior = await context.XuiV3RenewalOperations.AsNoTracking()
+                .SingleAsync(x => x.OperationKey == operation.OperationKey, cancellationToken);
+            if (prior.Status != XuiV3RenewalOperationStatuses.Applied ||
+                prior.SettlementStatus != XuiV3RenewalSettlementStatuses.Settled)
+                throw new InvalidOperationException("Renewal settlement is not authorized.");
+            operation.SettledAtUtc = prior.SettledAtUtc;
+        }
+        else
+            operation.SettledAtUtc = now;
         operation.SettlementStatus = XuiV3RenewalSettlementStatuses.Settled;
-        operation.SettledAtUtc = now;
+        operation.AccountLockKey = null;
     }
 
     /// <summary>
-    /// Marks the single central success log as sent for an operation.
+    /// Claims the single owned success notification and audit after a durable settlement.
     /// </summary>
     /// <param name="operation">Operation whose renewal succeeded or was recovered.</param>
     /// <param name="cancellationToken">Token that cancels the update.</param>
     /// <returns>
-    /// <c>true</c> when this executor is the first to mark the success log as sent and may therefore emit the single
-    /// Telegram logger entry; <c>false</c> when the log was already sent by a previous executor.
+    /// True only for the first notifier after settlement. False never authorizes another automatic delivery.
     /// </returns>
     /// <remarks>
-    /// Used together with the atomic applied transition to guarantee exactly one central Telegram success log per
-    /// renewal operation even when a take-over resolves the operation after a crash.
+    /// At most one sender, not guaranteed Telegram delivery. A crash after claim may lose the notice;
+    /// neither a delivery error nor an absent message reopens the settled operation or wallet.
     /// </remarks>
+    /// <example><code>if (await store.MarkSuccessLogSentAsync(row, token)) await NotifyAsync();</code></example>
     public async Task<bool> MarkSuccessLogSentAsync(
         XuiV3RenewalOperation operation,
         CancellationToken cancellationToken = default)
@@ -1416,7 +1152,8 @@ public class XuiV3RenewalOperationStore
         var now = DateTime.UtcNow;
         await using var context = _userDbContextFactory.CreateDbContext();
         var updated = await context.XuiV3RenewalOperations
-            .Where(x => x.OperationKey == operation.OperationKey && x.SuccessLogSentAtUtc == null)
+            .Where(x => x.OperationKey == operation.OperationKey && x.SuccessLogSentAtUtc == null &&
+                        x.SettlementStatus == XuiV3RenewalSettlementStatuses.Settled)
             .ExecuteUpdateAsync(
                 setters => setters
                     .SetProperty(x => x.SuccessLogSentAtUtc, now)
@@ -1430,10 +1167,9 @@ public class XuiV3RenewalOperationStore
     /// </summary>
     /// <param name="operation">Operation whose ledger key is requested.</param>
     /// <returns>A stable key shorter than the wallet-ledger column limit.</returns>
-    public static string BuildSettlementLedgerKey(XuiV3RenewalOperation operation)
-    {
-        return "renew:" + (operation?.OperationId ?? string.Empty);
-    }
+    /// <remarks>Shares the historical receipt namespace with debit and proof recovery.</remarks>
+    /// <example><code>var reference = BuildSettlementLedgerKey(row);</code></example>
+    public static string BuildSettlementLedgerKey(XuiV3RenewalOperation operation) => ReceiptKey(operation, false);
 
     // ------------------------------------------------------------------
     // Manual-review lifecycle
@@ -1784,7 +1520,7 @@ public class XuiV3RenewalOperationStore
         CancellationToken cancellationToken = default)
     {
         var ledgerKey = BuildSettlementLedgerKey(operation);
-        var siteReceiptId = "site:" + operation.TelegramUserId + ":xui-v3-client:" + operation.OperationId;
+        var siteReceiptId = ReceiptKey(operation, true);
         await using var context = _userDbContextFactory.CreateDbContext();
         var hasLedgerRow = await context.WalletLedgerEntries
             .AsNoTracking()
@@ -1795,52 +1531,6 @@ public class XuiV3RenewalOperationStore
         return await context.Set<SiteWalletDebitOperation>()
             .AsNoTracking()
             .AnyAsync(x => x.Id == siteReceiptId, cancellationToken);
-    }
-
-    private static long ReadTotalBytes(XuiV3Client client)
-    {
-        if (client == null)
-            return 0;
-
-        if (client.TotalGB > 0)
-            return client.TotalGB;
-
-        if (client.Traffic?.TotalGB > 0)
-            return client.Traffic.TotalGB;
-
-        if (client.Traffic?.Total > 0)
-            return client.Traffic.Total;
-
-        return ReadLongExtra(client, "totalGB");
-    }
-
-    private static long ReadExpiryTime(XuiV3Client client)
-    {
-        if (client == null)
-            return 0;
-
-        if (client.ExpiryTime != 0)
-            return client.ExpiryTime;
-
-        if (client.Traffic?.ExpiryTime != 0)
-            return client.Traffic?.ExpiryTime ?? 0;
-
-        return ReadLongExtra(client, "expiryTime");
-    }
-
-    private static long ReadLongExtra(XuiV3Client client, string key)
-    {
-        if (client?.Extra == null || !client.Extra.TryGetValue(key, out var token) || token == null)
-            return 0;
-
-        try
-        {
-            return token.ToObject<long>();
-        }
-        catch
-        {
-            return 0;
-        }
     }
 
     private static string Truncate(string value)

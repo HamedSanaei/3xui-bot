@@ -126,34 +126,34 @@ namespace Adminbot.Domain
         /// Stable deduplication key. Owned renewals use <c>renew-{botId}-{renewalSessionId}</c>; tenant renewals use
         /// <c>tenant-renew-{tenantBotOrderId}</c>; legacy in-flight confirmations fall back to an intent hash.
         /// </summary>
-        public string OperationKey { get; set; }
+        public string OperationKey { get; set; } = string.Empty;
 
         /// <summary>
         /// Human-readable stable identifier such as <c>renew-{guid}</c> used in logs and the wallet ledger
         /// idempotency key. It is unique per operation and never contains secrets.
         /// </summary>
-        public string OperationId { get; set; }
+        public string OperationId { get; set; } = string.Empty;
 
         /// <summary>Runtime bot id that owns the renewal flow; for tenant renewals this is the tenant storefront id.</summary>
-        public string BotId { get; set; }
+        public string? BotId { get; set; }
 
         /// <summary>Tenant storefront id when the renewal belongs to a tenant order; otherwise null for owned bots.</summary>
-        public string TenantBotId { get; set; }
+        public string? TenantBotId { get; set; }
 
         /// <summary>Tenant order id when the renewal belongs to a paid tenant order; otherwise null.</summary>
-        public string TenantBotOrderId { get; set; }
+        public string? TenantBotOrderId { get; set; }
 
         /// <summary>Telegram user id of the payer or actor who confirmed the renewal.</summary>
         public long TelegramUserId { get; set; }
 
         /// <summary>XUI client email that is the panel target of the renewal.</summary>
-        public string TargetEmail { get; set; }
+        public string? TargetEmail { get; set; }
 
         /// <summary>Normalized panel UUID lock when the renewal used an exact target; otherwise empty.</summary>
-        public string TargetUuid { get; set; }
+        public string? TargetUuid { get; set; }
 
         /// <summary>Resolved service key that priced the renewal.</summary>
-        public string ServiceKey { get; set; }
+        public string? ServiceKey { get; set; }
 
         /// <summary>Exact traffic added by this renewal in binary gigabytes.</summary>
         public int AddedTrafficGb { get; set; }
@@ -168,7 +168,7 @@ namespace Adminbot.Domain
         public long PriceToman { get; set; }
 
         /// <summary>Selected payment method such as <c>credit</c> or <c>gozargah_site_wallet</c>.</summary>
-        public string PaymentMethod { get; set; }
+        public string? PaymentMethod { get; set; }
 
         /// <summary>Expected panel TotalGB in bytes read immediately before the mutation.</summary>
         public long ExpectedTotalBytesBefore { get; set; }
@@ -186,7 +186,7 @@ namespace Adminbot.Domain
         /// Full replacement payload JSON that was sent to the panel. It is retained only for audit/display recovery;
         /// no recovery path may replay this mutation after the first POST starts.
         /// </summary>
-        public string MutationPayloadJson { get; set; }
+        public string? MutationPayloadJson { get; set; }
 
         /// <summary>
         /// Credential-free JSON snapshot of renewal-controlled fields immediately before the one permitted mutation.
@@ -197,24 +197,24 @@ namespace Adminbot.Domain
         /// is users.db-only, and must never be logged. Historical null values can still reconcile to Applied from their
         /// absolute target, but can never auto-unlock as definitely not applied.
         /// </remarks>
-        public string PreMutationSnapshotJson { get; set; }
+        public string? PreMutationSnapshotJson { get; set; }
 
         /// <summary>
         /// Canonical lowercase target email used for account-level unresolved-operation lookup. It is never exposed in
         /// callback data or operational logs.
         /// </summary>
-        public string NormalizedTargetEmail { get; set; }
+        public string? NormalizedTargetEmail { get; set; }
 
         /// <summary>
         /// Canonical lowercase UUID used as the primary account identity for unresolved-operation lookup.
         /// </summary>
-        public string NormalizedTargetUuid { get; set; }
+        public string? NormalizedTargetUuid { get; set; }
 
         /// <summary>
         /// Active database lock key for this account. It remains populated while mutation or settlement is unresolved
         /// and is cleared only after definitive failure or successful settlement.
         /// </summary>
-        public string AccountLockKey { get; set; }
+        public string? AccountLockKey { get; set; }
 
         /// <summary>
         /// Indicates that the operation was created under the post-migration mutation-start and account-lock protocol.
@@ -226,7 +226,7 @@ namespace Adminbot.Domain
         /// JSON array of positive inbound ids observed immediately before renewal, retained for audit compatibility.
         /// Renewal does not change inbound membership, so automatic success/failure comparison never requires equality.
         /// </summary>
-        public string ExpectedInboundIdsJson { get; set; }
+        public string? ExpectedInboundIdsJson { get; set; }
 
         /// <summary>
         /// UTC time persisted immediately before the one permitted <c>POST /UpdateClient</c> call. Once populated,
@@ -265,7 +265,7 @@ namespace Adminbot.Domain
         /// Random claim token bound to the executor that currently holds the processing lease. The applied
         /// transition requires this token so a slow executor cannot mark applied after a crashed lease was taken over.
         /// </summary>
-        public string ClaimToken { get; set; }
+        public string? ClaimToken { get; set; }
 
         /// <summary>Number of completed GET-only reconciliation attempts for the current ambiguous result.</summary>
         public int ReconcileAttemptCount { get; set; }
@@ -280,13 +280,13 @@ namespace Adminbot.Domain
         /// Name of the most recent detailed reconciliation outcome: Applied, DefinitelyPreMutation,
         /// PartiallyApplied, Drifted, or Unavailable.
         /// </summary>
-        public string LastComparisonOutcome { get; set; }
+        public string? LastComparisonOutcome { get; set; }
 
         /// <summary>
         /// Sanitized per-field comparison summary. It contains only field names and relation labels, never account
         /// identifiers, payloads, panel URLs, tokens, or raw response data.
         /// </summary>
-        public string LastMismatchSummary { get; set; }
+        public string? LastMismatchSummary { get; set; }
 
         /// <summary>
         /// Number of successful GET observations that proved the complete controlled state still equals the stored
@@ -303,7 +303,7 @@ namespace Adminbot.Domain
         public DateTime? RecoveryLeaseUntilUtc { get; set; }
 
         /// <summary>Opaque token identifying the current background reconciliation lease holder.</summary>
-        public string RecoveryClaimToken { get; set; }
+        public string? RecoveryClaimToken { get; set; }
 
         /// <summary>UTC time when bounded automatic reconciliation escalated the operation to manual review.</summary>
         public DateTime? ManualReviewAtUtc { get; set; }
@@ -338,7 +338,7 @@ namespace Adminbot.Domain
         /// This is a closed-vocabulary audit value, never free text, and must not contain an account identity, panel
         /// reference, or customer-supplied reason.
         /// </remarks>
-        public string ManualReviewResolution { get; set; }
+        public string? ManualReviewResolution { get; set; }
 
         /// <summary>UTC creation time of the operation row.</summary>
         public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
@@ -350,6 +350,6 @@ namespace Adminbot.Domain
         /// Last sanitized error kept for reconciliation. Panel URLs, response bodies, tokens, UUIDs, and raw
         /// exception messages are never stored here.
         /// </summary>
-        public string LastError { get; set; }
+        public string? LastError { get; set; }
     }
 }

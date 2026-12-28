@@ -1,3 +1,4 @@
+using Adminbot.Services.Renewals;
 using Adminbot.Domain;
 using Adminbot.Domain.Logging;
 using Adminbot.Domain.Pricing;
@@ -1154,7 +1155,8 @@ public partial class XuiV3AdminFlowService
     /// <returns>A task that completes after cancellation, failure, or the confirmed renewal and its audit side effects.</returns>
     /// <remarks>
     /// The method mutates the XUI client only after the explicit <c>Yes Renew!</c> confirmation. After the panel update
-    /// and any required counter reset succeed, it advances the volume-reminder cycle best-effort. Reminder persistence
+    /// and any required counter reset succeed, it advances the volume-reminder cycle best-effort. A timeout permits
+    /// only a read of the exact target; activation and reset are reserved for direct acknowledgements. Reminder persistence
     /// never changes the panel outcome and has no wallet, payment, order, or ledger effect. Terminal failure and
     /// success audits include accumulated panel API time and end-to-end execution time.
     /// The optional website mirror is a durable deferred draft after panel success; no website lookup or send runs
@@ -1208,13 +1210,11 @@ public partial class XuiV3AdminFlowService
         var addTrafficGb = int.TryParse(currentUser.TotoalGB, out var parsedTraffic) ? parsedTraffic : 0;
         var addDays = int.TryParse(currentUser.SelectedPeriod, out var parsedDays) ? parsedDays : 0;
         var service = TryFindService(currentUser.SelectedCountry) ?? ResolveServiceForClient(client);
-        var currentExpiryBeforeRenew = GetExpiryTime(client);
         var renewal = XuiV3RenewalPolicy.CalculateAdmin(client, service, addTrafficGb, addDays, "admin-renew", message.From.Id);
         var updatedClient = renewal.Payload;
-        Console.WriteLine(
-            $"[XUIv3] admin renew payload actor={message.From.Id}, email={client.Email}, durationDays={addDays}, currentExpiry={currentExpiryBeforeRenew}, newExpiry={updatedClient.ExpiryTime}, currentExpiryText={FormatExpiry(currentExpiryBeforeRenew)}, newExpiryText={FormatExpiry(updatedClient.ExpiryTime)}, resetTraffic={renewal.ShouldResetTraffic}, totalBytesAfter={renewal.TotalBytesAfterRenew}, targetAvailableBytes={renewal.TargetAvailableTrafficBytes}");
 
         var updateSucceeded = false;
+        var directAcknowledgement = false;
         try
         {
             // The admin renewal mutation is sent exactly once with the absolute target; it is never blindly retried.
@@ -1225,7 +1225,7 @@ public partial class XuiV3AdminFlowService
                 updatedClient,
                 cancellationToken,
                 XuiV3RequestRetryMode.NoAutomaticRetry);
-            updateSucceeded = updateResponse.Success;
+            directAcknowledgement = updateSucceeded = updateResponse.Success;
             if (!updateSucceeded)
             {
                 _logger.LogTelegramHtml(BuildAdminOperationFailureLogMessage(
@@ -1234,7 +1234,7 @@ public partial class XuiV3AdminFlowService
                     "پنل تمدید را رد کرد",
                     operationTiming.Snapshot(),
                     client.Email));
-                await FinishWithMessageAsync(botClient, message.Chat.Id, currentUser, mainMenu, $"تمدید ناموفق بود.\n{updateResponse.Msg}", cancellationToken);
+                await FinishWithMessageAsync(botClient, message.Chat.Id, currentUser, mainMenu, "پنل درخواست تمدید را نپذیرفت.", cancellationToken);
                 return;
             }
         }
@@ -1250,9 +1250,8 @@ public partial class XuiV3AdminFlowService
                     true,
                     new Dictionary<string, object>
                     {
-                        ["accountEmail"] = client.Email,
                         ["serviceKey"] = service?.Key ?? string.Empty,
-                        ["error"] = ex.Message ?? string.Empty
+                        ["errorType"] = ex.GetType().Name
                     },
                     cancellationToken);
                 throw;
@@ -1260,27 +1259,30 @@ public partial class XuiV3AdminFlowService
 
             client = recovery;
             updateSucceeded = true;
-            Console.WriteLine(
-                $"[XUIv3] admin renew recovered after ambiguous timeout. actor={message.From.Id}, email={client.Email}, totalBytes={client.TotalGB}");
+            _logger.LogInformation("Admin renewal verified by GET only. ActorId={ActorId}", message.From.Id);
         }
 
         if (!updateSucceeded)
             return;
 
-        var trafficResetApplied = await ResetRenewedTrafficIfNeededAsync(serverInfo, client.Email, renewal, cancellationToken);
+        var trafficResetApplied = directAcknowledgement &&
+            await RenewalFollowUp.ResetAsync(serverInfo, _configuration, renewal, _logger, cancellationToken);
 
-        // The reset above is the last panel write of this renewal, so the enable state is checked and repaired after it.
-        // The step is a no-op when the panel already reports the client enabled, and it never runs at all when the
-        // renewal itself failed, because a rejected renewal must never switch an account on.
-        var clientActivation = await XuiV3RenewalClientActivation.EnsureClientEnabledAfterRenewalAsync(
+        // A timeout never authorizes another write, even after the account becomes visible via GET.
+        var clientActivation = !directAcknowledgement
+            ? new XuiV3RenewalActivationResult(XuiV3RenewalActivationStatus.AlreadyEnabled, client.Email, true, false)
+            : await XuiV3RenewalClientActivation.EnsureClientEnabledAfterRenewalAsync(
             new XuiV3RenewalActivationRequest(
                 serverInfo,
                 _configuration,
                 client.Email,
-                RenewalApplied: updateSucceeded,
+                updatedClient.Uuid,
+                updatedClient.TotalGB,
+                updatedClient.ExpiryTime,
+                RenewalApplied: directAcknowledgement,
                 RenewalKind: "admin-renew",
                 ActorTelegramUserId: message.From.Id,
-                Logger: _logger));
+                Logger: _logger), cancellationToken);
 
         await _volumeReminderStateStore.TryBeginNewCycleAfterRenewalAsync(
             serverInfo,
@@ -1376,7 +1378,7 @@ public partial class XuiV3AdminFlowService
     /// <param name="updatedClient">Absolute replacement payload whose target values are compared.</param>
     /// <param name="cancellationToken">Token that cancels the read-only panel request.</param>
     /// <returns>
-    /// The fresh panel client when its quota and expiry already match or exceed the intended target; otherwise
+    /// The fresh panel client for the same email and UUID with exactly the intended quota, expiry and enabled state, or
     /// <c>null</c>. A null result means the admin renewal must be treated as ambiguous and never re-sent.
     /// </returns>
     /// <remarks>
@@ -1392,20 +1394,14 @@ public partial class XuiV3AdminFlowService
     {
         try
         {
-            var response = await ApiServicev3.GetClientAsync(serverInfo, _configuration, email, cancellationToken);
-            if (!response.Success || response.Obj == null)
-                return null;
-
-            var current = response.Obj;
-            var currentTotal = current.TotalGB > 0 ? current.TotalGB : current.Traffic?.TotalGB ?? 0;
-            var currentExpiry = current.ExpiryTime != 0 ? current.ExpiryTime : current.Traffic?.ExpiryTime ?? 0;
-            var targetReached = currentTotal >= updatedClient.TotalGB &&
-                                (updatedClient.ExpiryTime < 0
-                                    ? currentExpiry == updatedClient.ExpiryTime
-                                    : updatedClient.ExpiryTime == 0 || currentExpiry >= updatedClient.ExpiryTime);
-            return targetReached ? current : null;
+            var response = await ApiServicev3.GetClientAsync(serverInfo, _configuration, email, cancellationToken,
+                suppressIdentifierBearingRetryLogs: true);
+            return response.Success && RenewalFollowUp.Matches(response.Obj, updatedClient.Email, updatedClient.Uuid,
+                       updatedClient.TotalGB, updatedClient.ExpiryTime) && response.Obj.Enable == updatedClient.Enable
+                ? response.Obj
+                : null;
         }
-        catch
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
         {
             return null;
         }
@@ -1545,28 +1541,6 @@ public partial class XuiV3AdminFlowService
 
         await ConfirmProvisionalHooshPayAsync(botClient, callbackQuery, payment, mainMenu, cancellationToken);
         return true;
-    }
-
-    private async Task<bool> ResetRenewedTrafficIfNeededAsync(
-        ServerInfo serverInfo,
-        string email,
-        XuiV3RenewalCalculation renewal,
-        CancellationToken cancellationToken)
-    {
-        if (renewal?.ShouldResetTraffic != true)
-            return false;
-
-        var resetResponse = await ApiServicev3.ResetClientTrafficAsync(serverInfo, _configuration, email, cancellationToken);
-        if (resetResponse.Success)
-            return true;
-
-        Console.WriteLine($"[XUIv3] admin renew traffic reset failed email={email}, msg={resetResponse.Msg}. Trying updateTraffic fallback.");
-        var fallbackResponse = await ApiServicev3.UpdateClientTrafficAsync(serverInfo, _configuration, email, 0, 0, cancellationToken);
-        if (fallbackResponse.Success)
-            return true;
-
-        Console.WriteLine($"[XUIv3] admin renew traffic reset fallback failed email={email}, msg={fallbackResponse.Msg}");
-        return false;
     }
 
     private async Task HandleGetAccountInfoAsync(

@@ -533,6 +533,7 @@ public sealed partial class ConcurrencyTests
 
         var text = Assert.Single(client.Sends);
         Assert.Contains("#" + operationId, text);
+        Assert.NotNull(operation.TargetEmail);
         Assert.DoesNotContain(operation.TargetEmail, text);
         Assert.DoesNotContain(operation.OperationId, text);
         Assert.DoesNotContain("internal-panel-error-text", text);

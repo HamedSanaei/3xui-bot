@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Net;
 using System.Text;
 using Adminbot.Application.ClientDownloads;
+using Adminbot.Services.Renewals;
 using Adminbot.Domain;
 using Adminbot.Domain.Logging;
 using Adminbot.Domain.Pricing;
@@ -3438,7 +3439,8 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// <param name="owner">Colleague owner requesting the order details.</param>
     /// <param name="payload">Callback payload in the form <c>{orderId}:{page}</c>.</param>
     /// <param name="cancellationToken">Cancellation token for database and Telegram operations.</param>
-    /// <remarks>Shows the buyer's restriction only within the selected tenant and binds its removal to the active block receipt.</remarks>
+    /// <returns>Completion after the owner panel is updated for the selected order.</returns>
+    /// <remarks>Scope block receipts to the store. A renewal payment does not grant the owner the account link.</remarks>
     private async Task SHOWOWNERORDERDETAILASYNC(
         ITelegramBotClient botClient,
         CallbackQuery callbackQuery,
@@ -3490,7 +3492,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
                     ? XuiV3PurchaseService.FormatDurationSelectionKey(order.DurationKey)
                     : order.UnlimitedPlanKey ?? "-")}</code>\n" +
             $"اکانت هدف/ساخته‌شده: <code>{Html(order.TargetAccountEmail ?? order.CreatedAccountEmail ?? "-")}</code>\n" +
-            $"ساب‌لینک: <code>{Html(order.CreatedSubLink ?? "-")}</code>\n\n" +
+            (RenewalDelivery.IsRenewal(order) ? "\n" : $"ساب‌لینک: <code>{Html(order.CreatedSubLink ?? "-")}</code>\n\n") +
             $"مبلغ فروش: <code>{Html(order.SalePriceToman.FormatCurrency())}</code>\n" +
             $"هزینه پایه: <code>{Html(order.BaseCostToman.FormatCurrency())}</code>\n" +
             $"سود/کسر همکار: <code>{Html(order.OwnerWalletDelta.FormatCurrency())}</code>\n" +
@@ -9917,67 +9919,6 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
             "Tenant retry remains incomplete; inspect the durable creation outcome before any further action.";
     }
 
-    /// <summary>Checks immutable local provider evidence before an operator recovery can reuse a paid tenant order.</summary>
-    /// <param name="order">Detached purchase order whose provider and linked payment ids identify users.db evidence.</param>
-    /// <param name="cancellationToken">Cancellation token for read-only users.db queries.</param>
-    /// <returns>
-    /// <c>true</c> for an exact committed customer-wallet debit, even if its paid timestamp has not yet been repaired;
-    /// other providers require a paid timestamp and a linked final provider row or approved manual receipt.
-    /// </returns>
-    /// <remarks>No provider request or write occurs. Wallet proof checks amount, debit sign, customer, store and business key
-    /// in credentials.db; refund-authorized orders and unknown providers fail closed.</remarks>
-    private async Task<bool> HasDurablePaidTenantOrderEvidenceAsync(
-        TenantBotOrder order,
-        CancellationToken cancellationToken)
-    {
-        if (order.PaymentProvider == "wallet")
-            return await _serviceProvider.GetRequiredService<TenantCustomerWalletFunding>().ReadPaidEvidenceAsync(order, cancellationToken) != null;
-        if (!order.PaidAtUtc.HasValue)
-            return false;
-
-        if (string.Equals(order.PaymentProvider, "tenant_card", StringComparison.OrdinalIgnoreCase))
-            return await _workflow.ReadAsync(async db => await db.TenantManualPaymentReceipts.AsNoTracking().AnyAsync(x =>
-                x.TenantBotOrderId == order.Id && x.Status == TenantManualPaymentReceiptStatuses.Approved &&
-                x.ApprovedAtUtc != null && x.FinalConfirmedAtUtc != null, cancellationToken));
-        if (string.Equals(order.PaymentProvider, "hooshpay", StringComparison.OrdinalIgnoreCase))
-        {
-            var evidence = await _workflow.ReadAsync(async db => await db.HooshPayPaymentInfos.AsNoTracking()
-                .Where(x => x.TenantBotOrderId == order.Id).Select(x => new { x.PaidAtUtc, x.PaymentStatus })
-                .SingleOrDefaultAsync(cancellationToken));
-            return evidence?.PaidAtUtc != null && HooshPayStatuses.IsPaid(evidence.PaymentStatus);
-        }
-        if (string.Equals(order.PaymentProvider, "nowpayments", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(order.PaymentProvider, "swapino", StringComparison.OrdinalIgnoreCase))
-        {
-            var evidence = await _workflow.ReadAsync(async db => await db.SwapinoPaymentInfos.AsNoTracking()
-                .Where(x => x.TenantBotOrderId == order.Id).Select(x => new { x.PaidAtUtc, x.PaymentStatus })
-                .SingleOrDefaultAsync(cancellationToken));
-            return evidence?.PaidAtUtc != null && NowPaymentsStatuses.IsPaid(evidence.PaymentStatus);
-        }
-        if (string.Equals(order.PaymentProvider, "tetraminator", StringComparison.OrdinalIgnoreCase))
-        {
-            var evidence = await _workflow.ReadAsync(async db => await db.TetraminatorPaymentInfos.AsNoTracking()
-                .Where(x => x.TenantBotOrderId == order.Id).Select(x => new { x.PaidAtUtc, x.PaymentStatus })
-                .SingleOrDefaultAsync(cancellationToken));
-            return evidence?.PaidAtUtc != null && TetraminatorStatuses.IsPaid(evidence.PaymentStatus);
-        }
-        if (string.Equals(order.PaymentProvider, "atlaspay", StringComparison.OrdinalIgnoreCase))
-        {
-            var evidence = await _workflow.ReadAsync(async db => await db.AtlasPayPaymentInfos.AsNoTracking()
-                .Where(x => x.TenantBotOrderId == order.Id).Select(x => new { x.PaidAtUtc, x.ProviderStatus, x.RequiresManualDelivery })
-                .SingleOrDefaultAsync(cancellationToken));
-            return evidence?.PaidAtUtc != null && AtlasPayStatuses.IsSuccess(evidence.ProviderStatus) && !evidence.RequiresManualDelivery;
-        }
-        if (string.Equals(order.PaymentProvider, "uniquepay", StringComparison.OrdinalIgnoreCase))
-        {
-            var evidence = await _workflow.ReadAsync(async db => await db.UniquePayPaymentInfos.AsNoTracking()
-                .Where(x => x.TenantBotOrderId == order.Id).Select(x => new { x.PaidAtUtc, x.PaymentStatus })
-                .SingleOrDefaultAsync(cancellationToken));
-            return evidence?.PaidAtUtc != null && UniquePayStatuses.IsPaid(evidence.PaymentStatus);
-        }
-        return false;
-    }
-
     /// <summary>Parses the internal order id from an exact persisted tenant creation business key.</summary>
     /// <param name="operationKey">Persisted operation key; command text is never accepted by the caller.</param>
     /// <returns>The positive users.db tenant-order id, or null when the key is malformed or belongs to another flow.</returns>
@@ -10022,8 +9963,9 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// Purchase fulfillment delegates attempt selection to <see cref="TenantProvisioningAttemptCoordinator" /> so the
     /// original <c>tenant-create:{orderId}</c> operation is never reused with changed parameters after a definitive
     /// rejection and no automatic callback can silently advance the attempt generation.
-    /// Wallet-funded orders require immutable customer debit proof and always disable owner base-cost debit. The existing
-    /// order gate also protects definitive-rejection compensation; ambiguous/applied XUI operations prohibit refunds.
+    /// Wallet-funded orders require immutable customer debit proof and the corresponding owner reservation.
+    /// A repeated renewal takes the frozen settlement route under the same gate before changing payment state,
+    /// reserving funds or calculating panel terms. Unresolved mutations prohibit automatic refunds.
     /// Timing begins only after the paid order, tenant, owner, customer, and plan are ready for execution. The central
     /// audit reports accumulated panel API time and total fulfillment time and never includes gateway waiting time.
     /// On success, bot-wallet receipt balances and read-only website-wallet observations are persisted with the
@@ -10072,6 +10014,15 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
                     return NowPaymentsSettlementResult.ProviderNotPaid();
                 DEBITOWNERBASECOST = false;
             }
+
+        // Keep duplicate provider callbacks out of new-order accounting. No pending-to-paid rewrite or new
+        // base-cost reservation is allowed when a durable renewal already owns this order.
+        if (order.OrderKind == TenantBotOrderKinds.Renew)
+        {
+            var existing = await _renewalOperationStore.GetByKeyAsync("tenant-renew-" + order.OrderId, CancellationToken);
+            if (existing != null)
+                return await ResumePaidRenewalUnderGateAsync(existing, order, CancellationToken);
+        }
 
         order.PaymentStatus = TenantBotOrderStatuses.Paid;
         order.PaidAtUtc ??= DateTime.UtcNow;
@@ -12448,7 +12399,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// <remarks>
     /// This method never changes wallet, ledger, payment, or XUI state. It only replays stored fulfillment data
     /// and is therefore safe to call after duplicate manual approvals or duplicate Sales Assistant callbacks.
-    /// The guide is rendered with the live global switch only for a purchase sent to the buyer.
+    /// The guide is for purchases. A renewal resend uses its scoped receipt, never the old purchase link fallback.
     /// </remarks>
     private async Task<bool> SENDTENANTORDERACCOUNTDETAILSASYNC(
         TenantBotOrder order,
@@ -12456,7 +12407,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
         bool sendOwner,
         CancellationToken CancellationToken)
     {
-        var created = BUILDCREATEDACCOUNTRESULTFROMORDER(order);
+        var created = RenewalDelivery.Read(order);
         if (created == null || string.IsNullOrWhiteSpace(created.Email) && string.IsNullOrWhiteSpace(created.SubLink))
             return false;
 
@@ -12482,7 +12433,8 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
                 {
                     await _botClientProvider.GetClient(assistant.Id).SendMessage(
                         order.OwnerTelegramUserId,
-                        "مشخصات اکانت ساخته‌شده:\n\n" + _purchaseService.BuildCreatedAccountText(created),
+                        RenewalDelivery.IsRenewal(order) ? RenewalDelivery.Receipt(order, created, customer: false) :
+                            "مشخصات اکانت ساخته‌شده:\n\n" + _purchaseService.BuildCreatedAccountText(created),
                         parseMode: ParseMode.Html,
                         cancellationToken: CancellationToken);
                 }
@@ -12550,7 +12502,8 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// <param name="CancellationToken">Cancellation token for Telegram delivery.</param>
     /// <returns>A task that completes after the buyer's account message is sent.</returns>
     /// <remarks>
-    /// The QR is regenerated locally from the stored link when present. Only purchase orders include the guide.
+    /// Renewal resends use the same owner-bound receipt as the worker, without QR or guide.
+    /// The QR is regenerated locally for new purchases with a stored subscription link.
     /// Delivery does not contact the panel or release provider and does not update the order.
     /// </remarks>
     private async Task SENDCREATEDACCOUNTDETAILSASYNC(
@@ -12560,6 +12513,12 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
         CancellationToken CancellationToken)
     {
         var chatId = GetTenantCustomerDeliveryChatId(order);
+        if (RenewalDelivery.IsRenewal(order))
+        {
+            await botClient.SendMessage(chatId, RenewalDelivery.Receipt(order, created, customer: true),
+                parseMode: ParseMode.Html, cancellationToken: CancellationToken);
+            return;
+        }
         var Text = _purchaseService.BuildCreatedAccountText(created);
         var connectionGuide = ConnectionGuideFlow.BuildTenantPurchaseMarkup(order, _clientDownloadAvailability.Snapshot.Enabled);
         if (!string.IsNullOrWhiteSpace(created.SubLink))
@@ -12577,41 +12536,6 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
 
         await botClient.SendMessage(chatId, Text, parseMode: ParseMode.Html, replyMarkup: connectionGuide,
             cancellationToken: CancellationToken);
-    }
-
-    /// <summary>
-    /// Rebuilds a minimal account creation result from stored tenant order fulfillment fields.
-    /// </summary>
-    /// <param name="order">Fulfilled tenant order that stores account JSON and fallback account fields.</param>
-    /// <returns>
-    /// A successful account creation result suitable for display, or <c>null</c> when the order has no stored
-    /// account identity.
-    /// </returns>
-    private static XuiV3AccountCreationResult BUILDCREATEDACCOUNTRESULTFROMORDER(TenantBotOrder order)
-    {
-        XuiV3AccountCreationResult created = null;
-        if (!string.IsNullOrWhiteSpace(order?.CreatedAccountJson))
-        {
-            try
-            {
-                created = JsonConvert.DeserializeObject<XuiV3AccountCreationResult>(order.CreatedAccountJson);
-            }
-            catch
-            {
-                created = null;
-            }
-        }
-
-        created ??= new XuiV3AccountCreationResult();
-        created.Success = true;
-        if (string.IsNullOrWhiteSpace(created.Email))
-            created.Email = order?.CreatedAccountEmail;
-        if (string.IsNullOrWhiteSpace(created.SubLink))
-            created.SubLink = order?.CreatedSubLink;
-
-        return string.IsNullOrWhiteSpace(created.Email) && string.IsNullOrWhiteSpace(created.SubLink)
-            ? null
-            : created;
     }
 
     /// <summary>
@@ -12823,7 +12747,8 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// cost, otherwise debit the Gozargah website wallet only when it is connected and sufficient, otherwise allow
     /// the owner's bot wallet to go negative and warn the owner. Platform-gateway settlement never debits the site
     /// wallet; it credits ProfitToman once to the shared bot wallet even when negative, reducing existing debt,
-    /// and records a live site-wallet snapshot for audit logs. Funding admission never changes settlement receipts.
+    /// and records a live site-wallet snapshot for audit logs. Profit receipts use the order's original tenant id
+    /// even when a recovery worker has no active Telegram context. Funding admission never changes settlement receipts.
     /// A durable per-order route pins the funding source before any debit. Remote uncertainty never authorizes
     /// compensation; owner admission covers only settlement, outside provisioning and SQLite transactions.
     /// </remarks>
@@ -12891,7 +12816,9 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
         {
             var ownerDelta = order.ProfitToman;
             if (ownerDelta > 0)
-                await _credentialsDbContext.AddFund(order.OwnerTelegramUserId, ownerDelta, $"tenant:{order.Id}:profit");
+                // Async recovery may run under the host's default bot. The paid order owns this receipt.
+                await _credentialsDbContext.AddFund(order.OwnerTelegramUserId, ownerDelta, $"tenant:{order.Id}:profit",
+                    botId: order.TenantBotId);
             var profitReceipt = await _credentialsDbContext.GetWalletOperationAsync($"tenant:{order.Id}:profit", cancellationToken);
             if (ownerDelta > 0 && profitReceipt == null) throw new InvalidOperationException("Owner profit receipt is missing.");
             botBefore = profitReceipt?.BeforeBalance ?? botBefore;
@@ -15152,57 +15079,6 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     }
 
     /// <summary>
-    /// Resumes settlement of an applied tenant renewal operation outside provider and Telegram callback flows.
-    /// </summary>
-    /// <param name="operation">Applied tenant operation containing the immutable tenant order id.</param>
-    /// <param name="cancellationToken">Host shutdown token for order, wallet, ledger, panel-read, and notification work.</param>
-    /// <returns>
-    /// <c>true</c> when the tenant order was already fulfilled or fulfillment completed; <c>false</c> when the order
-    /// cannot yet be safely settled and must remain locked.
-    /// </returns>
-    /// <remarks>
-    /// The existing process-wide tenant fulfillment gate, order <c>IsFulfilled</c> check, and ledger uniqueness remain
-    /// the financial idempotency boundary. This method never calls UpdateClient for an existing operation; the normal
-    /// fulfillment path sees the applied operation and proceeds directly to one-time settlement.
-    /// </remarks>
-    /// <example><code>await tenantService.SettleRecoveredTenantRenewalAsync(operation, stoppingToken)</code></example>
-    public async Task<bool> SettleRecoveredTenantRenewalAsync(
-        XuiV3RenewalOperation operation,
-        CancellationToken cancellationToken)
-    {
-        if (operation == null ||
-            string.IsNullOrWhiteSpace(operation.TenantBotOrderId) ||
-            operation.Status != XuiV3RenewalOperationStatuses.Applied)
-        {
-            return false;
-        }
-
-        var order = await _workflow.ReadAsync(async db => await db.TenantBotOrders
-            .AsNoTracking()
-            .FirstOrDefaultAsync(x => x.OrderId == operation.TenantBotOrderId, cancellationToken));
-        if (order == null)
-            return false;
-
-        if (order.IsFulfilled)
-        {
-            await _renewalOperationStore.MarkSettledAsync(operation, cancellationToken);
-            return true;
-        }
-
-        await FULFILLPAIDTENANTORDERASYNC(
-            order,
-            "renewal-background-reconciliation",
-            null,
-            null,
-            order.ManualReceiptId.HasValue,
-            cancellationToken);
-        var refreshed = await _workflow.ReadAsync(async db => await db.TenantBotOrders
-            .AsNoTracking()
-            .FirstOrDefaultAsync(x => x.Id == order.Id, cancellationToken));
-        return refreshed?.IsFulfilled == true;
-    }
-
-    /// <summary>
     /// Fulfills a paid tenant renewal order by updating the existing XUI client instead of creating a new one.
     /// </summary>
     /// <param name="order">Paid tenant order whose <see cref="TenantBotOrder.OrderKind"/> is <c>renew</c>.</param>
@@ -15220,8 +15096,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// Settlement result describing the owner balance movement or failure reason.
     /// </returns>
     /// <remarks>
-    /// This method is called only from the tenant order fulfillment gate after duplicate-order checks.
-    /// It reloads the target first and requires owner authorization for legacy orders or an exact stored email/UUID
+    /// Only a new order may calculate a target. It reloads the client and requires owner authorization for legacy orders or an exact email/UUID
     /// match for all new orders. It updates XUI first; wallet and ledger changes are recorded only after panel success.
     /// Rejected panel updates store and display a fixed safe status; raw response bodies and UUID locks are never copied
     /// into tenant order errors, Telegram messages, or central payment logs.
@@ -15234,8 +15109,10 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// the paid order's service. Historical paid ambiguous orders with no evidence mode stop for support review; they are
     /// not refunded automatically and never reach UpdateClient.
     /// The central order audit reports accumulated panel API time and total renewal/settlement time; time waiting for
-    /// the payment provider or customer action is excluded.
+    /// the payment provider or customer action is excluded. A delayed read-back authorizes only settlement,
+    /// never a second panel mutation, activation or usage reset.
     /// </remarks>
+    /// <example><code>await FULFILLPAIDTENANTRENEWORDERASYNC(order, owner, buyer, tenant, selection, source, debitBase, token);</code></example>
     private async Task<NowPaymentsSettlementResult> FULFILLPAIDTENANTRENEWORDERASYNC(
         TenantBotOrder order,
         CredUser owner,
@@ -15250,6 +15127,11 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
             return NowPaymentsSettlementResult.AlreadyAdded(order.OwnerBalanceAfter ?? 0);
 
         using var operationTiming = XuiOperationTiming.Start();
+        var tenantRenewalOperationKey = "tenant-renew-" + order.OrderId;
+        var existingOperation = await _renewalOperationStore.GetByKeyAsync(tenantRenewalOperationKey, cancellationToken);
+        if (existingOperation != null)
+            return await ResumePaidRenewalUnderGateAsync(existingOperation, order, cancellationToken);
+
         var serverInfo = BuildConfiguredPanelServerInfo();
         var hasExactTargetLock = !string.IsNullOrWhiteSpace(order.TargetAccountUuid);
         var client = hasExactTargetLock
@@ -15353,7 +15235,6 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
         }
 
         resolved.PriceToman = order.SalePriceToman;
-        var tenantRenewalOperationKey = "tenant-renew-" + order.OrderId;
         var blockingOperation = await _renewalOperationStore.FindBlockingOperationAsync(
             client.Uuid,
             client.Email,
@@ -15376,16 +15257,6 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
             order.CustomerTelegramUserId,
             allowActorAsOwnerFallback: !hasExactTargetLock);
 
-        // Exactly-once renewal guard: one operation row per tenant order. Repeated IPN/callback/check executions
-        // resolve to the same row and never issue another XUI update.
-        var existingOperation = await _renewalOperationStore.GetByKeyAsync(tenantRenewalOperationKey, cancellationToken);
-        if (existingOperation != null)
-        {
-            return await ReconcileExistingTenantRenewalAsync(
-                existingOperation, order, owner, customer, tenant, selection, source, debitOwnerBaseCost,
-                operationTiming, cancellationToken);
-        }
-
         XuiV3RenewalOperation tenantRenewalOperation;
         try
         {
@@ -15403,110 +15274,49 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
             await NOTIFYTENANTCUSTOMERRETRYABLEFULFILLMENTASYNC(order, order.ErrorMessage, cancellationToken);
             return NowPaymentsSettlementResult.ProviderNotPaid();
         }
-        if (tenantRenewalOperation == null)
-        {
-            var racedOperation = await _renewalOperationStore.GetByKeyAsync(tenantRenewalOperationKey, cancellationToken);
-            if (racedOperation != null)
-            {
-                return await ReconcileExistingTenantRenewalAsync(
-                    racedOperation, order, owner, customer, tenant, selection, source, debitOwnerBaseCost,
-                    operationTiming, cancellationToken);
-            }
+        if (tenantRenewalOperation == null ||
+            !await _renewalOperationStore.TryClaimFreshAsync(tenantRenewalOperation, cancellationToken))
+            return NowPaymentsSettlementResult.ProviderNotPaid();
 
+        var write = await RenewalDispatch.SendOnceAsync(_renewalOperationStore, serverInfo, _configuration,
+            tenantRenewalOperation, cancellationToken);
+        if (write == RenewalWrite.ClaimLost)
+            return NowPaymentsSettlementResult.ProviderNotPaid();
+        if (write == RenewalWrite.Rejected)
+        {
+            order.PaymentStatus = TenantBotOrderStatuses.Failed;
+            order.ErrorMessage = "Panel renewal update was rejected.";
+            order.UpdatedAtUtc = DateTime.UtcNow;
+            await _workflow.SaveAsync(cancellationToken);
+            await NOTIFYTENANTCUSTOMERFAILUREASYNC(
+                order,
+                "تمدید در پنل انجام نشد. لطفاً کمی بعد وضعیت سفارش را دوباره بررسی کنید.",
+                cancellationToken);
+            LOGTENANTORDER(order, owner, customer, source, "renew-update-failed", timing: operationTiming.Snapshot());
+            return NowPaymentsSettlementResult.InvalidAmount();
+        }
+        if (write == RenewalWrite.Uncertain)
+        {
+            order.PaymentStatus = TenantBotOrderStatuses.Pending;
+            order.ErrorMessage = XuiV3RenewalBlockingNoticeBuilder.Build(tenantRenewalOperation).ShortText;
+            order.UpdatedAtUtc = DateTime.UtcNow;
+            await _workflow.SaveAsync(cancellationToken);
+            _logger.LogWarning("Tenant renewal awaiting read-only reconciliation. renewalOperationId={RenewalOperationId}",
+                tenantRenewalOperation.OperationId);
+            LOGTENANTORDER(order, owner, customer, source, "renew-ambiguous", timing: operationTiming.Snapshot());
             return NowPaymentsSettlementResult.ProviderNotPaid();
         }
 
-        if (!await _renewalOperationStore.TryClaimFreshAsync(tenantRenewalOperation, cancellationToken))
+        if (write == RenewalWrite.Acknowledged)
         {
-            return await ReconcileExistingTenantRenewalAsync(
-                tenantRenewalOperation, order, owner, customer, tenant, selection, source, debitOwnerBaseCost,
-                operationTiming, cancellationToken);
+            // Foreground only. Neither worker nor duplicate payment callback can reach these panel writes.
+            await EnsureTenantRenewedClientEnabledAsync(serverInfo, tenantRenewalOperation,
+                order.CustomerTelegramUserId, cancellationToken);
+            var reset = !renewal.ShouldResetTraffic ||
+                        await RenewalFollowUp.ResetAsync(serverInfo, _configuration, renewal, _logger, cancellationToken);
+            await _volumeReminderStateStore.TryBeginNewCycleAfterRenewalAsync(
+                serverInfo, client, renewal, reset, cancellationToken);
         }
-
-        if (!await _renewalOperationStore.MarkMutationStartedAsync(tenantRenewalOperation, cancellationToken))
-        {
-            return await ReconcileExistingTenantRenewalAsync(
-                tenantRenewalOperation, order, owner, customer, tenant, selection, source, debitOwnerBaseCost,
-                operationTiming, cancellationToken);
-        }
-
-        var tenantMutationSucceeded = false;
-        try
-        {
-            // The tenant renewal mutation is sent exactly once with the absolute target; it is never blindly retried.
-            var updateResponse = await ApiServicev3.UpdateClientAsync(
-                serverInfo,
-                _configuration,
-                client.Email,
-                renewal.Payload,
-                cancellationToken,
-                XuiV3RequestRetryMode.NoAutomaticRetry);
-            tenantMutationSucceeded = updateResponse.Success;
-            if (!tenantMutationSucceeded)
-            {
-                await _renewalOperationStore.MarkFailedAsync(
-                    tenantRenewalOperation,
-                    SanitizeTenantRenewalFailure(updateResponse.Msg),
-                    cancellationToken);
-                order.PaymentStatus = TenantBotOrderStatuses.Failed;
-                order.ErrorMessage = "Panel renewal update was rejected.";
-                order.UpdatedAtUtc = DateTime.UtcNow;
-                await _workflow.SaveAsync(cancellationToken);
-                await NOTIFYTENANTCUSTOMERFAILUREASYNC(
-                    order,
-                    "تمدید در پنل انجام نشد. لطفاً کمی بعد وضعیت سفارش را دوباره بررسی کنید.",
-                    cancellationToken);
-                LOGTENANTORDER(order, owner, customer, source, "renew-update-failed", timing: operationTiming.Snapshot());
-                return NowPaymentsSettlementResult.InvalidAmount();
-            }
-        }
-        catch (Exception ex) when (ApiServicev3.IsTransientXuiTransportException(ex, cancellationToken))
-        {
-            // Ambiguous timeout: never send another update. Read the panel back and compare with the stored target.
-            var (comparison, recoveredClient) = await _renewalOperationStore.RecoverByReadBackAsync(
-                tenantRenewalOperation, serverInfo, _configuration, cancellationToken);
-            if (comparison.Outcome == XuiV3RenewalOperationStore.RecoveryOutcome.Applied)
-            {
-                tenantMutationSucceeded = true;
-                client = recoveredClient ?? client;
-            }
-            else
-            {
-                await _renewalOperationStore.MarkAmbiguousAsync(
-                    tenantRenewalOperation,
-                    comparison.Outcome == XuiV3RenewalOperationStore.RecoveryOutcome.Unavailable
-                        ? "Tenant renewal update timed out and the read-back could not determine the outcome."
-                        : "Tenant renewal update timed out and the read-back showed the target was not applied.",
-                    cancellationToken,
-                    comparison);
-                order.PaymentStatus = TenantBotOrderStatuses.Pending;
-                order.ErrorMessage = "نتیجه تمدید در پنل هنوز قطعی نیست؛ درخواست خودکار بررسی می‌شود و تمدید جدید این اکانت موقتاً قفل است.";
-                order.UpdatedAtUtc = DateTime.UtcNow;
-                await _workflow.SaveAsync(cancellationToken);
-                _logger.LogWarning(
-                    ex,
-                    "Tenant renewal outcome is ambiguous; the mutation will not be replayed. renewalOperationId={RenewalOperationId}, orderId={OrderId}",
-                    tenantRenewalOperation.OperationId,
-                    order.OrderId);
-                LOGTENANTORDER(order, owner, customer, source, "renew-ambiguous", timing: operationTiming.Snapshot());
-                return NowPaymentsSettlementResult.ProviderNotPaid();
-            }
-        }
-
-        if (!await _renewalOperationStore.MarkAppliedAsync(tenantRenewalOperation, cancellationToken))
-        {
-            return await ReconcileExistingTenantRenewalAsync(
-                tenantRenewalOperation, order, owner, customer, tenant, selection, source, debitOwnerBaseCost,
-                operationTiming, cancellationToken);
-        }
-
-        // The operation is durably applied here, so the panel client is repaired and re-proven active before the
-        // fulfillment tail. The traffic reset that follows can only ever admit or enable a client, never disable one.
-        await EnsureTenantRenewedClientEnabledAsync(
-            serverInfo,
-            tenantRenewalOperation,
-            order.CustomerTelegramUserId,
-            cancellationToken);
 
         return await CompleteTenantRenewalFulfillmentAsync(
             order, owner, customer, tenant, selection, source, debitOwnerBaseCost,
@@ -15565,210 +15375,16 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     }
 
     /// <summary>
-    /// Resolves an already-existing tenant renewal operation without sending any new XUI mutation.
-    /// </summary>
-    /// <param name="operation">Existing operation row returned by the deduplication lookup.</param>
-    /// <param name="order">Paid tenant renewal order.</param>
-    /// <param name="owner">Tenant owner profile.</param>
-    /// <param name="customer">Tenant customer profile.</param>
-    /// <param name="tenant">Tenant bot instance.</param>
-    /// <param name="selection">Renewal plan selection stored on the order.</param>
-    /// <param name="source">Settlement source for audit.</param>
-    /// <param name="debitOwnerBaseCost">Whether the owner is debited base cost instead of credited profit.</param>
-    /// <param name="operationTiming">Active operation timer used for audits.</param>
-    /// <param name="cancellationToken">Token that cancels panel, users.db, and Telegram operations.</param>
-    /// <returns>
-    /// The fulfillment result. Applied operations continue the order fulfillment exactly once; ambiguous operations
-    /// are reconciled read-only; in-progress operations return without mutating.
-    /// </returns>
-    private async Task<NowPaymentsSettlementResult> ReconcileExistingTenantRenewalAsync(
-        XuiV3RenewalOperation operation,
-        TenantBotOrder order,
-        CredUser owner,
-        CredUser customer,
-        BotInstance tenant,
-        XuiV3PurchaseSelection selection,
-        string source,
-        bool debitOwnerBaseCost,
-        XuiOperationTiming operationTiming,
-        CancellationToken cancellationToken)
-    {
-        var serverInfo = BuildConfiguredPanelServerInfo();
-        switch (operation.Status)
-        {
-            case XuiV3RenewalOperationStatuses.Applied:
-                break;
-
-            case XuiV3RenewalOperationStatuses.Ambiguous:
-            {
-                var (comparison, recoveredClient) = await _renewalOperationStore.RecoverByReadBackAsync(
-                    operation, serverInfo, _configuration, cancellationToken);
-                if (comparison.Outcome != XuiV3RenewalOperationStore.RecoveryOutcome.Applied)
-                {
-                    _logger.LogWarning(
-                        "Tenant renewal remains ambiguous; no mutation will be replayed. renewalOperationId={RenewalOperationId}, orderId={OrderId}",
-                        operation.OperationId,
-                        order.OrderId);
-                    return NowPaymentsSettlementResult.ProviderNotPaid();
-                }
-
-                if (!await _renewalOperationStore.ResolveAmbiguousToAppliedAsync(operation, comparison, cancellationToken))
-                    return NowPaymentsSettlementResult.AlreadyAdded(order.OwnerBalanceAfter ?? 0);
-
-                var renewal = RebuildTenantRenewalForOperation(operation);
-                var payload = RebuildTenantPayloadForOperation(operation);
-                if (payload != null)
-                {
-                    recoveredClient ??= BuildTenantMirroredClientForPayload(payload);
-                    recoveredClient.TotalGB = payload.TotalGB;
-                    recoveredClient.ExpiryTime = payload.ExpiryTime;
-                    recoveredClient.Comment = payload.Comment;
-                }
-
-                await EnsureTenantRenewedClientEnabledAsync(
-                    serverInfo,
-                    operation,
-                    order.CustomerTelegramUserId,
-                    cancellationToken);
-
-                return await CompleteTenantRenewalFulfillmentAsync(
-                    order, owner, customer, tenant, selection, source, debitOwnerBaseCost,
-                    recoveredClient, renewal, operation, operationTiming, cancellationToken);
-            }
-
-            case XuiV3RenewalOperationStatuses.Failed:
-                return NowPaymentsSettlementResult.InvalidAmount();
-
-            case XuiV3RenewalOperationStatuses.ManualReview:
-                order.PaymentStatus = TenantBotOrderStatuses.Pending;
-                order.ErrorMessage = "نتیجه تمدید برای بررسی دستی ثبت شده و تمدید جدید این اکانت همچنان قفل است.";
-                order.UpdatedAtUtc = DateTime.UtcNow;
-                await _workflow.SaveAsync(cancellationToken);
-                return NowPaymentsSettlementResult.ProviderNotPaid();
-
-            default:
-                order.PaymentStatus = TenantBotOrderStatuses.Pending;
-                order.ErrorMessage = "تمدید در حال انجام یا بررسی خودکار است و برای جلوگیری از تکرار موقتاً قفل شده است.";
-                order.UpdatedAtUtc = DateTime.UtcNow;
-                await _workflow.SaveAsync(cancellationToken);
-                return NowPaymentsSettlementResult.ProviderNotPaid();
-        }
-
-        // Applied: reload the order and continue the one-time fulfillment when it did not complete yet.
-        if (await ISTENANTORDERALREADYFULFILLEDASYNC(order, cancellationToken))
-            return NowPaymentsSettlementResult.AlreadyAdded(order.OwnerBalanceAfter ?? 0);
-
-        var (readComparison, readClient) = await _renewalOperationStore.RecoverByReadBackAsync(
-            operation, serverInfo, _configuration, cancellationToken);
-        var appliedClient = readComparison.Outcome == XuiV3RenewalOperationStore.RecoveryOutcome.Applied && readClient != null
-            ? readClient
-            : BuildTenantMirroredClientForPayload(RebuildTenantPayloadForOperation(operation));
-        await EnsureTenantRenewedClientEnabledAsync(
-            serverInfo,
-            operation,
-            order.CustomerTelegramUserId,
-            cancellationToken);
-
-        return await CompleteTenantRenewalFulfillmentAsync(
-            order, owner, customer, tenant, selection, source, debitOwnerBaseCost,
-            appliedClient, RebuildTenantRenewalForOperation(operation), operation, operationTiming, cancellationToken);
-    }
-
-    /// <summary>
-    /// Rebuilds a display-only tenant renewal calculation from a stored operation after a crash take-over.
-    /// </summary>
-    /// <param name="operation">Operation whose stored target values feed the reconstruction.</param>
-    /// <returns>A detached renewal calculation used by reset and display code; it is never sent to XUI again.</returns>
-    private static XuiV3RenewalCalculation RebuildTenantRenewalForOperation(XuiV3RenewalOperation operation)
-    {
-        return new XuiV3RenewalCalculation
-        {
-            Payload = RebuildTenantPayloadForOperation(operation),
-            IsUnlimited = operation.IsUnlimited,
-            ShouldResetTraffic = operation.ShouldResetTraffic,
-            CurrentTotalBytes = operation.ExpectedTotalBytesBefore,
-            CurrentExpiryTime = operation.ExpectedExpiryTimeBefore,
-            RenewedTrafficGb = operation.AddedTrafficGb,
-            RenewedTrafficBytes = operation.AddedTrafficBytes,
-            TotalBytesAfterRenew = operation.TargetTotalBytes,
-            UpdatedExpiryTime = operation.TargetExpiryTime,
-            AddedDurationDays = operation.AddedDurationDays,
-            FinalDurationDays = operation.AddedDurationDays,
-            TargetAvailableTrafficGb = operation.AddedTrafficGb,
-            TargetAvailableTrafficBytes = operation.AddedTrafficBytes
-        };
-    }
-
-    /// <summary>
-    /// Deserializes the exact tenant renewal mutation payload persisted before the original attempt.
-    /// </summary>
-    /// <param name="operation">Operation whose stored payload JSON is loaded.</param>
-    /// <returns>The exact payload, or <c>null</c> when it is missing or corrupt.</returns>
-    private static XuiV3ClientPayload RebuildTenantPayloadForOperation(XuiV3RenewalOperation operation)
-    {
-        if (string.IsNullOrWhiteSpace(operation.MutationPayloadJson))
-            return null;
-
-        try
-        {
-            return JsonConvert.DeserializeObject<XuiV3ClientPayload>(operation.MutationPayloadJson);
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    /// <summary>
-    /// Builds a minimal client view from the stored tenant payload for fulfillment rendering.
-    /// </summary>
-    /// <param name="payload">Stored absolute payload that was applied to the panel.</param>
-    /// <returns>A detached client mirroring the payload fields, or <c>null</c> when the payload is missing.</returns>
-    private static XuiV3Client BuildTenantMirroredClientForPayload(XuiV3ClientPayload payload)
-    {
-        if (payload == null)
-            return null;
-
-        return new XuiV3Client
-        {
-            Email = payload.Email,
-            SubId = payload.SubId,
-            TotalGB = payload.TotalGB,
-            ExpiryTime = payload.ExpiryTime,
-            Comment = payload.Comment,
-            Enable = payload.Enable,
-            TgId = payload.TgId,
-            Uuid = payload.Uuid,
-            Traffic = new XuiV3ClientTraffic { Email = payload.Email, TotalGB = payload.TotalGB, ExpiryTime = payload.ExpiryTime, Enable = payload.Enable }
-        };
-    }
-
-    /// <summary>
-    /// Bounds a tenant panel rejection message for storage on the renewal operation row.
-    /// </summary>
-    /// <param name="panelMessage">Raw panel message.</param>
-    /// <returns>A bounded sanitized message safe for the private diagnostics column.</returns>
-    private static string SanitizeTenantRenewalFailure(string panelMessage)
-    {
-        var value = string.IsNullOrWhiteSpace(panelMessage)
-            ? "panel rejected the renewal"
-            : panelMessage.Trim();
-        return value.Length <= 500 ? value : value[..500];
-    }
-
-    /// <summary>
     /// Runs the shared post-renewal activation step for one tenant storefront renewal so a renewed customer account is
     /// never left disabled in the panel that already holds the new expiry and quota.
     /// </summary>
     /// <param name="serverInfo">Configured XUI v3 panel descriptor used for the renewal that just applied.</param>
     /// <param name="operation">
-    /// Durable tenant renewal operation whose tenant-scoped <c>TargetEmail</c> identifies the tenant's panel client and
-    /// whose status is the authoritative "the panel accepted this renewal" signal. A non-applied operation makes the
-    /// step a no-op so a rejected renewal can never switch a customer account on.
+    /// Durable tenant operation whose pinned email, UUID, quota and expiry must still match the foreground write.
+    /// The caller may never reuse a different tenant's account or order for this repair.
     /// </param>
     /// <param name="actorTelegramUserId">
-    /// Numeric Telegram id of the paying customer who triggered the renewal, or <c>0</c> for a background path. It is
-    /// recorded for audit only.
+    /// Numeric Telegram id of the customer in the original foreground confirmation, used for audit only.
     /// </param>
     /// <param name="cancellationToken">Token that cancels the panel reads and the enable update.</param>
     /// <returns>
@@ -15780,9 +15396,9 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// The enable update preserves the panel client's existing owner, so a tenant customer who renews an account that
     /// belongs to another Telegram user never becomes its owner. The target email comes from the tenant-scoped operation
     /// row, so the step can only ever touch the account of the tenant that owns that operation, and no wallet, ledger,
-    /// order, reminder, or notification state is written. The step is idempotent, so a repeated payment callback or a
-    /// recovery retry performs no second enable when the panel already reports the client enabled.
+    /// order, reminder, or notification state is written. Recovery and duplicate callbacks never call this helper.
     /// </remarks>
+    /// <example><code>await EnsureTenantRenewedClientEnabledAsync(serverInfo, applied, buyerId, token);</code></example>
     private Task<XuiV3RenewalActivationResult> EnsureTenantRenewedClientEnabledAsync(
         ServerInfo serverInfo,
         XuiV3RenewalOperation operation,
@@ -15793,13 +15409,16 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
                 serverInfo,
                 _configuration,
                 operation.TargetEmail,
+                operation.TargetUuid,
+                operation.TargetTotalBytes,
+                operation.TargetExpiryTime,
                 RenewalApplied: string.Equals(
                     operation.Status,
                     XuiV3RenewalOperationStatuses.Applied,
                     StringComparison.Ordinal),
                 RenewalKind: "tenant-renew",
                 ActorTelegramUserId: actorTelegramUserId,
-                Logger: _logger));
+                Logger: _logger), cancellationToken);
 
     /// <summary>
     /// Completes the one-time tenant renewal fulfillment after the XUI mutation is applied exactly once.
@@ -15811,19 +15430,23 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// <param name="selection">Renewal plan selection stored on the order.</param>
     /// <param name="source">Settlement source such as IPN, manual check, or assistant confirmation.</param>
     /// <param name="debitOwnerBaseCost">Whether the owner is debited base cost instead of credited profit.</param>
-    /// <param name="client">Fresh panel client whose fields mirror the applied payload.</param>
-    /// <param name="renewal">Renewal calculation used for reset and display values.</param>
+    /// <param name="client">Fresh account or immutable identity projection for the existing tenant order.</param>
+    /// <param name="renewal">Original signed expiry and quota terms used only for the completed order snapshot.</param>
     /// <param name="renewalOperation">
     /// Applied durable operation whose account lock is released only after order settlement is persisted.
     /// </param>
     /// <param name="operationTiming">Active operation timer used for audits.</param>
-    /// <param name="cancellationToken">Token that cancels panel, users.db, ledger, and Telegram operations.</param>
+    /// <param name="cancellationToken">Token for financial stores, website observations and notification intents.</param>
     /// <returns>The settlement result; the order-level ledger uniqueness prevents any duplicate settlement.</returns>
     /// <remarks>
     /// The fulfilled order durably records bot-wallet before/after and read-only Gozargah website-wallet observations
     /// before the renewal operation lock is released. A later gateway audit reads those saved values, never today's
-    /// balances; website-wallet reads do not debit the owner for platform-gateway payments.
+    /// balances; website-wallet reads do not debit the owner for platform-gateway payments. This tail never writes
+    /// to the panel. The order, owner ledger and delivery intents are committed together before releasing the lock.
+    /// Only the original account customer may receive a subscription URL or have it mirrored to the store.
+    /// Other payers receive the non-sensitive renewal receipt without changing account ownership.
     /// </remarks>
+    /// <example><code>await CompleteTenantRenewalFulfillmentAsync(order, owner, customer, tenant, selection, source, debitBase, client, renewal, operation, timing, token);</code></example>
     private async Task<NowPaymentsSettlementResult> CompleteTenantRenewalFulfillmentAsync(
         TenantBotOrder order,
         CredUser owner,
@@ -15840,19 +15463,6 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     {
         var serverInfo = BuildConfiguredPanelServerInfo();
         var fulfillmentCommitted = false;
-        var trafficResetApplied = !renewal.ShouldResetTraffic ||
-                                  await RESETTENANTRENEWEDTRAFFICASYNC(
-                                      serverInfo,
-                                      client.Email,
-                                      cancellationToken);
-
-        await _volumeReminderStateStore.TryBeginNewCycleAfterRenewalAsync(
-            serverInfo,
-            client,
-            renewal,
-            trafficResetApplied,
-            cancellationToken);
-
         client.TotalGB = renewal.Payload.TotalGB;
         client.ExpiryTime = renewal.Payload.ExpiryTime;
         client.Comment = renewal.Payload.Comment;
@@ -15872,20 +15482,7 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
         RecordTenantOwnerSiteWalletSnapshots(order, settlement);
         order.PaymentStatus = TenantBotOrderStatuses.Fulfilled;
         order.FulfillmentSource = source;
-        order.CreatedAccountEmail = client.Email;
-        order.CreatedSubLink = ApiServicev3.BuildSubscriptionLink(serverInfo, client.SubId ?? client.Email);
-        order.CreatedAccountJson = JsonConvert.SerializeObject(new XuiV3AccountCreationResult
-        {
-            Success = true,
-            Email = client.Email,
-            SubId = client.SubId,
-            SubLink = order.CreatedSubLink,
-            TrafficGb = renewal.RenewedTrafficGb,
-            TrafficBytes = renewal.TotalBytesAfterRenew,
-            ExpiryTime = renewal.UpdatedExpiryTime,
-            DurationDays = renewal.FinalDurationDays,
-            Comment = renewal.Payload.Comment
-        });
+        var ownedByCustomer = RenewalDelivery.Stage(order, client, renewal, serverInfo);
         order.FulfilledAtUtc = DateTime.UtcNow;
         order.UpdatedAtUtc = DateTime.UtcNow;
         await CLEARTENANTORDERFULFILLMENTERRORASYNC(order, cancellationToken);
@@ -15923,17 +15520,19 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
             await OBSERVETENANTFUNDINGSETTLEMENTBESTEFFORTASYNC(tenant, settlement, cancellationToken);
             var coreTiming = operationTiming.Snapshot();
 
-            await QueueGozargahSyncBestEffortAsync(
-                "tenant-renew",
-                () => _gozargahSiteSyncService.QueueUpdateAsync(
-                    order.OwnerTelegramUserId,
-                    order.CustomerTelegramUserId,
-                    client,
-                    serverInfo,
-                    order.OrderId,
-                    order.TenantBotId,
-                    cancellationToken,
-                    deferSend: true));
+            // Paying a different store's renewal cannot transfer a subscription into the paying store's website.
+            if (ownedByCustomer)
+                await QueueGozargahSyncBestEffortAsync(
+                    "tenant-renew",
+                    () => _gozargahSiteSyncService.QueueUpdateAsync(
+                        order.OwnerTelegramUserId,
+                        order.CustomerTelegramUserId,
+                        client,
+                        serverInfo,
+                        order.OrderId,
+                        order.TenantBotId,
+                        cancellationToken,
+                        deferSend: true));
 
             var callbackTotal = operationTiming.TotalElapsed;
             LOGTENANTORDER(order, owner, customer, source, "renew-fulfilled", settlement, coreTiming, notificationQueueElapsed);
@@ -15971,89 +15570,6 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
         XuiV3RenewalOperation renewalOperation,
         CancellationToken cancellationToken)
         => _renewalOperationStore.MarkSettledAsync(renewalOperation, cancellationToken);
-
-    /// <summary>
-    /// Resets traffic counters after a tenant renewal when the shared renewal policy requires it.
-    /// </summary>
-    /// <param name="serverInfo">Configured XUI v3 panel descriptor.</param>
-    /// <param name="email">XUI client email whose counters should be reset.</param>
-    /// <param name="cancellationToken">Cancellation token for panel API calls.</param>
-    /// <returns>
-    /// <c>true</c> when the primary reset endpoint or the zero-counter fallback succeeds; otherwise <c>false</c>. The
-    /// caller uses this only to record conservative post-renewal reminder usage and retains existing fulfillment rules.
-    /// </returns>
-    /// <remarks>
-    /// This method changes only panel traffic counters. It does not write tenant orders, owner wallets, ledgers, or
-    /// reminder state; those effects remain owned by their existing callers.
-    /// </remarks>
-    private async Task<bool> RESETTENANTRENEWEDTRAFFICASYNC(
-        ServerInfo serverInfo,
-        string email,
-        CancellationToken cancellationToken)
-    {
-        var resetResponse = await ApiServicev3.ResetClientTrafficAsync(serverInfo, _configuration, email, cancellationToken);
-        if (resetResponse.Success)
-            return true;
-
-        var fallbackResponse = await ApiServicev3.UpdateClientTrafficAsync(
-            serverInfo,
-            _configuration,
-            email,
-            0,
-            0,
-            cancellationToken);
-        return fallbackResponse.Success;
-    }
-
-    /// <summary>
-    /// Sends the customer-facing success message for a fulfilled tenant renewal order.
-    /// </summary>
-    /// <param name="order">
-    /// Fulfilled tenant renewal order containing tenant id, customer chat id, payment amount in toman, account email,
-    /// order id, and subscription link. The order must already be persisted as fulfilled.
-    /// </param>
-    /// <param name="renewal">
-    /// Shared renewal result that was successfully applied to XUI. Its exact added traffic, total quota, reset flag,
-    /// and final duration are safe to include in the customer notification.
-    /// </param>
-    /// <param name="cancellationToken">Token that cancels only the best-effort Telegram delivery operation.</param>
-    /// <returns>A task that completes after the best-effort tenant-bot notification attempt.</returns>
-    /// <remarks>
-    /// Notification failure is logged and does not roll back account renewal or financial settlement. Unlimited text
-    /// reports the exact selected traffic added, or the replacement traffic when the expired account was reset.
-    /// </remarks>
-    private async Task SENDTENANTRENEWSUCCESSASYNC(
-        TenantBotOrder order,
-        XuiV3RenewalCalculation renewal,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            var text =
-                "✅ <b>اکانت شما با موفقیت تمدید شد.</b>\n\n" +
-                $"اکانت: <code>{Html(order.CreatedAccountEmail)}</code>\n" +
-                $"شماره سفارش: <code>{Html(order.OrderId)}</code>\n" +
-                $"مبلغ پرداختی: <code>{Html(order.SalePriceToman.FormatCurrency())}</code>\n" +
-                (renewal.IsUnlimited
-                    ? renewal.ShouldResetTraffic
-                        ? $"حجم جدید بعد از ریست مصرف: <code>{Html(renewal.RenewedTrafficGb.ToString(CultureInfo.InvariantCulture))} GB</code>\n"
-                        : $"حجم اضافه: <code>{Html(renewal.RenewedTrafficGb.ToString(CultureInfo.InvariantCulture))} GB</code>\n" +
-                          $"حجم کل بعد از تمدید: <code>{Html(XuiV3PurchaseService.FormatTrafficSize(renewal.TotalBytesAfterRenew))}</code>\n"
-                    : $"حجم تمدید: <code>{Html(renewal.RenewedTrafficGb.ToString(CultureInfo.InvariantCulture))} GB</code>\n") +
-                $"مدت نهایی: <code>{Html(renewal.FinalDurationDays <= 0 ? "نامحدود" : renewal.FinalDurationDays + " روز")}</code>\n" +
-                $"ساب‌لینک: <code>{Html(order.CreatedSubLink)}</code>";
-
-            await _botClientProvider.GetClient(order.TenantBotId).SendMessage(
-                order.CustomerChatId,
-                text,
-                parseMode: ParseMode.Html,
-                cancellationToken: cancellationToken);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Tenant renewal success notification failed. orderId={OrderId}", order.OrderId);
-        }
-    }
 
     /// <summary>
     /// Reloads a tenant renewal target and verifies its email-plus-UUID lock or the legacy storefront-owner fallback.
@@ -16166,17 +15682,17 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
         if (!response.Success)
             return null;
 
-        var normalizedUuid = XuiV3RenewalOperationStore.NormalizeUuid(authorizedClient.Uuid);
-        var normalizedEmail = XuiV3RenewalOperationStore.NormalizeEmail(authorizedClient.Email);
+        var normalizedUuid = Adminbot.Domain.Renewals.RenewalIdentity.NormalizeUuid(authorizedClient.Uuid);
+        var normalizedEmail = Adminbot.Domain.Renewals.RenewalIdentity.NormalizeEmail(authorizedClient.Email);
         var matches = (response.Obj ?? new List<XuiV3Client>())
             .Where(x =>
                 string.Equals(
-                    XuiV3RenewalOperationStore.NormalizeEmail(x.Email),
+                    Adminbot.Domain.Renewals.RenewalIdentity.NormalizeEmail(x.Email),
                     normalizedEmail,
                     StringComparison.Ordinal) &&
                 (string.IsNullOrEmpty(normalizedUuid) ||
                  string.Equals(
-                     XuiV3RenewalOperationStore.NormalizeUuid(x.Uuid),
+                     Adminbot.Domain.Renewals.RenewalIdentity.NormalizeUuid(x.Uuid),
                      normalizedUuid,
                      StringComparison.Ordinal)))
             .Take(2)

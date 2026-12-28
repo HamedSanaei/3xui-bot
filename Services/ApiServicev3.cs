@@ -1193,6 +1193,7 @@ public class ApiServicev3
     /// <param name="expectedOwnerTelegramUserId">Optional numeric Telegram owner fallback, not a payment actor.</param>
     /// <param name="cancellationToken">Cancels the one panel write, never requests a replay.</param>
     /// <param name="listClient">Optional supplemental list fields for existing system callers only.</param>
+    /// <param name="retryMode">Normal toggle policy by default; renewal passes NoAutomaticRetry to prevent an email-bound replay.</param>
     /// <param name="email">Optional original system lookup name; management uses the verified client's name.</param>
     /// <returns>Panel update outcome. Does not touch wallets, orders or local account state.</returns>
     /// <remarks>Do not pass untrusted callback data or substitute another identity after verification.</remarks>
@@ -1200,7 +1201,8 @@ public class ApiServicev3
     internal static Task<XuiV3ApiResponse<JToken>> SetVerifiedClientEnabledAsync(
         ServerInfo serverInfo, IConfiguration configuration, XuiV3Client client, bool enable,
         long? expectedOwnerTelegramUserId, CancellationToken cancellationToken,
-        XuiV3Client listClient = null, string email = null)
+        XuiV3Client listClient = null, string email = null,
+        XuiV3RequestRetryMode retryMode = XuiV3RequestRetryMode.IdempotentMutation)
     {
         email ??= client.Email;
         var source = listClient ?? client;
@@ -1226,7 +1228,7 @@ public class ApiServicev3
             Extra = client.Extra ?? source.Extra
         };
 
-        return UpdateClientAsync(serverInfo, configuration, email, updatePayload, cancellationToken);
+        return UpdateClientAsync(serverInfo, configuration, email, updatePayload, cancellationToken, retryMode);
     }
 
     private static long ResolveClientTelegramUserId(

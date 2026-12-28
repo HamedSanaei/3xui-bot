@@ -104,6 +104,13 @@ can read panel identities but cannot create again. The ledger worker uses a proj
 durable Telegram send claim with no acknowledgement is not a fresh slot. Tenant attempts keep their
 existing keys and share the same conservative evidence classification. See [restart tests](../../Adminbot.Tests/OwnedOrderTests.cs).
 
+Phase 13 separates [renewal target and evidence](../../src/Adminbot.Domain/Renewals) from the menu:
+- [RenewalAdmission](../../src/Adminbot.Persistence/Renewals/RenewalAdmission.cs) checks UUID and legacy
+  email fallback in one writer transaction. [RenewalDispatch](../../Services/Renewals/RenewalDispatch.cs) is
+  the one-shot foreground sender. [Recovery policy and settlement](../../src/Adminbot.Application/Renewals)
+  have no dependency on that sender. [Adapters](../../Services/Renewals) restore original terms and
+  reconcile exact local/site receipts or the original paid tenant order. No replay for missing evidence.
+
 For pricing, [the catalog adapter](../../Services/XuiV3PurchaseService.cs) resolves eligibility and
 two rates from one catalog. [Domain pricing](../../src/Adminbot.Domain/Pricing) handles unit arithmetic;
 [StorefrontQuote](../../src/Adminbot.Application/Pricing/StorefrontQuote.cs) computes a gross selling

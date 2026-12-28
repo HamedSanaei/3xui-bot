@@ -1,7 +1,7 @@
 using Adminbot.Domain;
 using Newtonsoft.Json;
 using Xunit;
-using Outcome = XuiV3RenewalOperationStore.RecoveryOutcome;
+using Outcome = Adminbot.Domain.Renewals.RecoveryOutcome;
 
 /// <summary>Characterizes read-only renewal evidence independently of Telegram, settlement and the panel transport.</summary>
 /// <remarks>All values are synthetic. The comparison never grants a new mutation claim or performs a debit.</remarks>
@@ -31,12 +31,29 @@ public sealed class RenewalEvidenceTests
         var operation = new XuiV3RenewalOperation
         {
             TargetEmail = target.Email, TargetUuid = target.Uuid, RecoveryEligible = true,
+            ExpectedTotalBytesBefore = observed.TotalGB, ExpectedExpiryTimeBefore = observed.ExpiryTime,
             TargetTotalBytes = target.TotalGB, TargetExpiryTime = target.ExpiryTime,
             PreMutationSnapshotJson = XuiV3RenewalOperationStore.BuildPreMutationSnapshotJson(observed),
             MutationPayloadJson = JsonConvert.SerializeObject(target)
         };
 
         Assert.Equal(Outcome.DefinitelyPreMutation, XuiV3RenewalOperationStore.CompareRenewalState(observed, operation).Outcome);
+        // A malformed snapshot must never prove a negative and release an ambiguous account.
+        var exact = operation.PreMutationSnapshotJson;
+        foreach (var broken in new[]
+        {
+            exact.Replace("\"Enable\":false", "\"Enable\":\"false\"", StringComparison.Ordinal),
+            exact.Insert(1, "\"Enable\":true,"),
+            exact.Insert(1, "\"enable\":false,")
+        })
+        {
+            operation.PreMutationSnapshotJson = broken;
+            Assert.Equal(Outcome.Unavailable, XuiV3RenewalOperationStore.CompareRenewalState(observed, operation).Outcome);
+        }
+        operation.PreMutationSnapshotJson = exact;
+        operation.ExpectedTotalBytesBefore++;
+        Assert.Equal(Outcome.Unavailable, XuiV3RenewalOperationStore.CompareRenewalState(observed, operation).Outcome);
+        operation.ExpectedTotalBytesBefore--;
         observed.TotalGB = target.TotalGB;
         Assert.Equal(Outcome.PartiallyApplied, XuiV3RenewalOperationStore.CompareRenewalState(observed, operation).Outcome);
         observed.ExpiryTime = target.ExpiryTime;

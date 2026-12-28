@@ -90,6 +90,16 @@
   `XuiV3BotFlowService.Purchases` handles follow-up; lost acknowledgements stay uncertain. A legacy started
   creation lacking route evidence needs review. Tenant generations use the same `PurchaseBatch` classifier;
   only explicit rejection can allow a fresh authorized generation. See `OwnedOrderTests`.
+- Phase 13: `Domain/Renewals` freezes a single-clock target and compares signed expiry, quota, identity and
+  controlled metadata; `Persistence/Renewals` covers UUID and fallback admission in a single writer transaction.
+  `Application/Renewals` owns automatic hold/release decisions and owned debit authorization. `Services/Renewals`
+  separates the foreground single POST from journal-only owned and tenant recovery. Site or local receipts may
+  finish an interrupted projection; missing evidence never authorizes another debit. See `RenewalRestartTests`.
+  `RenewalFollowUp` verifies the acknowledged identity, quota and expiry before foreground activation or reset.
+  `Services/Orders/TenantBotService.PaymentEvidence.cs` binds renewal payments to the store, seller, payer,
+  reverse row id and gross sale before fees. `RenewalDelivery` guards initial delivery and resends: external or
+  unbound historical renewals get a receipt, not the private account card. Never mirror an external account
+  into the paying profile. Profit origin always comes from the durable order, even outside a bot session.
 
 - Issues #9/#11 connection guide: `ConnectionGuideFlow` renders the shared Android/v2rayNG, iOS/V2Box and Windows/v2rayN
   chooser for owned and tenant home menus, legacy installation entries and new-purchase delivery. The guide opens a
@@ -547,17 +557,17 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
 - Owned purchase/renewal insufficient-balance messages expose `wallet:charge`. The dispatcher trusts only the callback sender, clears that bot's persisted state plus its in-memory XUI selection, edits the source message, and opens the same live-gateway charge menu as `💰شارژ حساب کاربری`; tenant storefronts never receive this shortcut.
 - `Services/XuiV3RenewalPolicy.cs`: central renewal payload calculation for metered, national, and unlimited accounts.
 - `Services/XuiV3RenewalClientActivation.cs`: the single post-renewal activation step shared by owned-bot customer,
-  tenant storefront, and super-admin renewals plus both crash-recovery settlements. It reads the panel client after the
+  tenant storefront, and super-admin foreground renewals only. It reads the panel client after the
   accepted renewal mutation, does nothing when the client is already enabled, and otherwise clears a remaining disable
   flag through the ordinary enable update, then proves the state by read-back. A renewal the panel did not accept, an
   unreadable client, and a panel failure never mutate anything; the outcome is a closed-vocabulary status recorded in
   audit fields and operator warnings. Quota, expiry, identity, and ownership are preserved and the step is idempotent.
-- `Services/XuiV3RenewalOperationStore.cs` + `Domain/XuiV3RenewalOperation.cs`: durable exactly-once renewal saga in
+- `Services/XuiV3RenewalOperationStore.cs` + `src/Adminbot.Domain/Renewals/XuiV3RenewalOperation.cs`: durable renewal saga in
   `users.db`. `MutationStartedAtUtc` is persisted immediately before the only permitted `UpdateClient` POST; processing
   or ambiguous operations are never replayed, even when GET temporarily shows the target absent. A filtered unique
   `AccountLockKey` prefers normalized panel UUID and falls back to normalized email, and remains held for pending,
-  processing, ambiguous/manual-review, and applied-but-unsettled work. It is cleared only by definitive panel rejection
-  or successful settlement. `Services/XuiV3RenewalRecoveryService.cs` claims durable recovery leases, performs GET-only
+  processing, ambiguous/manual-review, and applied-but-unsettled work. Only a proven failure (including an expired
+  pre-dispatch lease), reviewed abandonment or successful settlement releases it. Recovery leases permit GET-only
   detailed reconciliation with bounded exponential backoff, settles recovered owned/tenant operations through their
   existing idempotency boundaries, and escalates unavailable evidence after 12 attempts/24 hours. Migration
   `20260820061906_AddXuiV3RenewalRecoverySafetyBoundary` sets `RecoveryEligible=false` and parks every historical
@@ -845,8 +855,8 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
 - Super-admin manual NOWPayments checks are provider re-checks only: local code must not set `finished` or credit balances unless NOWPayments returns a paid status (`finished`, `confirmed`, or `sending`).
 - 3x-ui disables a client when it expires or exhausts its quota, and `enable` is the panel's only instantaneous
   admission gate, so a renewal that merely raised quota and expiry could leave a paid account switched off. Every v3
-  renewal entry point (owned customer, tenant storefront, super-admin, and both crash-recovery settlements) therefore
-  runs the shared `XuiV3RenewalClientActivation` step after the accepted panel mutation and before the financial tail.
+  directly acknowledged foreground renewal (owned customer, tenant storefront, super-admin) therefore runs
+  `XuiV3RenewalClientActivation` before settlement. Worker or delayed GET recovery never resets or activates.
   An unproven activation is a warning plus audit evidence only: it never changes renewal, settlement, or Telegram
   outcomes, and the traffic reset that may follow can only enable or admit a client, never disable one. The legacy v2
   renewal path in `Services/ApiService.cs` already sends `Enable = true` and is outside this v3 step.

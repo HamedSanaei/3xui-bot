@@ -1,3 +1,6 @@
+using Adminbot.Application.Renewals;
+using Adminbot.Domain.Renewals;
+using Adminbot.Services.Renewals;
 using Adminbot.Application.Orders;
 using Adminbot.Domain.Orders;
 using Adminbot.Services.Orders;
@@ -96,7 +99,10 @@ public partial class XuiV3BotFlowService
     private readonly AppConfig _appConfig;
     private readonly ILogger<XuiV3BotFlowService> _logger;
     private readonly UserActivityLogService _activityLog;
+    /// <summary>Trial delivery audit journal; monetary renewal projections use their own funding port.</summary>
     private readonly WalletLedgerService _walletLedgerService;
+    /// <summary>Shared owned debit use case; no plan or balance is recomputed during recovery.</summary>
+    private readonly SettleOwnedRenewal _renewalSettlement;
     private readonly GozargahSiteSyncService _gozargahSiteSyncService;
     private readonly BotContextAccessor _botContextAccessor;
     private readonly XuiV3LinkChangeOperationStore _linkChangeOperationStore;
@@ -178,6 +184,7 @@ public partial class XuiV3BotFlowService
     /// <param name="purchaseJournal">Persistent owned sale and Telegram claim store. Required for payment actions, optional in read-only test compositions.</param>
     /// <param name="purchaseExecution">Owned order creation and recovery adapter, required to execute a sale.</param>
     /// <param name="purchaseSettlement">Receipt-driven settlement use case, required to fund and release a purchase.</param>
+    /// <param name="renewalSettlement">Required for owned renewals; optional only in isolated non-financial menu fixtures.</param>
     /// <param name="appConfig">Required singleton startup options supplying the nonnegative colleague daily free-test count; not rebound per Telegram execution.</param>
     /// <param name="phoneVerification">Optional live phone policy for owned sales bots. Without it, existing phone checks require a verified number.</param>
     /// <param name="clientDownloadAvailability">Optional live global switch for purchase delivery. Null shows the guide without downloads.</param>
@@ -213,7 +220,8 @@ public partial class XuiV3BotFlowService
         IClientDownloadAvailability clientDownloadAvailability = null,
         OwnedPurchaseJournal purchaseJournal = null,
         OwnedPurchaseExecution purchaseExecution = null,
-        SettleOwnedPurchase purchaseSettlement = null)
+        SettleOwnedPurchase purchaseSettlement = null,
+        SettleOwnedRenewal renewalSettlement = null)
     {
         _purchaseService = purchaseService;
         _sessionStore = sessionStore;
@@ -224,6 +232,7 @@ public partial class XuiV3BotFlowService
         _logger = logger;
         _activityLog = activityLog;
         _walletLedgerService = walletLedgerService;
+        _renewalSettlement = renewalSettlement;
         _gozargahSiteSyncService = gozargahSiteSyncService;
         _botContextAccessor = botContextAccessor;
         _linkChangeOperationStore = linkChangeOperationStore;
@@ -1881,15 +1890,14 @@ public partial class XuiV3BotFlowService
     /// </param>
     /// <param name="mainReplyMarkup">Owned-bot main keyboard restored after the renewal flow finishes.</param>
     /// <param name="cancellationToken">
-    /// Token that cancels Telegram, XUI, website, ledger, and state operations. If it is already cancelled after a
-    /// successful XUI update and failed website debit, the compensating local debit and ledger use a non-cancelled token
-    /// so cancellation cannot leave the renewal unpaid.
+    /// Cancels Telegram, XUI and financial work. Recovery observes the persisted mutation and settlement markers;
+    /// cancellation after an uncertain website debit never authorizes local compensation.
     /// </param>
     /// <returns>A task that completes after renewal, financial settlement, audit logging, and customer notification.</returns>
     /// <remarks>
     /// XUI is updated before a website-wallet debit because the website must not be charged for a failed renewal.
-    /// To prevent a successful XUI renewal from becoming free, any unavailable, insufficient, failed, or exceptional
-    /// website debit falls back to the bot wallet and may make it negative. Explicit bot/site bans do not use fallback.
+    /// Only an unavailable website wallet before dispatch permits a fallback to the bot wallet, which may become
+    /// negative. An uncertain site send stays locked. Duplicate callbacks settle only from the original payer's terms.
     /// The bot-wallet mutation and users.db ledger append are separate database operations; the ledger records the
     /// actual before/after balance and provider so administrators can audit the compensation path. When the selected
     /// bot wallet is insufficient, the customer receives an inline shortcut to the owned-wallet charge flow. After
@@ -1908,7 +1916,9 @@ public partial class XuiV3BotFlowService
     /// Existing operation lookup precedes unfunded balance/site-wallet prechecks, since an already-applied renewal
     /// is a settlement obligation and must not be rejected as a new purchase using the payer's current balance.
     /// A fresh operation revalidates the selected service family against the exact panel target before mutation or settlement.
+    /// Recovery is read-only against XUI, even for activation and traffic reset.
     /// </remarks>
+    /// <example><code>await CompleteRenewAsync(botClient, message, buyer, state, menu, token);</code></example>
     private async Task CompleteRenewAsync(
         ITelegramBotClient botClient,
         Message message,
@@ -1937,7 +1947,7 @@ public partial class XuiV3BotFlowService
         {
             using var recoveryTiming = XuiOperationTiming.Start();
             await HandleExistingOwnedRenewalOperationAsync(
-                botClient, message, credUser, user, mainReplyMarkup, service, resolved, useSiteWallet,
+                botClient, message, credUser, user,
                 existingOperation, recoveryTiming, cancellationToken);
             return;
         }
@@ -1973,10 +1983,9 @@ public partial class XuiV3BotFlowService
             return;
         }
 
-        GozargahSiteWalletEligibility siteWalletEligibility = null;
         if (useSiteWallet)
         {
-            siteWalletEligibility = await _gozargahSiteSyncService.CheckSiteWalletEligibilityAsync(
+            var siteWalletEligibility = await _gozargahSiteSyncService.CheckSiteWalletEligibilityAsync(
                 credUser.TelegramUserId,
                 resolved.PriceToman,
                 cancellationToken);
@@ -2109,10 +2118,6 @@ public partial class XuiV3BotFlowService
                     message,
                     credUser,
                     user,
-                    mainReplyMarkup,
-                    service,
-                    resolved,
-                    useSiteWallet,
                     racedOperation,
                     operationTiming,
                     cancellationToken);
@@ -2128,10 +2133,6 @@ public partial class XuiV3BotFlowService
                 message,
                 credUser,
                 user,
-                mainReplyMarkup,
-                service,
-                resolved,
-                useSiteWallet,
                 renewalOperation,
                 operationTiming,
                 cancellationToken);
@@ -2155,152 +2156,48 @@ public partial class XuiV3BotFlowService
             return;
         }
 
-        if (!await _renewalOperationStore.MarkMutationStartedAsync(renewalOperation, cancellationToken))
+        var write = await RenewalDispatch.SendOnceAsync(_renewalOperationStore, serverInfo, _configuration,
+            renewalOperation, cancellationToken);
+        if (write == RenewalWrite.ClaimLost)
         {
-            await HandleExistingOwnedRenewalOperationAsync(
-                botClient, message, credUser, user, mainReplyMarkup, service, resolved, useSiteWallet,
+            var current = await _renewalOperationStore.GetByKeyAsync(renewalOperationKey, cancellationToken);
+            await HandleExistingOwnedRenewalOperationAsync(botClient, message, credUser, user,
+                current ?? renewalOperation, operationTiming, cancellationToken);
+            return;
+        }
+
+        if (write is RenewalWrite.Rejected or RenewalWrite.Uncertain)
+        {
+            var rejected = write == RenewalWrite.Rejected;
+            await _activityLog.LogWarningAsync(
+                rejected ? "xui_v3_account_renew_failed" : "xui_v3_renew_ambiguous", credUser, false,
+                new Dictionary<string, object>
+                {
+                    ["renewalOperationId"] = renewalOperation.OperationId,
+                    ["serviceKey"] = service.Key, ["clientId"] = client.Id,
+                    ["result"] = rejected ? "panel-update-rejected" : "panel-update-uncertain"
+                }, cancellationToken);
+            LogXuiOperationOutcome("تمدید اکانت نسخه ۳",
+                rejected ? "پنل تمدید را رد کرد" : "نتیجه پنل مبهم؛ تمدید تکراری اجرا نشد",
+                credUser, operationTiming, source: "renew");
+            await SendOwnedRenewTerminalAsync(botClient, message.Chat.Id, user,
+                rejected
+                    ? "تمدید در پنل انجام نشد. لطفاً دوباره تلاش کنید."
+                    : XuiV3RenewalBlockingNoticeBuilder.Build(renewalOperation).Text,
+                cancellationToken);
+            return;
+        }
+
+        if (write == RenewalWrite.Observed)
+        {
+            // A GET proves only the admitted update. Never reset counters or re-enable a client on recovery.
+            await HandleExistingOwnedRenewalOperationAsync(botClient, message, credUser, user,
                 renewalOperation, operationTiming, cancellationToken);
             return;
         }
 
-        var mutationSucceeded = false;
-        try
-        {
-            // The renewal mutation is sent exactly once with the absolute target; it is never blindly retried.
-            var updateResponse = await ApiServicev3.UpdateClientAsync(
-                serverInfo,
-                _configuration,
-                client.Email,
-                payload,
-                cancellationToken,
-                XuiV3RequestRetryMode.NoAutomaticRetry);
-            mutationSucceeded = updateResponse.Success;
-            if (!mutationSucceeded)
-            {
-                await _renewalOperationStore.MarkFailedAsync(
-                    renewalOperation,
-                    SanitizeRenewalFailure(updateResponse.Msg),
-                    cancellationToken);
-
-                await _activityLog.LogWarningAsync(
-                    "xui_v3_account_renew_failed",
-                    credUser,
-                    false,
-                    new Dictionary<string, object>
-                    {
-                        ["renewalOperationId"] = renewalOperation.OperationId,
-                        ["serviceKey"] = service.Key,
-                        ["clientId"] = client.Id,
-                        ["result"] = "panel-update-rejected"
-                    },
-                    cancellationToken);
-
-                LogXuiOperationOutcome(
-                    "تمدید اکانت نسخه ۳",
-                    "پنل تمدید را رد کرد",
-                    credUser,
-                    operationTiming,
-                    accountEmail: client.Email,
-                    source: "renew");
-
-                await SendOwnedRenewTerminalAsync(
-                    botClient,
-                    message.Chat.Id,
-                    user,
-                    "تمدید در پنل انجام نشد. لطفاً دوباره تلاش کنید.",
-                    cancellationToken);
-                return;
-            }
-        }
-        catch (Exception ex) when (ApiServicev3.IsTransientXuiTransportException(ex, cancellationToken))
-        {
-            // Ambiguous timeout/network failure: never send another update. Read the panel back and compare its
-            // state with the stored absolute target; only then decide applied versus ambiguous.
-            var (comparison, _) = await _renewalOperationStore.RecoverByReadBackAsync(
-                renewalOperation,
-                serverInfo,
-                _configuration,
-                cancellationToken);
-            if (comparison.Outcome == XuiV3RenewalOperationStore.RecoveryOutcome.Applied)
-            {
-                mutationSucceeded = true;
-                _logger.LogInformation(
-                    "XUI v3 renewal recovered after an ambiguous timeout; the panel already holds the target. renewalOperationId={RenewalOperationId}, accountEmail={AccountEmail}",
-                    renewalOperation.OperationId,
-                    client.Email);
-            }
-            else
-            {
-                var ambiguousReason = comparison.Outcome == XuiV3RenewalOperationStore.RecoveryOutcome.Unavailable
-                    ? "XUI update timed out and the read-back could not determine whether the renewal was applied."
-                    : "XUI update timed out and the read-back showed the target was not applied; the panel may still commit it later.";
-                await _renewalOperationStore.MarkAmbiguousAsync(
-                    renewalOperation,
-                    ambiguousReason,
-                    cancellationToken,
-                    comparison);
-
-                await _activityLog.LogWarningAsync(
-                    "xui_v3_renew_ambiguous",
-                    credUser,
-                    false,
-                    new Dictionary<string, object>
-                    {
-                        ["renewalOperationId"] = renewalOperation.OperationId,
-                        ["accountEmail"] = client.Email,
-                        ["serviceKey"] = service.Key,
-                        ["error"] = ex.Message ?? string.Empty
-                    },
-                    cancellationToken);
-
-                _logger.LogWarning(
-                    ex,
-                    "XUI v3 renewal outcome is ambiguous; the mutation will not be replayed. renewalOperationId={RenewalOperationId}, accountEmail={AccountEmail}",
-                    renewalOperation.OperationId,
-                    client.Email);
-
-                LogXuiOperationOutcome(
-                    "تمدید اکانت نسخه ۳",
-                    "نتیجه پنل مبهم؛ تمدید تکراری اجرا نشد",
-                    credUser,
-                    operationTiming,
-                    accountEmail: client.Email,
-                    source: "renew");
-
-                await SendOwnedRenewTerminalAsync(
-                    botClient,
-                    message.Chat.Id,
-                    user,
-                    "نتیجه تمدید در پنل هنوز قطعی نیست. درخواست به‌صورت خودکار بررسی می‌شود و برای جلوگیری از تمدید تکراری، تمدید جدید این اکانت موقتاً قفل است.",
-                    cancellationToken);
-                return;
-            }
-        }
-
-        if (!await _renewalOperationStore.MarkAppliedAsync(renewalOperation, cancellationToken))
-        {
-            // Another executor already applied this operation (concurrent duplicate or crash take-over).
-            await ReconcileAppliedOwnedRenewalAsync(
-                botClient,
-                message,
-                credUser,
-                user,
-                mainReplyMarkup,
-                service,
-                resolved,
-                useSiteWallet,
-                renewalOperation,
-                operationTiming,
-                cancellationToken);
-            return;
-        }
-
-        _logger.LogInformation(
-            "XUI v3 renewal applied exactly once. renewalOperationId={RenewalOperationId}, accountEmail={AccountEmail}, targetTotalBytes={TargetTotalBytes}, targetExpiryTime={TargetExpiryTime}",
-            renewalOperation.OperationId,
-            client.Email,
-            payload.TotalGB,
-            payload.ExpiryTime);
+        _logger.LogInformation("XUI v3 renewal applied exactly once. renewalOperationId={RenewalOperationId}",
+            renewalOperation.OperationId);
 
         await CompleteAppliedOwnedRenewalAsync(
             botClient,
@@ -2315,7 +2212,6 @@ public partial class XuiV3BotFlowService
             client,
             renewal,
             payload,
-            siteWalletEligibility,
             operationTiming,
             cancellationToken);
     }
@@ -2326,7 +2222,7 @@ public partial class XuiV3BotFlowService
     /// <param name="user">Bot-scoped renewal state containing the target email, UUID lock, and renewal session.</param>
     /// <param name="service">Resolved service definition that priced the renewal.</param>
     /// <param name="resolved">Resolved purchase containing traffic, duration, and price.</param>
-    /// <param name="credUser">Payer profile used only for the legacy intent fallback hash.</param>
+    /// <param name="credUser">Authenticated payer. The legacy hash shape is preserved; reuse is verified against the stored payer.</param>
     /// <returns>
     /// The session-based key when the confirm step has a renewal session, otherwise an intent-hash key so legacy
     /// in-flight confirmations still deduplicate.
@@ -2428,191 +2324,56 @@ public partial class XuiV3BotFlowService
         return created ? operation : null;
     }
 
-    /// <summary>
-    /// Resolves an already-existing renewal operation without sending any new XUI mutation.
-    /// </summary>
-    /// <param name="botClient">Telegram client of the active owned bot.</param>
-    /// <param name="message">Duplicate confirmation message.</param>
-    /// <param name="credUser">Payer profile.</param>
-    /// <param name="user">Bot-scoped renewal state.</param>
-    /// <param name="mainReplyMarkup">Owned-bot main keyboard.</param>
-    /// <param name="service">Resolved service definition.</param>
-    /// <param name="resolved">Resolved purchase containing price and plan.</param>
-    /// <param name="useSiteWallet">Whether the site wallet was selected.</param>
-    /// <param name="operation">Existing operation row returned by the deduplication lookup.</param>
-    /// <param name="operationTiming">Active operation timer used for audits.</param>
-    /// <param name="cancellationToken">Token that cancels Telegram, users.db, and panel operations.</param>
-    /// <returns>A task that completes after the duplicate confirmation is resolved without a second mutation.</returns>
-    /// <remarks>
-    /// Applied operations are reconciled (settlement and single log finish exactly once); ambiguous operations are
-    /// reconciled by a read-only read-back; failed operations are terminal; pending/processing operations with a
-    /// live or expired lease are reported as locked. Once a mutation may have started, reconciliation is GET-only and
-    /// no stored payload is ever replayed.
-    /// </remarks>
-    private async Task HandleExistingOwnedRenewalOperationAsync(
-        ITelegramBotClient botClient,
-        Message message,
-        CredUser credUser,
-        User user,
-        ReplyMarkup mainReplyMarkup,
-        XuiV3ServiceDefinition service,
-        XuiV3ResolvedPurchase resolved,
-        bool useSiteWallet,
-        XuiV3RenewalOperation operation,
-        XuiOperationTiming operationTiming,
+    /// <summary>Handles an existing owned renewal without repricing, changing payer or issuing a panel write.</summary>
+    /// <param name="botClient">Active owned Telegram client, never a tenant storefront.</param>
+    /// <param name="message">Original private confirmation supplying the reply chat.</param>
+    /// <param name="credUser">Authenticated Telegram payer, not necessarily the panel owner.</param>
+    /// <param name="user">Conversation isolated to this bot and payer; cleared only by terminal responses.</param>
+    /// <param name="operation">Persisted renewal bound to its immutable buyer, target, bot and price in toman.</param>
+    /// <param name="operationTiming">Elapsed time for this confirmation, excluding prior recovery delays.</param>
+    /// <param name="cancellationToken">Lifetime for read-only evidence, receipt settlement and Telegram delivery.</param>
+    /// <returns>Completion after one status response; no new mutation is scheduled.</returns>
+    /// <remarks>Legacy operation keys did not include the payer. A collision must never charge a different buyer.
+    /// Only a proven operation can settle. A concurrent worker owns its claim exclusively; duplicate responses do
+    /// not spend the customer's current wallet selection or perform activation or reset.</remarks>
+    /// <example><code>await HandleExistingOwnedRenewalOperationAsync(bot, message, buyer, user, row, timing, token);</code></example>
+    private async Task HandleExistingOwnedRenewalOperationAsync(ITelegramBotClient botClient, Message message,
+        CredUser credUser, User user, XuiV3RenewalOperation operation, XuiOperationTiming operationTiming,
         CancellationToken cancellationToken)
     {
-        switch (operation.Status)
+        if (operation.TelegramUserId != credUser.TelegramUserId || operation.BotId != BotContextAccessor.CurrentBotId ||
+            !string.IsNullOrEmpty(operation.TenantBotOrderId) ||
+            RenewalIdentity.NormalizeEmail(operation.TargetEmail) != RenewalIdentity.NormalizeEmail(user.ConfigLink) ||
+            (!string.IsNullOrWhiteSpace(user.RenewTargetUuid) &&
+             !RenewalIdentity.Matches(operation, user.RenewTargetUuid, user.ConfigLink)))
         {
-            case XuiV3RenewalOperationStatuses.Applied:
-                await ReconcileAppliedOwnedRenewalAsync(
-                    botClient, message, credUser, user, mainReplyMarkup, service, resolved, useSiteWallet,
-                    operation, operationTiming, cancellationToken);
-                return;
-
-            case XuiV3RenewalOperationStatuses.Ambiguous:
-                await ReconcileAmbiguousOwnedRenewalAsync(
-                    botClient, message, credUser, user, mainReplyMarkup, service, resolved, useSiteWallet,
-                    operation, operationTiming, cancellationToken);
-                return;
-
-            case XuiV3RenewalOperationStatuses.ManualReview:
-                // Manual review is a human decision, so the customer is told that support review is required instead of
-                // being told to wait for an automatic process that will never resolve this lock.
-                await SendOwnedRenewTerminalAsync(
-                    botClient,
-                    message.Chat.Id,
-                    user,
-                    XuiV3RenewalBlockingNoticeBuilder.Build(operation).Text,
-                    cancellationToken);
-                return;
-
-            case XuiV3RenewalOperationStatuses.Failed:
-                await SendOwnedRenewTerminalAsync(
-                    botClient,
-                    message.Chat.Id,
-                    user,
-                    "تمدید قبلی در پنل رد شد و انجام نشد. برای تلاش دوباره، فرایند تمدید را از ابتدا شروع کنید.",
-                    cancellationToken);
-                return;
-
-            default:
-                await SendOwnedRenewTerminalAsync(
-                    botClient,
-                    message.Chat.Id,
-                    user,
-                    "تمدید قبلی این اکانت در حال انجام یا بررسی خودکار است. برای جلوگیری از تمدید تکراری، تمدید جدید موقتاً قفل شده است.",
-                    cancellationToken);
-                return;
-        }
-    }
-
-    /// <summary>
-    /// Reconciles an ambiguous renewal operation with a read-only panel read-back.
-    /// </summary>
-    /// <param name="botClient">Telegram client of the active owned bot.</param>
-    /// <param name="message">Duplicate confirmation message.</param>
-    /// <param name="credUser">Payer profile.</param>
-    /// <param name="user">Bot-scoped renewal state.</param>
-    /// <param name="mainReplyMarkup">Owned-bot main keyboard.</param>
-    /// <param name="service">Resolved service definition.</param>
-    /// <param name="resolved">Resolved purchase containing price and plan.</param>
-    /// <param name="useSiteWallet">Whether the site wallet was selected.</param>
-    /// <param name="operation">Ambiguous operation row.</param>
-    /// <param name="operationTiming">Active operation timer used for audits.</param>
-    /// <param name="cancellationToken">Token that cancels Telegram, users.db, and panel operations.</param>
-    /// <returns>A task that completes after the read-only reconciliation.</returns>
-    /// <remarks>
-    /// This path never sends a mutation. If the panel now holds the target, the operation is marked applied and the
-    /// normal settlement/success flow runs; otherwise it stays ambiguous for operator reconciliation.
-    /// </remarks>
-    private async Task ReconcileAmbiguousOwnedRenewalAsync(
-        ITelegramBotClient botClient,
-        Message message,
-        CredUser credUser,
-        User user,
-        ReplyMarkup mainReplyMarkup,
-        XuiV3ServiceDefinition service,
-        XuiV3ResolvedPurchase resolved,
-        bool useSiteWallet,
-        XuiV3RenewalOperation operation,
-        XuiOperationTiming operationTiming,
-        CancellationToken cancellationToken)
-    {
-        var serverInfo = BuildConfiguredPanelServerInfo();
-        var (comparison, client) = await _renewalOperationStore.RecoverByReadBackAsync(
-            operation, serverInfo, _configuration, cancellationToken);
-        if (comparison.Outcome == XuiV3RenewalOperationStore.RecoveryOutcome.Applied)
-        {
-            var applied = await _renewalOperationStore.ResolveAmbiguousToAppliedAsync(operation, comparison, cancellationToken);
-            if (applied && client != null)
-            {
-                await CompleteAppliedOwnedRenewalAsync(
-                    botClient, message, credUser, user, mainReplyMarkup, service, resolved, useSiteWallet,
-                    operation, client, RebuildRenewalForOperation(operation), RebuildPayloadForOperation(operation),
-                    null, operationTiming, cancellationToken);
-                return;
-            }
-
-            if (applied)
-            {
-                await SendOwnedRenewTerminalAsync(
-                    botClient, message.Chat.Id, user,
-                    "تمدید قبلاً در پنل اعمال شده است. لطفاً فرایند تمدید را دوباره شروع کنید.", cancellationToken);
-                return;
-            }
+            await SendOwnedRenewTerminalAsync(botClient, message.Chat.Id, user,
+                "اطلاعات درخواست تمدید با اکانت انتخاب‌شده هم‌خوانی ندارد. لطفاً دوباره شروع کنید.", cancellationToken);
+            return;
         }
 
-        await SendOwnedRenewTerminalAsync(
-            botClient,
-            message.Chat.Id,
-            user,
-            "نتیجه تمدید هنوز قطعی نیست. درخواست به‌صورت خودکار بررسی می‌شود و تمدید جدید این اکانت تا مشخص‌شدن نتیجه موقتاً قفل است.",
-            cancellationToken);
-    }
+        if (operation.Status == XuiV3RenewalOperationStatuses.Failed)
+        {
+            await SendOwnedRenewTerminalAsync(
+                botClient,
+                message.Chat.Id,
+                user,
+                "تمدید قبلی در پنل رد شد و انجام نشد. برای تلاش دوباره، فرایند تمدید را از ابتدا شروع کنید.",
+                cancellationToken);
+            return;
+        }
 
-    /// <summary>
-    /// Reconciles an operation that is already applied, finishing settlement and the single success log exactly once.
-    /// </summary>
-    /// <param name="botClient">Telegram client of the active owned bot.</param>
-    /// <param name="message">Duplicate confirmation message.</param>
-    /// <param name="credUser">Payer profile.</param>
-    /// <param name="user">Bot-scoped renewal state.</param>
-    /// <param name="mainReplyMarkup">Owned-bot main keyboard.</param>
-    /// <param name="service">Resolved service definition.</param>
-    /// <param name="resolved">Resolved purchase containing price and plan.</param>
-    /// <param name="useSiteWallet">Whether the site wallet was selected.</param>
-    /// <param name="operation">Applied operation row.</param>
-    /// <param name="operationTiming">Active operation timer used for audits.</param>
-    /// <param name="cancellationToken">Token that cancels Telegram, users.db, and panel operations.</param>
-    /// <returns>A task that completes after settlement/log reconciliation and the duplicate notification.</returns>
-    /// <remarks>
-    /// No XUI mutation is sent. The operation row is the exactly-once anchor: settlement runs only while its
-    /// settlement status is pending and the success log is emitted only once via the operation flag.
-    /// </remarks>
-    private async Task ReconcileAppliedOwnedRenewalAsync(
-        ITelegramBotClient botClient,
-        Message message,
-        CredUser credUser,
-        User user,
-        ReplyMarkup mainReplyMarkup,
-        XuiV3ServiceDefinition service,
-        XuiV3ResolvedPurchase resolved,
-        bool useSiteWallet,
-        XuiV3RenewalOperation operation,
-        XuiOperationTiming operationTiming,
-        CancellationToken cancellationToken)
-    {
-        // A duplicate executor or crash take-over reaches this reconciliation with the renewal already applied, so the
-        // account is re-proven active before the one-time settlement is allowed to move money.
-        await EnsureRenewedClientEnabledAsync(
-            BuildConfiguredPanelServerInfo(),
-            operation,
-            credUser.TelegramUserId,
-            cancellationToken);
+        // Only the journal's worker collects evidence for unresolved operations. Repeated taps cannot
+        // accelerate backoff or manufacture extra unchanged observations inside the grace period.
+        if (operation.Status != XuiV3RenewalOperationStatuses.Applied)
+        {
+            await SendOwnedRenewTerminalAsync(botClient, message.Chat.Id, user,
+                XuiV3RenewalBlockingNoticeBuilder.Build(operation).Text, cancellationToken);
+            return;
+        }
 
-        var settlement = await SettleOwnedRenewalAsync(
-            operation, credUser, resolved, useSiteWallet, null, operation.TargetEmail, cancellationToken);
+        var settlement = await _renewalSettlement.ExecuteAsync(operation.OperationKey, BotContextAccessor.CurrentBotId,
+            credUser.TelegramUserId, cancellationToken);
         if (settlement.InProgress)
         {
             await SendOwnedRenewTerminalAsync(
@@ -2629,15 +2390,15 @@ public partial class XuiV3BotFlowService
             return;
         }
 
-        if (await _renewalOperationStore.MarkSuccessLogSentAsync(operation, cancellationToken))
+        if (settlement.Receipt is { } debit && await _renewalOperationStore.MarkSuccessLogSentAsync(operation, cancellationToken))
         {
             LogV3Purchase(
                 title: "تمدید اکانت نسخه ۳",
                 credUser: credUser,
-                priceToman: resolved.PriceToman,
-                beforeBalance: settlement.BeforeBalance,
-                afterBalance: settlement.AfterBalance,
-                paymentWalletSource: "کیف پول ربات",
+                priceToman: operation.PriceToman,
+                beforeBalance: debit.BeforeBalance,
+                afterBalance: debit.AfterBalance,
+                paymentWalletSource: debit.Site ? "کیف پول سایت گذرگاه" : "کیف پول ربات",
                 details: new[]
                 {
                     $"نام اکانت `{operation.TargetEmail}`",
@@ -2656,122 +2417,16 @@ public partial class XuiV3BotFlowService
     }
 
     /// <summary>
-    /// Completes financial settlement for an applied owned-bot renewal discovered by durable background recovery.
-    /// </summary>
-    /// <param name="botClient">Telegram client for the operation's originating owned bot.</param>
-    /// <param name="operation">Applied, non-tenant operation containing the immutable payer, price, and target.</param>
-    /// <param name="cancellationToken">Host shutdown token for credentials, ledger, users.db, and notification work.</param>
-    /// <returns>
-    /// <c>true</c> when settlement is already complete or this call completed it; <c>false</c> when payer state is
-    /// unavailable, another executor is settling, or manual financial review is required.
-    /// </returns>
-    /// <remarks>
-    /// This entry point exists outside the Telegram callback state machine so a delayed panel commit can be charged
-    /// after restart. It never re-sends the renewal update; the only panel write it may issue is the idempotent
-    /// post-renewal activation that clears a remaining disable flag through <c>XuiV3RenewalClientActivation</c>. The
-    /// same atomic settlement claim and wallet-ledger idempotency key
-    /// used by callbacks protect the debit. Telegram delivery failure does not undo a completed settlement.
-    /// </remarks>
-    /// <example><code>await flow.SettleRecoveredOwnedRenewalAsync(botClient, operation, stoppingToken)</code></example>
-    public async Task<bool> SettleRecoveredOwnedRenewalAsync(
-        ITelegramBotClient botClient,
-        XuiV3RenewalOperation operation,
-        CancellationToken cancellationToken)
-    {
-        using var recoveryTiming = XuiOperationTiming.Start();
-        if (operation == null ||
-            !string.IsNullOrWhiteSpace(operation.TenantBotOrderId) ||
-            operation.Status != XuiV3RenewalOperationStatuses.Applied)
-        {
-            return false;
-        }
-
-        var credUser = await _credentialsDbContext.GetUserStatusWithId(operation.TelegramUserId);
-        if (credUser == null)
-            return false;
-
-        var resolved = new XuiV3ResolvedPurchase
-        {
-            Service = new XuiV3ServiceDefinition { Key = operation.ServiceKey },
-            TrafficGb = operation.AddedTrafficGb,
-            TrafficBytes = operation.AddedTrafficBytes,
-            DurationDays = operation.AddedDurationDays,
-            PriceToman = operation.PriceToman,
-            IsUnlimited = operation.IsUnlimited
-        };
-        var useSiteWallet = string.Equals(
-            operation.PaymentMethod,
-            "gozargah_site_wallet",
-            StringComparison.OrdinalIgnoreCase);
-        // Crash recovery settles an already-applied renewal, and the crash window can sit between the panel update and
-        // the activation step. Repair and verify the enable state before the one-time settlement, because a settled
-        // operation is never revisited: leaving it disabled here would leave a paid customer switched off for good.
-        await EnsureRenewedClientEnabledAsync(
-            BuildConfiguredPanelServerInfo(),
-            operation,
-            actorTelegramUserId: 0,
-            cancellationToken);
-
-        var settlement = await SettleOwnedRenewalAsync(
-            operation,
-            credUser,
-            resolved,
-            useSiteWallet,
-            siteWalletEligibility: null,
-            operation.TargetEmail,
-            cancellationToken);
-        if (settlement.InProgress || settlement.ManualReview)
-            return false;
-
-        if (await _renewalOperationStore.MarkSuccessLogSentAsync(operation, cancellationToken))
-        {
-            LogV3Purchase(
-                title: "تمدید اکانت نسخه ۳ (بازیابی خودکار)",
-                credUser: credUser,
-                priceToman: operation.PriceToman,
-                beforeBalance: settlement.BeforeBalance,
-                afterBalance: settlement.AfterBalance,
-                paymentWalletSource: useSiteWallet ? "کیف پول انتخاب‌شده در عملیات اصلی" : "کیف پول ربات",
-                details: new[]
-                {
-                    $"نام اکانت `{operation.TargetEmail}`",
-                    $"حجم اضافه `{operation.AddedTrafficGb} GB`",
-                    $"زمان اضافه `{(operation.AddedDurationDays <= 0 ? "نامحدود" : $"{operation.AddedDurationDays} روز")}`"
-                },
-                timing: recoveryTiming.Snapshot());
-        }
-
-        try
-        {
-            await botClient.SendMessage(
-                operation.TelegramUserId,
-                "✅ نتیجه تمدید بررسی شد؛ تمدید در پنل اعمال شده بود و تسویه آن با موفقیت تکمیل شد.",
-                cancellationToken: cancellationToken);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(
-                ex,
-                "Recovered renewal was settled but its customer notification failed. renewalOperationId={RenewalOperationId}",
-                operation.OperationId);
-        }
-
-        return true;
-    }
-
-    /// <summary>
     /// Runs the shared post-renewal activation step for one owned-bot renewal so a renewed account is never left
     /// disabled in the panel that already holds the new expiry and quota.
     /// </summary>
     /// <param name="serverInfo">Configured XUI v3 panel descriptor used for the renewal that just applied.</param>
     /// <param name="operation">
-    /// Durable renewal operation whose immutable target email identifies the panel client and whose status is the
-    /// authoritative "the panel accepted this renewal" signal. A non-applied operation makes the step a no-op so a
-    /// rejected renewal can never switch an account on.
+    /// Durable operation whose pinned email, UUID, quota and expiry must still match the foreground write.
+    /// A non-applied operation makes the step a no-op.
     /// </param>
     /// <param name="actorTelegramUserId">
-    /// Numeric Telegram id of the renewing customer, or <c>0</c> for a background recovery path. It is recorded for
-    /// audit only and never replaces the account owner.
+    /// Numeric Telegram id of the renewing customer, for foreground audit only. It never replaces the owner.
     /// </param>
     /// <param name="cancellationToken">Token that cancels the panel reads and the enable update.</param>
     /// <returns>
@@ -2782,7 +2437,7 @@ public partial class XuiV3BotFlowService
     /// <remarks>
     /// Ownership is preserved rather than invented: the underlying enable update keeps whatever owner and metadata the
     /// panel client already carries, so paying for a renewal cannot transfer the account to the payer. The step is
-    /// idempotent, so a duplicate renewal confirmation or a crash take-over re-runs it without issuing a second enable.
+    /// restricted to the directly acknowledged foreground path. Duplicate confirmations and recovery skip it.
     /// </remarks>
     private Task<XuiV3RenewalActivationResult> EnsureRenewedClientEnabledAsync(
         ServerInfo serverInfo,
@@ -2794,13 +2449,16 @@ public partial class XuiV3BotFlowService
                 serverInfo,
                 _configuration,
                 operation.TargetEmail,
+                operation.TargetUuid,
+                operation.TargetTotalBytes,
+                operation.TargetExpiryTime,
                 RenewalApplied: string.Equals(
                     operation.Status,
                     XuiV3RenewalOperationStatuses.Applied,
                     StringComparison.Ordinal),
                 RenewalKind: "user-renew",
                 ActorTelegramUserId: actorTelegramUserId,
-                Logger: _logger));
+                Logger: _logger), cancellationToken);
 
     /// <summary>
     /// Runs the post-apply renewal flow exactly once: traffic reset, volume cycle, guarded settlement, success
@@ -2818,15 +2476,14 @@ public partial class XuiV3BotFlowService
     /// <param name="client">Fresh panel client whose fields mirror the applied payload.</param>
     /// <param name="renewal">Renewal calculation used for reset and display values.</param>
     /// <param name="payload">Absolute replacement payload that was applied to the panel.</param>
-    /// <param name="siteWalletEligibility">
-    /// Optional preview eligibility retained for call-site compatibility; settlement checks the durable receipt first and reads fresh eligibility.
-    /// </param>
     /// <param name="operationTiming">Active operation timer used for audits.</param>
     /// <param name="cancellationToken">Token that cancels Telegram, users.db, ledger, and panel operations.</param>
     /// <returns>A task that completes after the applied renewal is settled, logged, and notified.</returns>
     /// <remarks>
-    /// This method is invoked only by the executor that atomically transitioned the operation to applied, so the
-    /// traffic reset, wallet settlement, and central log run once even when duplicates arrive concurrently.
+    /// Only the directly acknowledged foreground writer reaches this reset path. The separate financial claim
+    /// and immutable receipt allow another executor to finish the ledger if the original executor is interrupted.
+    /// Receipt and success log share one durable send guard with recovery. A third-party payer never receives
+    /// the owner's comment or subscription URL and cannot mirror the account into a different site profile.
     /// Optional website mirroring persists a local outbox draft only; owner lookup and remote send run in the existing
     /// sync worker. Receipt-backed website-wallet settlement remains synchronous and is not moved to that outbox.
     /// </remarks>
@@ -2835,7 +2492,7 @@ public partial class XuiV3BotFlowService
     /// <code>
     /// // Only the executor that won the durable Applied transition enters this completion path.
     /// await CompleteAppliedOwnedRenewalAsync(botClient, message, credUser, user, mainReplyMarkup, service,
-    ///     resolved, useSiteWallet, renewalOperation, client, renewal, payload, siteWalletEligibility,
+    ///     resolved, useSiteWallet, renewalOperation, client, renewal, payload,
     ///     operationTiming, cancellationToken);
     /// </code>
     /// </example>
@@ -2852,17 +2509,15 @@ public partial class XuiV3BotFlowService
         XuiV3Client client,
         XuiV3RenewalCalculation renewal,
         XuiV3ClientPayload payload,
-        GozargahSiteWalletEligibility siteWalletEligibility,
         XuiOperationTiming operationTiming,
         CancellationToken cancellationToken)
     {
         var serverInfo = BuildConfiguredPanelServerInfo();
 
-        var trafficResetApplied = await ResetRenewedTrafficIfNeededAsync(serverInfo, client.Email, renewal, cancellationToken);
+        var trafficResetApplied = await RenewalFollowUp.ResetAsync(
+            serverInfo, _configuration, renewal, _logger, cancellationToken);
 
-        // The reset above is the last panel write of this renewal, so the activation step now proves the state the
-        // customer will actually connect with. It runs before settlement so a renewed, paid account is never left
-        // disabled while the money moves; an unproven result is an operator warning, never a renewal failure.
+        // Only a verified foreground write can repair the enable flag; it never decides how much to debit.
         var clientActivation = await EnsureRenewedClientEnabledAsync(
             serverInfo,
             renewalOperation,
@@ -2878,21 +2533,8 @@ public partial class XuiV3BotFlowService
             trafficResetApplied,
             cancellationToken);
 
-        // Settlement is guarded by the operation row: only the executor that applied the renewal may debit the
-        // wallet, and a stale settlement claim is parked for manual review so a wallet is never debited twice.
-        var settlement = await SettleOwnedRenewalAsync(
-            renewalOperation,
-            credUser,
-            resolved,
-            useSiteWallet,
-            siteWalletEligibility,
-            client.Email,
-            cancellationToken);
-        var beforeBalance = settlement.BeforeBalance;
-        var afterBalance = settlement.AfterBalance;
-        var siteWalletDebitResult = settlement.SiteWalletDebitResult;
-        var siteWalletFallbackToBot = settlement.SiteWalletFallbackToBot;
-        var siteWalletFallbackReason = settlement.SiteWalletFallbackReason;
+        var settlement = await _renewalSettlement.ExecuteAsync(renewalOperation.OperationKey,
+            BotContextAccessor.CurrentBotId, credUser.TelegramUserId, cancellationToken);
 
         if (settlement.InProgress)
         {
@@ -2916,8 +2558,24 @@ public partial class XuiV3BotFlowService
             return;
         }
 
+        if (settlement.Receipt is not { } receipt)
+        {
+            await SendOwnedRenewTerminalAsync(botClient, message.Chat.Id, user,
+                "تمدید این اکانت قبلاً با موفقیت انجام شده است. برای تمدید مجدد، فرایند تمدید را از ابتدا شروع کنید.",
+                cancellationToken);
+            return;
+        }
+
+        var beforeBalance = receipt.BeforeBalance;
+        var afterBalance = receipt.AfterBalance;
+        var siteWalletDebitResult = receipt.Site ? GozargahSiteWalletDebitResult.Applied(beforeBalance, afterBalance) : null;
+        var siteWalletFallbackToBot = useSiteWallet && !receipt.Site;
+        var siteWalletFallbackReason = siteWalletFallbackToBot ? "site-wallet-ineligible-before-dispatch" : null;
+        if (!receipt.Site)
+            credUser.AccountBalance = afterBalance;
         await _state.ClearUserStatus(user);
 
+        var ownsAccount = ClientBelongsToUser(client, credUser.TelegramUserId);
         client.TotalGB = payload.TotalGB;
         client.ExpiryTime = payload.ExpiryTime;
         client.Comment = payload.Comment;
@@ -2931,23 +2589,7 @@ public partial class XuiV3BotFlowService
             traffic.Down = 0;
         }
 
-        await botClient.SendMessage(
-            chatId: message.Chat.Id,
-            text: "✅ تمدید با موفقیت انجام شد.\n\n" +
-                  BuildSelectedWalletBalanceText(
-                      useSiteWallet,
-                      beforeBalance,
-                      resolved.PriceToman,
-                      afterBalance,
-                      siteWalletDebitResult,
-                      siteWalletFallbackToBot) +
-                  "\n\n" +
-                  BuildV3ClientInfo(client, serverInfo, credUser.IsColleague),
-            parseMode: ParseMode.Html,
-            replyMarkup: mainReplyMarkup,
-            cancellationToken: cancellationToken);
-        // Exactly one central Telegram success log per renewal operation, even when a crash take-over resolves the
-        // operation later. If the logger itself fails, the renewal correctness is unaffected.
+        // Recovery and foreground compete for a single receipt/log. A Telegram failure never reopens the debit.
         if (await _renewalOperationStore.MarkSuccessLogSentAsync(renewalOperation, cancellationToken))
         {
             LogV3Purchase(
@@ -2972,10 +2614,33 @@ public partial class XuiV3BotFlowService
                     $"زمان اضافه `{(resolved.DurationDays <= 0 ? "نامحدود" : $"{resolved.DurationDays} روز")}`",
                     $"روش کسر `{(siteWalletDebitResult?.Success == true ? "کیف پول سایت گذرگاه" : siteWalletFallbackToBot ? "کیف پول ربات - جایگزین خطای سایت" : "کیف پول ربات")}`",
                     $"ریست مصرف `{(renewal.ShouldResetTraffic ? (trafficResetApplied ? "انجام شد" : "ناموفق") : "نیاز نبود")}`",
-                    $"سابلینک `{ApiServicev3.BuildSubscriptionLink(serverInfo, client.SubId ?? client.Email)}`",
-                    $"کامنت `{client.Comment}`"
                 },
                 timing: operationTiming.Snapshot());
+            try
+            {
+                await botClient.SendMessage(
+                    chatId: message.Chat.Id,
+                    text: "✅ تمدید با موفقیت انجام شد.\n\n" +
+                          BuildSelectedWalletBalanceText(
+                              useSiteWallet,
+                              beforeBalance,
+                              resolved.PriceToman,
+                              afterBalance,
+                              siteWalletDebitResult,
+                              siteWalletFallbackToBot) +
+                          "\n\n" +
+                          RenewalDelivery.OwnedDetails(ownsAccount && message.Chat.Id == credUser.TelegramUserId,
+                              client.Email, () => BuildV3ClientInfo(client, serverInfo, credUser.IsColleague)),
+                    parseMode: ParseMode.Html,
+                    replyMarkup: mainReplyMarkup,
+                    cancellationToken: cancellationToken);
+            }
+            catch (Exception failure) when (!cancellationToken.IsCancellationRequested)
+            {
+                // The financial receipt is final. Preserve the activity log and authorized mirror independently.
+                _logger.LogWarning("Settled renewal message not confirmed. OperationId={OperationId}, ErrorType={ErrorType}",
+                    renewalOperation.OperationId, failure.GetType().Name);
+            }
         }
 
         var renewTiming = operationTiming.Snapshot();
@@ -3013,15 +2678,14 @@ public partial class XuiV3BotFlowService
                 ["totalGbAfterRenew"] = client.TotalGB.ConvertBytesToGB(),
                 ["usedGb"] = GetUsedBytes(client).ConvertBytesToGB(),
                 ["expiryShamsi"] = FormatExpiry(client.ExpiryTime),
-                ["subLink"] = ApiServicev3.BuildSubscriptionLink(serverInfo, client.SubId ?? client.Email),
-                ["panelUrl"] = serverInfo.Url,
-                ["rootPath"] = serverInfo.RootPath,
                 ["panelApiElapsedMs"] = (long)renewTiming.PanelApiElapsed.TotalMilliseconds,
                 ["totalElapsedMs"] = (long)renewTiming.TotalElapsed.TotalMilliseconds
             },
             cancellationToken);
 
-        // Optional mirroring must not wait for website ownership lookup after the renewal has already settled.
+        // A renewal payment does not transfer this account to the payer's website profile.
+        if (!ownsAccount)
+            return;
         await QueueGozargahSyncBestEffortAsync(
             "renew",
             () => _gozargahSiteSyncService.QueueUpdateAsync(
@@ -3033,319 +2697,6 @@ public partial class XuiV3BotFlowService
                 ResolveGozargahTenantBotId(),
                 cancellationToken: cancellationToken,
                 deferSend: true));
-    }
-
-    /// <summary>
-    /// Rebuilds a display-only renewal calculation from a stored operation after a crash take-over.
-    /// </summary>
-    /// <param name="operation">Operation whose stored target values feed the reconstruction.</param>
-    /// <returns>A detached renewal calculation used by reset and display code; it is never sent to XUI again.</returns>
-    private static XuiV3RenewalCalculation RebuildRenewalForOperation(XuiV3RenewalOperation operation)
-    {
-        return new XuiV3RenewalCalculation
-        {
-            Payload = RebuildPayloadForOperation(operation),
-            IsUnlimited = operation.IsUnlimited,
-            ShouldResetTraffic = operation.ShouldResetTraffic,
-            CurrentTotalBytes = operation.ExpectedTotalBytesBefore,
-            CurrentExpiryTime = operation.ExpectedExpiryTimeBefore,
-            RenewedTrafficGb = operation.AddedTrafficGb,
-            RenewedTrafficBytes = operation.AddedTrafficBytes,
-            TotalBytesAfterRenew = operation.TargetTotalBytes,
-            UpdatedExpiryTime = operation.TargetExpiryTime,
-            AddedDurationDays = operation.AddedDurationDays,
-            FinalDurationDays = operation.AddedDurationDays,
-            TargetAvailableTrafficGb = operation.AddedTrafficGb,
-            TargetAvailableTrafficBytes = operation.AddedTrafficBytes
-        };
-    }
-
-    /// <summary>
-    /// Deserializes the exact mutation payload persisted before the original renewal attempt.
-    /// </summary>
-    /// <param name="operation">Operation whose stored payload JSON is loaded.</param>
-    /// <returns>The exact payload, or <c>null</c> when it is missing or corrupt.</returns>
-    private static XuiV3ClientPayload RebuildPayloadForOperation(XuiV3RenewalOperation operation)
-    {
-        if (string.IsNullOrWhiteSpace(operation.MutationPayloadJson))
-            return null;
-
-        try
-        {
-            return JsonConvert.DeserializeObject<XuiV3ClientPayload>(operation.MutationPayloadJson);
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    /// <summary>
-    /// Builds a minimal client view from the stored payload for success-message rendering after a take-over.
-    /// </summary>
-    /// <param name="payload">Stored absolute payload that was applied to the panel.</param>
-    /// <returns>A detached client mirroring the payload fields; counters are unknown and treated as zero.</returns>
-    private static XuiV3Client BuildMirroredClientForPayload(XuiV3ClientPayload payload)
-    {
-        return new XuiV3Client
-        {
-            Email = payload.Email,
-            SubId = payload.SubId,
-            TotalGB = payload.TotalGB,
-            ExpiryTime = payload.ExpiryTime,
-            Comment = payload.Comment,
-            Enable = payload.Enable,
-            TgId = payload.TgId,
-            Uuid = payload.Uuid,
-            Traffic = new XuiV3ClientTraffic { Email = payload.Email, TotalGB = payload.TotalGB, ExpiryTime = payload.ExpiryTime, Enable = payload.Enable }
-        };
-    }
-
-    /// <summary>
-    /// Bounds a panel rejection message for storage on the renewal operation row.
-    /// </summary>
-    /// <param name="panelMessage">Raw panel message that must not contain secrets beyond a bounded length.</param>
-    /// <returns>A bounded sanitized message safe for the private diagnostics column.</returns>
-    private static string SanitizeRenewalFailure(string panelMessage)
-    {
-        var value = string.IsNullOrWhiteSpace(panelMessage)
-            ? "panel rejected the renewal"
-            : panelMessage.Trim();
-        return value.Length <= 500 ? value : value[..500];
-    }
-
-    /// <summary>
-    /// Settlement outcome of one guarded renewal payment.
-    /// </summary>
-    private sealed class OwnedRenewalSettlementResult
-    {
-        /// <summary>Settlement was already completed by a previous executor; nothing was debited again.</summary>
-        public bool AlreadySettled { get; set; }
-
-        /// <summary>Another executor is currently settling; this executor must not debit.</summary>
-        public bool InProgress { get; set; }
-
-        /// <summary>The previous settlement executor crashed; the operation is parked for manual review.</summary>
-        public bool ManualReview { get; set; }
-
-        /// <summary>Wallet balance in toman immediately before the debit.</summary>
-        public long BeforeBalance { get; set; }
-
-        /// <summary>Wallet balance in toman immediately after the debit.</summary>
-        public long AfterBalance { get; set; }
-
-        /// <summary>Gozargah site wallet debit result when the site wallet was selected.</summary>
-        public GozargahSiteWalletDebitResult SiteWalletDebitResult { get; set; }
-
-        /// <summary>Whether the bot wallet compensated a failed site-wallet debit.</summary>
-        public bool SiteWalletFallbackToBot { get; set; }
-
-        /// <summary>Reason for the bot-wallet fallback, kept for audit.</summary>
-        public string SiteWalletFallbackReason { get; set; }
-    }
-
-    /// <summary>
-    /// Settles a completed renewal exactly once under the operation's settlement claim.
-    /// </summary>
-    /// <param name="renewalOperation">Applied renewal operation whose settlement status guards the debit.</param>
-    /// <param name="credUser">Payer whose bot wallet may be debited (or compensated after a site-wallet failure).</param>
-    /// <param name="resolved">Resolved purchase containing the exact price in toman.</param>
-    /// <param name="useSiteWallet">Whether the Gozargah site wallet was selected.</param>
-    /// <param name="siteWalletEligibility">
-    /// Optional preview eligibility retained for compatibility; settlement reads its durable receipt before a fresh eligibility check.
-    /// </param>
-    /// <param name="clientEmail">XUI client email used as the ledger reference.</param>
-    /// <param name="cancellationToken">Token that cancels the wallet, ledger, and users.db operations.</param>
-    /// <returns>
-    /// The settlement outcome. <see cref="OwnedRenewalSettlementResult.AlreadySettled"/>, InProgress, and ManualReview
-    /// indicate that this executor must not debit; otherwise the wallet was debited and the ledger written once.
-    /// </returns>
-    /// <remarks>
-    /// The settlement claim (<c>pending -> settling</c>) is atomic, and a stale claim is parked in manual review
-    /// instead of being resumed, so the wallet is never debited twice for one renewal operation. The bot-wallet
-    /// financial receipt is keyed by the renewal operation, not the reusable account email. Website admission is shared by owner
-    /// with tenant stores. Unknown debit outcomes remain operation-level review and never authorize local-wallet compensation.
-    /// </remarks>
-    /// <exception cref="SiteWalletDebitUncertainException">The website request may have succeeded; reconcile its persisted receipt before settlement.</exception>
-    private async Task<OwnedRenewalSettlementResult> SettleOwnedRenewalAsync(
-        XuiV3RenewalOperation renewalOperation,
-        CredUser credUser,
-        XuiV3ResolvedPurchase resolved,
-        bool useSiteWallet,
-        GozargahSiteWalletEligibility siteWalletEligibility,
-        string clientEmail,
-        CancellationToken cancellationToken)
-    {
-        if (renewalOperation.SettlementStatus == XuiV3RenewalSettlementStatuses.Settled)
-        {
-            var current = await _credentialsDbContext.GetAccountBalance(credUser.TelegramUserId);
-            return new OwnedRenewalSettlementResult { AlreadySettled = true, BeforeBalance = current, AfterBalance = current };
-        }
-
-        if (!await _renewalOperationStore.TryClaimSettlementAsync(renewalOperation, cancellationToken))
-        {
-            var state = await _renewalOperationStore.ResolveSettlementStateAsync(renewalOperation, cancellationToken);
-            if (state == XuiV3RenewalSettlementStatuses.Settled)
-            {
-                var current = await _credentialsDbContext.GetAccountBalance(credUser.TelegramUserId);
-                return new OwnedRenewalSettlementResult { AlreadySettled = true, BeforeBalance = current, AfterBalance = current };
-            }
-
-            if (state == XuiV3RenewalSettlementStatuses.ManualReview)
-                return new OwnedRenewalSettlementResult { ManualReview = true };
-
-            return new OwnedRenewalSettlementResult { InProgress = true };
-        }
-
-        var beforeBalance = await _credentialsDbContext.GetAccountBalance(credUser.TelegramUserId);
-        var afterBalance = beforeBalance;
-        GozargahSiteWalletDebitResult siteWalletDebitResult = null;
-        var siteWalletFallbackToBot = false;
-        string siteWalletFallbackReason = null;
-
-        if (useSiteWallet)
-        {
-            // Read the durable receipt before current eligibility: restart may follow an already applied debit.
-            // An uncertain or conflicting receipt propagates to operation recovery and never permits compensation.
-            var debitResult = await _gozargahSiteSyncService.DeductSiteWalletAfterPanelSuccessAsync(
-                credUser.TelegramUserId, resolved.PriceToman, "xui-v3-client", renewalOperation.OperationId,
-                $"XuiV3 renewal via Gozargah site wallet: {clientEmail}", cancellationToken);
-
-            siteWalletDebitResult = debitResult;
-            if (!debitResult.Success)
-            {
-                // The panel renewal already succeeded. Apply a compensating local debit even when the bot-wallet
-                // balance is insufficient so this external failure cannot turn the renewal into a free operation.
-                siteWalletFallbackToBot = true;
-                siteWalletFallbackReason = debitResult.ErrorMessage;
-                afterBalance = await DebitBotWalletExactlyOnceAsync(
-                    renewalOperation,
-                    credUser,
-                    resolved.PriceToman,
-                    beforeBalance,
-                    clientEmail,
-                    provider: "gozargah_site_wallet_fallback_bot_wallet",
-                    description: $"XuiV3 renewal bot-wallet fallback after Gozargah site debit failure: {clientEmail}",
-                    cancellationToken: CancellationToken.None);
-
-                await _activityLog.LogWarningAsync(
-                    "gozargah_site_wallet_debit_failed_after_renew",
-                    credUser,
-                    false,
-                    new Dictionary<string, object>
-                    {
-                        ["renewalOperationId"] = renewalOperation.OperationId,
-                        ["accountEmail"] = clientEmail,
-                        ["priceToman"] = resolved.PriceToman,
-                        ["error"] = debitResult.ErrorMessage ?? string.Empty,
-                        ["fallbackWallet"] = "bot_wallet",
-                        ["botBalanceBeforeToman"] = beforeBalance,
-                        ["botBalanceAfterToman"] = afterBalance
-                    },
-                    CancellationToken.None);
-            }
-        }
-        else
-        {
-            afterBalance = await DebitBotWalletExactlyOnceAsync(
-                renewalOperation,
-                credUser,
-                resolved.PriceToman,
-                beforeBalance,
-                clientEmail,
-                provider: "wallet",
-                description: $"XuiV3 renewal {clientEmail}",
-                cancellationToken);
-        }
-
-        await _renewalOperationStore.MarkSettledAsync(renewalOperation, cancellationToken);
-        return new OwnedRenewalSettlementResult
-        {
-            BeforeBalance = beforeBalance,
-            AfterBalance = afterBalance,
-            SiteWalletDebitResult = siteWalletDebitResult,
-            SiteWalletFallbackToBot = siteWalletFallbackToBot,
-            SiteWalletFallbackReason = siteWalletFallbackReason
-        };
-    }
-
-    /// <summary>
-    /// Debits the bot wallet exactly once for a renewal using an atomic durable wallet receipt.
-    /// </summary>
-    /// <param name="renewalOperation">Renewal operation whose operation id keys the ledger idempotency.</param>
-    /// <param name="credUser">Payer whose bot wallet is debited; negative balances are allowed by business rules.</param>
-    /// <param name="amountToman">Positive debit amount in Iranian toman.</param>
-    /// <param name="beforeBalance">Legacy caller's display snapshot in toman; deliberately ignored because only the committed receipt proves the balance.</param>
-    /// <param name="clientEmail">XUI client email used as the ledger reference.</param>
-    /// <param name="provider">Ledger provider such as <c>wallet</c> or the site-wallet fallback key.</param>
-    /// <param name="description">Human-readable ledger description.</param>
-    /// <param name="cancellationToken">Token that cancels the users.db ledger operations.</param>
-    /// <returns>The persisted wallet balance after the single debit.</returns>
-    /// <remarks>
-    /// The credentials.db receipt and balance commit together before the users.db ledger is appended. Retries
-    /// recover the original receipt even if other bots changed this wallet afterward. A historical ledger without
-    /// a receipt requires manual review; current balance comparisons never authorize a second debit.
-    /// </remarks>
-    private async Task<long> DebitBotWalletExactlyOnceAsync(
-        XuiV3RenewalOperation renewalOperation,
-        CredUser credUser,
-        long amountToman,
-        long beforeBalance,
-        string clientEmail,
-        string provider,
-        string description,
-        CancellationToken cancellationToken)
-    {
-        var key = XuiV3RenewalOperationStore.BuildSettlementLedgerKey(renewalOperation);
-        var receipt = await _credentialsDbContext.GetWalletOperationAsync(key, cancellationToken);
-        var ledgerKey = XuiV3RenewalOperationStore.BuildSettlementLedgerKey(renewalOperation);
-        if (receipt == null && await _walletLedgerService.GetByKeyAsync(ledgerKey, cancellationToken) != null)
-            throw new InvalidOperationException("Historical renewal debit requires manual review; no durable wallet receipt exists.");
-        receipt ??= await _credentialsDbContext.MutateWalletAsync(credUser.TelegramUserId, -amountToman, key, cancellationToken);
-        if (receipt == null) throw new InvalidOperationException("Renewal wallet owner does not exist.");
-        credUser.AccountBalance = receipt.AfterBalance;
-        await _walletLedgerService.RecordAsync(credUser.TelegramUserId, WalletLedgerDirections.Debit,
-            amountToman, receipt.BeforeBalance, receipt.AfterBalance, WalletLedgerReasons.AccountRenew,
-            provider: provider, referenceType: "xui-v3-client", referenceId: clientEmail,
-            description: description, idempotencyKey: ledgerKey, cancellationToken: cancellationToken);
-        return receipt.AfterBalance;
-    }
-
-    /// <summary>
-    /// Resets panel traffic counters only when the central renewal policy marks the previous cycle expired.
-    /// </summary>
-    /// <param name="serverInfo">Configured XUI v3 panel descriptor used for the authenticated reset calls.</param>
-    /// <param name="email">Exact account email used only as the panel API target; it is never written to diagnostics.</param>
-    /// <param name="renewal">Calculated renewal whose reset flag controls whether any panel call is made.</param>
-    /// <param name="cancellationToken">Token that cancels primary and fallback panel calls.</param>
-    /// <returns>
-    /// <c>true</c> when reset was required and either reset endpoint succeeded; <c>false</c> when no reset was required
-    /// or both safe attempts failed.
-    /// </returns>
-    /// <remarks>
-    /// The fallback writes zero counters. Raw panel responses and identifier-bearing request details are deliberately
-    /// omitted from logs; callers use the boolean only for reminder-cycle reconciliation.
-    /// </remarks>
-    private async Task<bool> ResetRenewedTrafficIfNeededAsync(
-        ServerInfo serverInfo,
-        string email,
-        XuiV3RenewalCalculation renewal,
-        CancellationToken cancellationToken)
-    {
-        if (renewal?.ShouldResetTraffic != true)
-            return false;
-
-        var resetResponse = await ApiServicev3.ResetClientTrafficAsync(serverInfo, _configuration, email, cancellationToken);
-        if (resetResponse.Success)
-            return true;
-
-        Console.WriteLine("[XUIv3] renew traffic reset failed; trying updateTraffic fallback.");
-        var fallbackResponse = await ApiServicev3.UpdateClientTrafficAsync(serverInfo, _configuration, email, 0, 0, cancellationToken);
-        if (fallbackResponse.Success)
-            return true;
-
-        Console.WriteLine("[XUIv3] renew traffic reset fallback failed.");
-        return false;
     }
 
     /// <summary>
@@ -8094,17 +7445,17 @@ public partial class XuiV3BotFlowService
         if (!response.Success)
             return null;
 
-        var normalizedUuid = XuiV3RenewalOperationStore.NormalizeUuid(authorizedClient.Uuid);
-        var normalizedEmail = XuiV3RenewalOperationStore.NormalizeEmail(authorizedClient.Email);
+        var normalizedUuid = Adminbot.Domain.Renewals.RenewalIdentity.NormalizeUuid(authorizedClient.Uuid);
+        var normalizedEmail = Adminbot.Domain.Renewals.RenewalIdentity.NormalizeEmail(authorizedClient.Email);
         var matches = (response.Obj ?? new List<XuiV3Client>())
             .Where(x =>
                 string.Equals(
-                    XuiV3RenewalOperationStore.NormalizeEmail(x.Email),
+                    Adminbot.Domain.Renewals.RenewalIdentity.NormalizeEmail(x.Email),
                     normalizedEmail,
                     StringComparison.Ordinal) &&
                 (string.IsNullOrEmpty(normalizedUuid) ||
                  string.Equals(
-                     XuiV3RenewalOperationStore.NormalizeUuid(x.Uuid),
+                     Adminbot.Domain.Renewals.RenewalIdentity.NormalizeUuid(x.Uuid),
                      normalizedUuid,
                      StringComparison.Ordinal)))
             .Take(2)

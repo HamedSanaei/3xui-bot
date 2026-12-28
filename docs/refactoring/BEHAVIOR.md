@@ -52,8 +52,10 @@ identity, family, visible options and quote again at the order and effect bounda
   ineligible historical operations. A manual review notice is not an authorization.
 - Tests: `Delayed_renewal_requires_the_complete_eligible_target_on_the_original_identity`,
   `Concurrent_confirmations_settle_at_most_once`, `Legacy_recovery_ineligible_manual_review_is_surfaced_to_administrators`,
-  `Renewal_post_commit_settlement_failure_keeps_fulfilled_order_exactly_once`. The comparator,
-  manual review and retryable settlement are separate assertions, not a single host-crash test.
+  `Renewal_post_commit_settlement_failure_keeps_fulfilled_order_exactly_once`. [RenewalRestartTests](../../Adminbot.Tests/RenewalRestartTests.cs)
+  additionally exercises a delayed commit over loopback HTTP, independent service graphs over shared files,
+  mixed UUID/email admission, historical migration, stale settlement and paid tenant evidence. A definitive
+  acknowledgment may run the foreground activation/reset; recovery can only project the frozen obligation.
 
 ## Money and evidence
 
