@@ -20,6 +20,7 @@ public sealed class OwnedPurchaseExecution(OwnedPurchaseJournal journal, XuiV3Cr
     /// <param name="selection">Validated selection with duration or unlimited-plan key and requested quantity.</param>
     /// <param name="colleague">Live colleague role used for audience and price selection.</param>
     /// <returns>Non-secret terms for preview and final validation, in bytes, days and whole toman.</returns>
+    /// <remarks>Use the live authorized selection only at admission. Previously accepted items retain the stored price and role on recovery.</remarks>
     /// <example><code>var stamp = OwnedPurchaseExecution.Quote(plan, selection, profile.IsColleague).Issue();</code></example>
     public static PurchaseQuote Quote(XuiV3ResolvedPurchase plan, XuiV3PurchaseSelection selection, bool colleague) =>
         new(plan.Service.Key, plan.IsUnlimited ? selection.UnlimitedPlanKey : selection.DurationKey,

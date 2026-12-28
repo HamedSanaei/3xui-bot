@@ -335,6 +335,11 @@ public sealed partial class ConcurrencyTests
         public Task DownloadFile(Telegram.Bot.Types.TGFile file, Stream destination, CancellationToken cancellationToken = default)
             => DownloadFile(file.FilePath!, destination, cancellationToken);
 
+        /// <summary>Satisfies the Telegram download contract without reading a file or contacting the network.</summary>
+        /// <param name="filePath">Unused remote path supplied by the test client.</param>
+        /// <param name="destination">Caller-owned output stream, left unchanged.</param>
+        /// <param name="cancellationToken">Unused SDK token; the stub completes synchronously.</param>
+        /// <returns>An already completed task with no downloaded bytes.</returns>
         public Task DownloadFile(string filePath, Stream destination, CancellationToken cancellationToken = default) => Task.CompletedTask;
         /// <summary>Captures one Telegram request and simulates its response without an external send.</summary>
         /// <typeparam name="TResponse">Result type declared by the Telegram request.</typeparam>

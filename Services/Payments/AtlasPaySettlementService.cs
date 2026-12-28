@@ -320,6 +320,8 @@ public sealed partial class AtlasPaySettlementService
     /// <param name="after">Wallet balance after the provisional credit, in toman.</param>
     /// <param name="token">Cancellation token for the idempotent users.db ledger write.</param>
     /// <returns>The existing or newly inserted ledger entry; no balance is changed.</returns>
+    /// <remarks>Pass the original before and after balances, not a newly sampled balance. The provider row ID gives provisional and final credit the same ledger key.</remarks>
+    /// <example><code>await EnsureProvisionalLedgerAsync(payment, before, after, token);</code></example>
     private Task<WalletLedgerEntry> EnsureProvisionalLedgerAsync(
         AtlasPayPaymentInfo payment,
         long before,
@@ -348,6 +350,8 @@ public sealed partial class AtlasPaySettlementService
     /// <param name="user">Wallet owner shown in the protected logger-channel message.</param>
     /// <param name="before">Wallet balance before credit in toman.</param>
     /// <param name="after">Wallet balance after credit in toman.</param>
+    /// <remarks>This operator notice follows the durable receipt. A delivery failure cannot justify another credit or a new payment row.</remarks>
+    /// <example><code>LogProvisionalSettlement(payment, user, before, after);</code></example>
     private void LogProvisionalSettlement(AtlasPayPaymentInfo payment, CredUser user, long before, long after)
     {
         var userSummary = TelegramUserLinkFormatter.HtmlSummary(user);
@@ -437,6 +441,8 @@ public sealed partial class AtlasPaySettlementService
     /// <summary>Maps internal AtlasPay trigger labels to concise operator-facing audit text.</summary>
     /// <param name="source">Internal non-secret reconciliation source.</param>
     /// <returns>Human-readable source text suitable for the Telegram logger channel.</returns>
+    /// <remarks>Audit presentation only; this label never determines which evidence authorizes a credit.</remarks>
+    /// <example><code>var label = FormatConfirmationSource("atlaspay-webhook");</code></example>
     internal static string FormatConfirmationSource(string source)
         => source switch
         {
@@ -469,6 +475,8 @@ public sealed partial class AtlasPaySettlementService
     /// <param name="after">Balance after credit in toman, from the same receipt.</param>
     /// <param name="token">Cancellation of the idempotent users.db ledger write.</param>
     /// <returns>The existing or inserted detached ledger entry; no balance is changed.</returns>
+    /// <remarks>Reuse the payment ID and the credited principal in toman even if a provider fee changed the invoice total. This is not another credit.</remarks>
+    /// <example><code>await EnsureLedgerAsync(payment, before, after, token);</code></example>
     private Task<WalletLedgerEntry> EnsureLedgerAsync(AtlasPayPaymentInfo payment, long before, long after, CancellationToken token)
         => _ledger.RecordAsync(payment.TelegramUserId, WalletLedgerDirections.Credit, payment.BaseAmountToman, before, after,
             WalletLedgerReasons.WalletCharge, provider: "atlaspay", referenceType: nameof(AtlasPayPaymentInfo),
@@ -480,6 +488,8 @@ public sealed partial class AtlasPaySettlementService
     /// <param name="payment">Official settled wallet charge; never a direct storefront order.</param>
     /// <param name="token">Cancellation of referral persistence and notifications.</param>
     /// <returns>A task completing after eligible owned rewards or a tenant-origin no-op.</returns>
+    /// <remarks>Use the credited principal in toman, excluding the customer invoice fee. The reward has its own replay protection; retrying it must not credit principal again.</remarks>
+    /// <example><code>await ProcessReferralAsync(payment, token);</code></example>
     private Task ProcessReferralAsync(AtlasPayPaymentInfo payment, CancellationToken token)
         => _referrals.ProcessFinalOwnedWalletPaymentAsync(new ReferralPaymentSource("atlaspay", payment.PaymentPurpose,
             payment.ProviderOrderId?.ToString(CultureInfo.InvariantCulture) ?? payment.MerchantOrderRef, payment.BotId,

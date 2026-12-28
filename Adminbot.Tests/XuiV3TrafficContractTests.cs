@@ -95,6 +95,7 @@ public sealed class XuiV3TrafficContractTests
     /// zeroing the local row still reads back as consumed traffic and would silently reduce the purchased allowance
     /// derived from it.
     /// </remarks>
+    /// <returns>Completes after the read-back still includes the master traffic counter.</returns>
     [Fact]
     public async Task Counter_write_cannot_clear_master_pushed_global_traffic()
     {
@@ -128,6 +129,7 @@ public sealed class XuiV3TrafficContractTests
     /// reset with the client already enabled — not the intuitive disable-then-reset sequence, which makes the reset's own
     /// auto-enable the single mutation that restores access.
     /// </remarks>
+    /// <returns>Completes after read-back confirms all usage sources were cleared and the client was enabled.</returns>
     [Fact]
     public async Task Reset_clears_all_usage_sources_and_enables_client()
     {
@@ -166,6 +168,7 @@ public sealed class XuiV3TrafficContractTests
     /// This is what makes the reset the safe reconciliation step after a lost reset response: replay converges on the
     /// same zeroed, enabled state rather than compounding.
     /// </remarks>
+    /// <returns>Completes after both explicit resets leave the same observable state.</returns>
     [Fact]
     public async Task Reset_is_value_idempotent_under_replay()
     {
@@ -268,6 +271,7 @@ public sealed class XuiV3TrafficContractTests
     /// This is the assertion that replaces the rejected <c>TotalGB = purchasedBytes + usedBytesAtFinalize</c> design. The
     /// reset zeroes usage first, so the absolute write can be the exact ordered quota and cannot drift upward.
     /// </remarks>
+    /// <returns>Completes after read-back matches the order exactly, without carrying over old entitlement.</returns>
     [Fact]
     public async Task Final_quota_write_is_absolute_and_equals_exact_ordered_entitlement()
     {
@@ -330,6 +334,7 @@ public sealed class XuiV3TrafficContractTests
     /// which is exactly why the saga reaches the reset with the client enabled. If either guard ever becomes
     /// unconditional, this test fails and the saga must be redesigned rather than shipped.
     /// </remarks>
+    /// <returns>Completes after the already enabled client avoids a redundant activation and runtime change.</returns>
     [Fact]
     public async Task Reset_on_an_enabled_client_performs_no_enable_mutation_and_no_runtime_admission()
     {
@@ -371,6 +376,7 @@ public sealed class XuiV3TrafficContractTests
     /// design would need re-deriving. The revoke saga, which deliberately disables the client, must also know that a
     /// later reset on that client would re-admit it.
     /// </remarks>
+    /// <returns>Completes after the disabled client is restored to the runtime after reset.</returns>
     [Fact]
     public async Task Reset_on_a_disabled_client_force_enables_and_rerecruits_the_runtime_user()
     {
@@ -428,6 +434,7 @@ public sealed class XuiV3TrafficContractTests
     /// customer's usage. This test reproduces that exact sequence — read, update, restore, read — and asserts the restored
     /// bytes really are the bytes that were read before the mutation.
     /// </remarks>
+    /// <returns>Completes after the replacement link preserves the recorded usage.</returns>
     [Fact]
     public async Task Link_change_traffic_preservation_restores_previously_recorded_usage()
     {

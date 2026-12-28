@@ -52,6 +52,7 @@ public readonly record struct RenewalTarget(bool Expired, int RemainingDays, lon
     /// <param name="expiry">Signed panel milliseconds. Zero is unlimited.</param>
     /// <param name="now">Single observation in Unix milliseconds.</param>
     /// <returns>Zero for expired or indefinite; otherwise the whole-day ceiling.</returns>
+    /// <remarks>First-use expiry is a negative duration; a positive value is an absolute Unix timestamp. Preserve that distinction before rounding.</remarks>
     /// <exception cref="OverflowException">The interval is outside the supported day count.</exception>
     /// <example><code>DaysLeft(-86_400_001, stamp); // 2</code></example>
     private static int DaysLeft(long expiry, long now)

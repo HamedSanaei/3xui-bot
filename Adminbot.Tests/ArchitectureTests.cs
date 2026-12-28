@@ -11,7 +11,8 @@ using Xunit;
 public sealed class ArchitectureTests
 {
     /// <summary>Keep the scheduler adapter independent of the host, storage, transport and domain implementation.</summary>
-    /// <remarks>The compiled worker uses only the application job contract and runtime primitives. Approved ports flow inward.</remarks>
+    /// <remarks>Allow the inward job contract, runtime primitives and the standard facade injected by coverage.
+    /// The exact list also rejects framework clients such as System.Net.Http, unlike a System.* wildcard.</remarks>
     [Fact]
     public void Background_workers_depend_on_application_not_telegram_or_storage()
     {
@@ -19,8 +20,8 @@ public sealed class ArchitectureTests
         Assert.Equal("Adminbot.Workers", scheduler.GetName().Name);
         var references = scheduler.GetReferencedAssemblies().Select(name => name.Name!).ToArray();
         Assert.Contains("Adminbot.Application", references);
-        Assert.All(references, name => Assert.True(name == "Adminbot.Application" ||
-            name.StartsWith("System.", StringComparison.Ordinal), name));
+        Assert.All(references, name => Assert.True(name is
+            "Adminbot.Application" or "System.Runtime" or "System.Threading" or "netstandard", name));
     }
 
     /// <summary>Enforces the wallet port direction and provider-independent promotion rules.</summary>

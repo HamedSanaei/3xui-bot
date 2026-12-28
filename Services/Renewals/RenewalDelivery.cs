@@ -27,6 +27,7 @@ internal static class RenewalDelivery
     /// <summary>Recognizes a renewal on both current and historical notification paths.</summary>
     /// <param name="order">Stored storefront order, not callback input.</param>
     /// <returns>True for renewals, false for purchases.</returns>
+    /// <remarks>Check the stored order kind, not the presence of a subscription link: valid third-party renewals carry none.</remarks>
     /// <example><code>if (RenewalDelivery.IsRenewal(order)) ShowReceiptOnly();</code></example>
     internal static bool IsRenewal(TenantBotOrder order) =>
         string.Equals(order.OrderKind, TenantBotOrderKinds.Renew, StringComparison.OrdinalIgnoreCase);
@@ -125,6 +126,7 @@ internal static class RenewalDelivery
     /// <param name="created">Customer-safe snapshot from <see cref="Read"/> for this order.</param>
     /// <param name="customer">True only for private customer delivery, never for staff or owner receipts.</param>
     /// <returns>HTML-safe Telegram receipt with the confirmed term and no links for other payers or staff.</returns>
+    /// <remarks>The customer flag controls presentation only. Never pass an unfiltered panel result in place of the recipient-bound snapshot.</remarks>
     /// <example><code>var text = RenewalDelivery.Receipt(order, stored, customer: true);</code></example>
     internal static string Receipt(TenantBotOrder order, XuiV3AccountCreationResult created, bool customer)
     {

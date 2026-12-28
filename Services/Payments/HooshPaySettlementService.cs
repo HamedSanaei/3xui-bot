@@ -337,6 +337,8 @@ namespace Adminbot.Domain
         /// <param name="payment">Officially paid wallet row whose immutable origin is passed through so tenant charges cannot earn owned referral rewards.</param>
         /// <param name="cancellationToken">Cancellation token for referral persistence and fail-soft notifications.</param>
         /// <returns>A task that completes after rewards are applied or safely persisted for reconciliation.</returns>
+        /// <remarks>Use the original bot and credited wallet amount in toman, not a later profile or provider total. The reward has its own replay protection; retrying it must not credit principal again.</remarks>
+        /// <example><code>await ProcessReferralAsync(payment, token);</code></example>
         private Task ProcessReferralAsync(HooshPayPaymentInfo payment, CancellationToken cancellationToken)
         {
             return _referralService.ProcessFinalOwnedWalletPaymentAsync(
@@ -401,6 +403,8 @@ namespace Adminbot.Domain
         /// </summary>
         /// <param name="payment">Local HooshPay row containing provider and local identifiers.</param>
         /// <returns>Invoice uid, order id, or local row id in that precedence order.</returns>
+        /// <remarks>Use the recorded invoice identity across retries. A Telegram update or notification ID changes on redelivery and is not a substitute.</remarks>
+        /// <example><code>var reference = GetReferralProviderPaymentId(payment);</code></example>
         private static string GetReferralProviderPaymentId(HooshPayPaymentInfo payment)
         {
             if (!string.IsNullOrWhiteSpace(payment.InvoiceUid))
@@ -561,6 +565,8 @@ namespace Adminbot.Domain
         /// </summary>
         /// <param name="value">Raw text that may contain HTML-sensitive characters.</param>
         /// <returns>HTML-encoded text; null becomes an empty string.</returns>
+        /// <remarks>Escape display values once. Encoding markup is not redaction; keep credentials and provider payloads out of messages.</remarks>
+        /// <example><code>var escaped = Html(displayName);</code></example>
         private static string Html(string value)
         {
             return System.Net.WebUtility.HtmlEncode(value ?? string.Empty);
@@ -571,6 +577,8 @@ namespace Adminbot.Domain
         /// </summary>
         /// <param name="payment">Payment row that contains <c>BotId</c>.</param>
         /// <returns>Runtime context used while writing the central settlement audit through the originating bot.</returns>
+        /// <remarks>Use the persisted origin during asynchronous confirmation. Selecting this log context does not authorize a wallet operation.</remarks>
+        /// <example><code>var context = CreatePaymentBotContext(payment);</code></example>
         private BotRuntimeContext CreatePaymentBotContext(HooshPayPaymentInfo payment)
         {
             var bot = _botRegistry.GetById(payment.BotId);

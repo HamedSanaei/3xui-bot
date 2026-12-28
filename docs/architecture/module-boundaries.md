@@ -45,8 +45,10 @@ See [ADR 004](../decisions/ADR-004-domain-boundaries.md) and
 
 ## Example: retiring the controller-to-bot dependency
 
-[PaymentController](../../Controllers/PaymentController.cs) now delegates direct-order work through
-`ITenantGatewayOrderFulfiller`, without a concrete bot-service dependency. The provider adapter verifies the external evidence.
+[PaymentController](../../src/Adminbot.Web/PaymentController.cs) dispatches typed payment signals through
+[application ports](../../src/Adminbot.Application/Payments/CallbackDispatch.cs), without a concrete
+bot-service dependency. The [host handlers](../../src/Adminbot.Host/Payments) use provider adapters to
+verify evidence and hand direct orders to `ITenantGatewayOrderFulfiller` via the settlement path.
 Payments correlates it to the saved origin, purpose, amount, unit and attempt. The workflow routes
 a top-up to Wallets or a direct order to Orders. The winning claim authorizes the next step.
 A duplicate callback, inquiry or admin verification reads the same durable outcome. Notifications

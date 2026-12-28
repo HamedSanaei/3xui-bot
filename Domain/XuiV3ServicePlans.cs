@@ -72,6 +72,13 @@ namespace Adminbot.Domain
         internal XuiV3ServicePlanCatalog Detached() =>
             new() { Version = Version, Currency = Currency, Services = Services.ConvertAll(service => service.Detached()) };
 
+        /// <summary>Reads the legacy single-file service catalog without mutating the live catalog.</summary>
+        /// <param name="path">Optional local JSON path. Blank selects Data/xui-v3-service-plans.json relative to the working directory.</param>
+        /// <returns>A new catalog, empty for a JSON null value. The caller must validate it before pricing.</returns>
+        /// <remarks>Does not merge the split configuration, reload the host or persist changes.</remarks>
+        /// <exception cref="FileNotFoundException">The selected file was not found.</exception>
+        /// <exception cref="JsonException">The legacy JSON cannot be deserialized.</exception>
+        /// <example><code>var legacy = XuiV3ServicePlanCatalog.Load(catalogPath);</code></example>
         public static XuiV3ServicePlanCatalog Load(string path)
         {
             if (string.IsNullOrWhiteSpace(path))

@@ -58,6 +58,7 @@ public sealed class OwnedPurchaseOrder
     /// <param name="panelKey">Required panel identity derived from the configured server.</param>
     /// <param name="siteWallet">Whether the customer selected site funding in this interaction.</param>
     /// <returns>True only for an exact match to all original identities and an order that was not stopped.</returns>
+    /// <remarks>Dispatch with the stored terms only after this check. Matching a buyer across bots or panels cannot transfer a claim.</remarks>
     /// <example><code>if (!order.CanResume(bot, buyer, chat, panelKey, useSite)) return;</code></example>
     public bool CanResume(string botId, long buyerId, long chatId, string panelKey, bool siteWallet) =>
         StoppedAtUtc is null && BotId == botId && BuyerId == buyerId && ChatId == chatId &&

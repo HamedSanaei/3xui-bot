@@ -9,18 +9,19 @@ namespace Adminbot.Telegram.Guides;
 /// <remarks>Only open, exact platform, and exact lesson actions are accepted; arbitrary paths fail closed.</remarks>
 public abstract record ConnectionGuideAction
 {
+    /// <summary>Restricts guide actions to the nested variants recognized by the callback parser.</summary>
     private ConnectionGuideAction() { }
 
     /// <summary>Opens or returns to the three-platform connection guide chooser.</summary>
     public sealed record Open : ConnectionGuideAction;
 
     /// <summary>Displays the download and lesson actions for one validated platform.</summary>
-    /// <param name="Platform">Validated software download platform.</param>
+    /// <param name="PlatformValue">Validated software platform for this tutorial, not an arbitrary callback value.</param>
     /// <param name="Kind">Exact tutorial kind token (<c>android</c>, <c>ios</c>, or <c>windows</c>).</param>
     public sealed record Platform(ClientDownloadPlatform PlatformValue, string Kind) : ConnectionGuideAction;
 
     /// <summary>Requests delivery of the built-in installation photo album for one validated platform.</summary>
-    /// <param name="Platform">Validated software download platform.</param>
+    /// <param name="PlatformValue">Validated software platform for this tutorial, not an arbitrary callback value.</param>
     /// <param name="Kind">Exact tutorial kind token (<c>android</c>, <c>ios</c>, or <c>windows</c>).</param>
     public sealed record Lesson(ClientDownloadPlatform PlatformValue, string Kind) : ConnectionGuideAction;
 }

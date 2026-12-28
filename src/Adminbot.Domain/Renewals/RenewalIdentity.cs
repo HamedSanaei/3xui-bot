@@ -79,6 +79,7 @@ public static class RenewalIdentity
     /// <param name="row">Original renewal row containing the opaque operation ID and Telegram payer.</param>
     /// <param name="site">True for website evidence; false for the local debit and matching ledger projection.</param>
     /// <returns>The stable per-operation key in the corresponding financial store. Do not display to customers.</returns>
+    /// <remarks>Lookup and projection must use the same route that collected payment. A site timeout does not authorize a second key.</remarks>
     /// <example><code>var key = RenewalIdentity.ReceiptKey(operation, site: false);</code></example>
     public static string ReceiptKey(XuiV3RenewalOperation row, bool site) => site
         ? FormattableString.Invariant($"site:{row.TelegramUserId}:xui-v3-client:{row.OperationId}")

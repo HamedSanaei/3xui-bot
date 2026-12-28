@@ -1,4 +1,4 @@
-"""Group Coverlet JSON for the legacy host and optionally the extracted core, without reading source or databases."""
+"""Group legacy, core or complete production Coverlet JSON without reading source or databases."""
 
 import argparse
 import json
@@ -78,8 +78,11 @@ def main():
     """Print a reproducible Markdown table; reject an empty or differently scoped capture."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("coverage", type=Path, help="JSON from coverlet --include '[Adminbot]*' --format json")
-    parser.add_argument("--with-core", action="store_true",
-                        help="Include Adminbot.Application and Adminbot.Domain as separate groups for phase 1")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--with-core", action="store_true",
+                       help="Retain the historical partial module report")
+    scope.add_argument("--solution", action="store_true",
+                       help="Require the host and all seven production libraries; group EF migrations separately")
     args = parser.parse_args()
     modules = json.loads(args.coverage.read_text(encoding="utf-8-sig"))
     required = {"Adminbot.dll"}
@@ -87,20 +90,32 @@ def main():
         required.add("Adminbot.Application.dll")
     # Coverlet can omit an assembly containing only enums because there are no executable probes.
     optional = ("Adminbot.Domain", "Adminbot.Telegram", "Adminbot.Infrastructure", "Adminbot.Persistence")
+    if args.solution:
+        optional = (*optional, "Adminbot.Workers", "Adminbot.Web")
+        required.update(name + ".dll" for name in ("Adminbot.Application", *optional))
     permitted = required | {name + ".dll" for name in optional} if args.with_core else required
     if not required <= set(modules) <= permitted:
         parser.error("Coverage modules do not match the requested scope")
     groups = measure(modules["Adminbot.dll"])
-    if args.with_core:
+    if args.solution and not any(values["lines"] for label, values in groups.items() if label != "Migrations"):
+        parser.error("No executable host lines outside migrations")
+    if args.with_core or args.solution:
         for name in ("Adminbot.Application", *optional):
             if name != "Adminbot.Domain" and (name + ".dll") not in modules:
                 continue
             documents = modules.get(name + ".dll", {})
-            groups[name] = sum(measure(documents).values(), Counter())
+            measured = measure(documents)
+            if args.solution:
+                # Credentials migrations moved into Persistence. Including them in its score
+                # would disguise untested wallet and order paths with generated schema code.
+                groups["Migrations"].update(measured.pop("Migrations", Counter()))
+            groups[name] = sum(measured.values(), Counter())
+            if args.solution and not groups[name]["lines"]:
+                parser.error(f"No executable lines for {name}")
     total = sum(groups.values(), Counter())
     if not total["lines"] or not total["hit"] or not total["branches"]:
         parser.error("No usable coverage collected")
-    print("| Source group | Files | Lines | Branches |" if args.with_core else
+    print("| Source group | Files | Lines | Branches |" if args.with_core or args.solution else
           "| Legacy source group | Files | Lines | Branches |")
     print("|---|---:|---:|---:|")
     rows = sorted(groups.items())

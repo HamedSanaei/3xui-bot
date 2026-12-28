@@ -29,11 +29,35 @@ public static class AtlasPaySettlementStates
     public const string ManualReview = "manual_review";
 }
 
+/// <summary>Classifies the last reported AtlasPay status without authorizing any financial effect.</summary>
 public static class AtlasPayStatuses
 {
+    /// <summary>Checks the AtlasPay success classification used by the host.</summary>
+    /// <param name="value">Optional provider status, compared case-insensitively without changing the stored text.</param>
+    /// <returns>True only if the status is confirmed or settled; false for missing or unknown values.</returns>
+    /// <remarks>This classification alone proves neither invoice identity nor the amount received.</remarks>
+    /// <example><code>var matches = AtlasPayStatuses.IsSuccess("settled");</code></example>
     public static bool IsSuccess(string value) => AtlasPayVerificationPolicy.IsSuccessStatus(value);
+
+    /// <summary>Checks the AtlasPay terminal failure classification used by the host.</summary>
+    /// <param name="value">Optional provider status, compared case-insensitively without changing the stored text.</param>
+    /// <returns>True only if the status is rejected, expired or cancelled; false for missing or unknown values.</returns>
+    /// <remarks>This classification alone proves neither invoice identity nor the amount received.</remarks>
+    /// <example><code>var matches = AtlasPayStatuses.IsTerminal("expired");</code></example>
     public static bool IsTerminal(string value) => AtlasPayVerificationPolicy.IsTerminalStatus(value);
+
+    /// <summary>Checks the AtlasPay pending classification used by the host.</summary>
+    /// <param name="value">Optional provider status, compared case-insensitively without changing the stored text.</param>
+    /// <returns>True only if the status is still being reviewed or awaiting payment, including a requested remainder; false for missing or unknown values.</returns>
+    /// <remarks>This classification alone proves neither invoice identity nor the amount received.</remarks>
+    /// <example><code>var matches = AtlasPayStatuses.IsPending("awaiting_payment");</code></example>
     public static bool IsPending(string value) => AtlasPayVerificationPolicy.IsPendingStatus(value);
+
+    /// <summary>Checks the AtlasPay known classification used by the host.</summary>
+    /// <param name="value">Optional provider status, compared case-insensitively without changing the stored text.</param>
+    /// <returns>True only if the status is recognized by any of the success, failure or waiting sets; false for missing or unknown values.</returns>
+    /// <remarks>This classification alone proves neither invoice identity nor the amount received.</remarks>
+    /// <example><code>var matches = AtlasPayStatuses.IsKnown("admin_review");</code></example>
     public static bool IsKnown(string value) => AtlasPayVerificationPolicy.IsKnownStatus(value);
 }
 
@@ -388,6 +412,11 @@ public sealed class AtlasPay
     public Task<AtlasPayOrderStatusResponse> VerifyOrderAsync(int providerOrderId, CancellationToken cancellationToken = default)
         => _client.VerifyOrderAsync(providerOrderId, cancellationToken);
 
+    /// <summary>Checks the shape of a customer payment link before offering a Telegram button.</summary>
+    /// <param name="value">Optional provider URL for this invoice; never log the link.</param>
+    /// <returns>True for an absolute HTTPS URI with a nonempty host.</returns>
+    /// <remarks>Does not open the link, verify its issuer or confirm the invoice.</remarks>
+    /// <example><code>var usable = AtlasPay.IsSafeCustomerLink(responseUrl);</code></example>
     internal static bool IsSafeCustomerLink(string value) => AtlasPayGatewayClient.IsSafeCustomerLink(value);
 }
 

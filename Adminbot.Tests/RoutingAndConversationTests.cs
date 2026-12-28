@@ -508,6 +508,7 @@ public sealed class RoutingAndConversationTests
     /// tenant conversations, disposable sessions of other bots, trial timestamps, counters, and PendingReceiptOrderDbId
     /// untouched, and that /refresh in a tenant bot or /start@OtherBot never resets active state.
     /// </summary>
+    /// <returns>Completes after reset scopes and the surviving durable records have been checked in both bots.</returns>
     [Fact]
     public async Task Conversation_reset_scopes_start_and_refresh_per_bot_and_preserves_durable_evidence()
     {
@@ -635,6 +636,7 @@ public sealed class RoutingAndConversationTests
     /// is full, unauthorized actors/groups/tenant bots receive no evidence, and restart recovery converts running rows
     /// to payload-free review receipts while keeping subsequent FIFO updates runnable.
     /// </summary>
+    /// <returns>Completes after restart preserves the queued sequence without blocking emergency admission.</returns>
     [Fact]
     public async Task Emergency_admin_path_survives_full_inbox_and_restart_recovery_preserves_fifo()
     {
@@ -732,6 +734,17 @@ public sealed class RoutingAndConversationTests
         }
     }
 
+    /// <summary>Builds one renewal selector tap with independently controlled sender and queue ownership.</summary>
+    /// <param name="sequence">Small synthetic inbox sequence also used as the Telegram update ID.</param>
+    /// <param name="key">Trusted bot and sender key on the admitted work item.</param>
+    /// <param name="fromUserId">Telegram sender reported in the callback, deliberately different in rejection cases.</param>
+    /// <param name="chatId">Private Telegram chat ID for matching the original selector.</param>
+    /// <param name="messageId">Telegram message number within that chat.</param>
+    /// <param name="callbackData">Synthetic raw selector payload, including malformed cases.</param>
+    /// <param name="acceptedAtUtc">UTC inbox admission time, compared against the first tap's completion.</param>
+    /// <returns>An in-memory queue item; no callback or bot state is written.</returns>
+    /// <remarks>Use distinct messages or owners to verify that coalescing never masks a separate request.</remarks>
+    /// <example><code>var tap = BuildSelectorUpdate(2, key, sender, chat, 8, "x3:aren:42:0", accepted);</code></example>
     private static QueuedRenewalUpdate BuildSelectorUpdate(
         long sequence,
         ConversationKey key,
@@ -756,23 +769,48 @@ public sealed class RoutingAndConversationTests
             },
             acceptedAtUtc);
 
+    /// <summary>Supplies a manually advanced clock for overlap and retention checks.</summary>
+    /// <param name="utcNow">Initial UTC instant for this isolated scheduler test.</param>
     private sealed class TestTimeProvider(DateTimeOffset utcNow) : TimeProvider
     {
+        /// <summary>Current test instant; advance explicitly instead of sleeping.</summary>
         public DateTimeOffset UtcNow { get; set; } = utcNow;
+
+        /// <summary>Reads the controlled clock without consulting wall time.</summary>
+        /// <returns>The last value assigned by the test.</returns>
         public override DateTimeOffset GetUtcNow() => UtcNow;
     }
 
+    /// <summary>Counts Telegram calls during routing tests without using a real receiver or token.</summary>
     private sealed class CapturingTelegramClient : ITelegramBotClient
     {
+        /// <summary>Total requests observed on this fake client.</summary>
         public int RequestCount { get; private set; }
+
+        /// <summary>False to emulate the normal cloud client path.</summary>
         public bool LocalBotServer => false;
+
+        /// <summary>Stable synthetic Telegram bot ID, distinct from the queue's sender.</summary>
         public long BotId => 123456L;
+
+        /// <summary>SDK-compatible request timeout; the fake does not wait.</summary>
         public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(10);
+
+        /// <summary>SDK exception parser exposed only for interface compatibility.</summary>
         public IExceptionParser ExceptionsParser { get; set; } = new DefaultExceptionParser();
 
+        /// <summary>Interface event; the stub never sends a request over the network.</summary>
         public event AsyncEventHandler<Telegram.Bot.Args.ApiRequestEventArgs>? OnMakingApiRequest;
+
+        /// <summary>Interface event; this test transport does not emit response telemetry.</summary>
         public event AsyncEventHandler<Telegram.Bot.Args.ApiResponseEventArgs>? OnApiResponseReceived;
 
+        /// <summary>Counts one attempted send and supplies a deterministic in-memory response.</summary>
+        /// <typeparam name="TResponse">Response type declared by the SDK request.</typeparam>
+        /// <param name="request">Telegram request built by the routing path. Its content is not persisted.</param>
+        /// <param name="cancellationToken">Unused token for a synchronous response.</param>
+        /// <returns>A numbered synthetic message for message requests, otherwise the default response.</returns>
+        /// <remarks>No HTTP or file access. The count measures attempts, not successful network deliveries.</remarks>
         public Task<TResponse> SendRequest<TResponse>(IRequest<TResponse> request, CancellationToken cancellationToken = default)
         {
             _ = OnMakingApiRequest;
@@ -783,11 +821,24 @@ public sealed class RoutingAndConversationTests
             return Task.FromResult(default(TResponse)!);
         }
 
+        /// <summary>Models an available Telegram endpoint for the isolated routing fixture.</summary>
+        /// <param name="cancellationToken">Optional token; the fake does not initiate I/O.</param>
+        /// <returns>Always true, without a network request.</returns>
         public Task<bool> TestApi(CancellationToken cancellationToken = default) => Task.FromResult(true);
 
+        /// <summary>Satisfies the Telegram download contract without reading a file or contacting the network.</summary>
+        /// <param name="filePath">Unused remote path supplied by the test client.</param>
+        /// <param name="destination">Caller-owned output stream, left unchanged.</param>
+        /// <param name="cancellationToken">Unused SDK token; the stub completes synchronously.</param>
+        /// <returns>An already completed task with no downloaded bytes.</returns>
         public Task DownloadFile(string filePath, Stream destination, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
 
+        /// <summary>Satisfies the Telegram download contract without reading a file or contacting the network.</summary>
+        /// <param name="file">Unused Telegram file metadata from the synthetic update.</param>
+        /// <param name="destination">Caller-owned output stream, left unchanged.</param>
+        /// <param name="cancellationToken">Unused SDK token; the stub completes synchronously.</param>
+        /// <returns>An already completed task with no downloaded bytes.</returns>
         public Task DownloadFile(TGFile file, Stream destination, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
     }

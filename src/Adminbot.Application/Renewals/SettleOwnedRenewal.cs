@@ -24,6 +24,7 @@ public interface IRenewalFunding
     /// <param name="key">Opaque operation key from admission. Not a Telegram id or panel credential.</param>
     /// <param name="token">Cancellation before financial work.</param>
     /// <returns>Detached authoritative row, or null if no longer present.</returns>
+    /// <remarks>Do not replace the original buyer with the current callback sender or resolve a new price during recovery.</remarks>
     /// <example><code>var original = await funding.LoadAsync(operation.OperationKey, token);</code></example>
     Task<XuiV3RenewalOperation?> LoadAsync(string key, CancellationToken token);
 
@@ -31,6 +32,7 @@ public interface IRenewalFunding
     /// <param name="row">Fresh applied owned row scoped to the same bot and payer.</param>
     /// <param name="token">Cancellation of the conditional marker update.</param>
     /// <returns>True only for the executor changing pending to settling. The claim itself moves no money.</returns>
+    /// <remarks>Only the successful claimant may invoke the debit port. Other callers must inspect durable receipts instead.</remarks>
     /// <example><code>var canDebit = await funding.ClaimAsync(applied, token);</code></example>
     Task<bool> ClaimAsync(XuiV3RenewalOperation row, CancellationToken token);
 
@@ -38,6 +40,7 @@ public interface IRenewalFunding
     /// <param name="row">Original operation with immutable receipt identity and positive price in toman.</param>
     /// <param name="token">Cancellation for both receipt reads.</param>
     /// <returns>Existing proof or null when none can safely be established.</returns>
+    /// <remarks>Null does not prove a debit failed. A previous claimant may have lost its response or still be writing evidence.</remarks>
     /// <example><code>var prior = await funding.ReadAsync(original, token);</code></example>
     Task<RenewalDebit?> ReadAsync(XuiV3RenewalOperation row, CancellationToken token);
 
@@ -45,6 +48,7 @@ public interface IRenewalFunding
     /// <param name="row">Applied operation with original bot, payer, amount in toman and selected wallet.</param>
     /// <param name="token">Cancellation cannot authorize replay of an uncertain debit.</param>
     /// <returns>Committed receipt. An indeterminate site call must never fall through to a local debit.</returns>
+    /// <remarks>A refusal before dispatch may permit the documented wallet fallback. An ambiguous site debit must never trigger local collection.</remarks>
     /// <example><code>if (canDebit &amp;&amp; prior is null) debit = await funding.DebitAsync(original, token);</code></example>
     Task<RenewalDebit> DebitAsync(XuiV3RenewalOperation row, CancellationToken token);
 
@@ -53,6 +57,7 @@ public interface IRenewalFunding
     /// <param name="debit">Validated proof, not a request for new money movement.</param>
     /// <param name="token">Cancellation of idempotent writes; recovery may complete them later.</param>
     /// <returns>Task completing after the durable users settlement marker.</returns>
+    /// <remarks>Repairing a missing ledger projection uses the existing debit key, not another withdrawal. Do not unlock before durable completion.</remarks>
     /// <example><code>await funding.CompleteAsync(original, verifiedReceipt, token);</code></example>
     Task CompleteAsync(XuiV3RenewalOperation row, RenewalDebit debit, CancellationToken token);
 
@@ -60,6 +65,7 @@ public interface IRenewalFunding
     /// <param name="row">Unresolved receipt-less operation whose lease is checked in storage.</param>
     /// <param name="token">Cancellation of the status check.</param>
     /// <returns>Persisted settlement status; active claims remain pending further checks.</returns>
+    /// <remarks>Call after a lost claim with no receipt. An elapsed grant is grounds for investigation, never implicit permission to replay.</remarks>
     /// <example><code>var state = await funding.CheckLeaseAsync(original, token);</code></example>
     Task<string> CheckLeaseAsync(XuiV3RenewalOperation row, CancellationToken token);
 }

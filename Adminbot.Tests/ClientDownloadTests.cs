@@ -193,6 +193,7 @@ public sealed partial class ConcurrencyTests
     /// Guards against a future refactor that routes iOS through GitHub discovery, which would make the App Store link
     /// depend on a release payload that has nothing to do with it.
     /// </remarks>
+    /// <returns>Completes after the built-in iOS URL is returned with no outgoing request.</returns>
     [Fact]
     public async Task Ios_target_is_built_in_and_performs_no_provider_call()
     {
@@ -215,6 +216,7 @@ public sealed partial class ConcurrencyTests
     /// The desktop, ARM64, 32-bit, and signature assets are deliberately present in the payload: selecting any of them
     /// would ship a client the customer cannot run.
     /// </remarks>
+    /// <returns>Completes after only the named x64 archive survives Windows asset selection.</returns>
     [Fact]
     public async Task Windows_selects_only_the_exact_x64_archive()
     {
@@ -280,6 +282,7 @@ public sealed partial class ConcurrencyTests
     /// This is the highest-risk selection in the feature: the F-Droid APK sits in the same release with a nearly identical
     /// name, so a prefix-only match would silently ship the wrong package.
     /// </remarks>
+    /// <returns>Completes after the matching ARM64 release is selected over F-Droid variants.</returns>
     [Fact]
     public async Task Android_selects_the_exact_arm64_apk_and_never_the_fdroid_build()
     {
@@ -315,6 +318,7 @@ public sealed partial class ConcurrencyTests
     /// A tag such as <c>v2.2.6</c> must be normalized for the exact-name match without leaking the <c>v</c> into the file
     /// name or the displayed version.
     /// </summary>
+    /// <returns>Completes after a version-prefixed release resolves to the expected APK.</returns>
     [Fact]
     public async Task Android_normalizes_a_leading_v_in_the_release_tag()
     {
@@ -341,6 +345,7 @@ public sealed partial class ConcurrencyTests
     /// <summary>
     /// When the vendor renames the exact asset, the fallback may still succeed if exactly one safe ARM64 candidate exists.
     /// </summary>
+    /// <returns>Completes after the unique safe ARM64 fallback wins without an exact filename match.</returns>
     [Fact]
     public async Task Android_fallback_accepts_a_single_safe_arm64_candidate()
     {
@@ -484,6 +489,7 @@ public sealed partial class ConcurrencyTests
     /// The invariant is one upstream request per repository per freshness window, asserted both for sequential reuse and
     /// for several callers that race the very first refresh.
     /// </remarks>
+    /// <returns>Completes after concurrent requests share one fetch and subsequent hits use the cache.</returns>
     [Fact]
     public async Task Release_lookups_are_cached_and_single_flight()
     {
@@ -545,6 +551,7 @@ public sealed partial class ConcurrencyTests
     /// Customers must not be told a cached version was freshly verified, and they must not lose the feature during a short
     /// provider outage.
     /// </remarks>
+    /// <returns>Completes after stale data is clearly identified and expires at the configured limit.</returns>
     [Fact]
     public async Task Failed_refresh_serves_a_clearly_labelled_stale_link_within_the_ceiling()
     {

@@ -1,13 +1,14 @@
-# Phase 0: current entry points and effect owners
+# Phase 0: baseline entry points and effect owners
 
-Source: `03663bbb9d9cab7f36f6632859243198c7a82e11`. This is a map of the **running design**, not the
-[target modules](../architecture/module-boundaries.md). Use it with the [measurements](../testing/baseline.md)
+Source: `03663bbb9d9cab7f36f6632859243198c7a82e11`. This is the **pre-refactor** inventory.
+See [current assembly ownership](../architecture/solution-structure.md) and the
+[module boundaries](../architecture/module-boundaries.md). Use it with the [measurements](../testing/baseline.md)
 and [risk register](RISKS.md). Keys below are wire contracts, not permission checks. A row identifies
 a seam to test before moving it; it does not certify every branch.
 
 ## From input to effect
 
-1. [Program.cs](../../Program.cs) handles `--migration-check`, `--recover-missed-tenant-card-receipts`,
+1. The original `Program.cs` (now [HostCommands](../../src/Adminbot.Host/Hosting/HostCommands.cs)) handles `--migration-check`, `--recover-missed-tenant-card-receipts`,
    `telemetry-report` and `telemetry-benchmark` before normal startup. Receipt recovery has an explicit
    apply mode; it is **not** a benchmark. Normal startup wires ASP.NET controllers, EF factories, Telegram
    and background services in a single executable. No separate Worker or Web deployment exists.
@@ -60,9 +61,10 @@ prefix concatenation and reply keyboard text. Search `WithCallbackData`, `Callba
 
 ## Payment edge
 
-[PaymentController](../../Controllers/PaymentController.cs) is the active HTTP entry. It reaches
-`TenantBotService` directly. Provider request/response code also lives under `Domain/`, so that
-directory cannot be referenced as though it were an isolated business layer.
+At baseline, `Controllers/PaymentController.cs` reached `TenantBotService` directly and provider
+request code lived under `Domain/`. In the new host the [HTTP controller](../../src/Adminbot.Web/PaymentController.cs)
+uses typed application ports. See the [callback handlers](../../src/Adminbot.Host/Payments) and
+[transport adapters](../../src/Adminbot.Infrastructure/Payments) before changing a route.
 
 | Route | Boundary to preserve |
 |---|---|
@@ -78,10 +80,11 @@ See also [current money and lifecycle rules](BEHAVIOR.md).
 
 ## Hosted work and non-interactive entry points
 
-[Program.cs](../../Program.cs) registers these 27 hosted services (including singleton aliases).
-Recheck that set before moving startup. Running an old and new writer at the same time is not a safe rollout.
+The original `Program.cs` registered these 27 hosted services (including singleton aliases).
+Recheck [the current composition root](../../src/Adminbot.Host/Hosting/Program.Composition.cs) for additions.
+Running an old and new writer at the same time is not a safe rollout.
 
-| Area | Current registrations | Durable boundary or dependency |
+| Area | Baseline registrations | Durable boundary or dependency |
 |---|---|---|
 | Routing | `MultiBotHostedService`, `TelegramUpdateScheduler`, `TelegramEndpointCoordinatorWorker`, `TelegramEndpointNotificationWorker` | Receiver token/generation, inbox sequence, endpoint operations, delivery intents. |
 | Ownership and finance | `WalletOperationReconciliationService`, `TenantCustomerWalletRecoveryWorker`, `TenantDiscountReservationWorker`, `ReferralReconciliationHostedService`, `GozargahSiteSyncRetryService` | Original receipt, exact order, code reservation, qualifying principal and site outbox. Site wallet debit is a different synchronous operation. |

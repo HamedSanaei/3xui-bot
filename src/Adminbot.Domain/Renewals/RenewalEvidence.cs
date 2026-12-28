@@ -203,6 +203,7 @@ public static class RenewalEvidence
     /// <summary>Classifies missing, invalid or inaccessible evidence as inconclusive.</summary>
     /// <param name="summary">Non-sensitive reason code from transport or durable-payload validation.</param>
     /// <returns>A result that neither authorizes settlement nor increases exact pre-state evidence.</returns>
+    /// <remarks>Unavailability supplies no pre-mutation observation. It neither releases the account nor authorizes a payment.</remarks>
     /// <example><code>return Unavailable("identity=unavailable");</code></example>
     public static RenewalComparisonResult Unavailable(string summary) => Result(RecoveryOutcome.Unavailable, summary);
 }

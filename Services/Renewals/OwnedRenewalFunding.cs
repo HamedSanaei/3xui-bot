@@ -18,6 +18,8 @@ public sealed class OwnedRenewalFunding(UserDbContextFactory users, XuiV3Renewal
     /// <param name="key">Required opaque key of the existing owned renewal.</param>
     /// <param name="token">Cancellation for this users.db read.</param>
     /// <returns>Detached original terms or null; an absent record prohibits settlement.</returns>
+    /// <remarks>Use the committed payer and route, never a callback's current user or a newly chosen payment method.</remarks>
+    /// <example><code>var original = await funding.LoadAsync(operationKey, token);</code></example>
     public Task<XuiV3RenewalOperation> LoadAsync(string key, CancellationToken token) =>
         operations.GetByKeyAsync(key, token);
 
@@ -25,6 +27,8 @@ public sealed class OwnedRenewalFunding(UserDbContextFactory users, XuiV3Renewal
     /// <param name="row">Applied operation validated against the originating bot and payer.</param>
     /// <param name="token">Database cancellation; it never resets a committed claim.</param>
     /// <returns>True only for the first authorized executor. No wallet debit occurs here.</returns>
+    /// <remarks>Only the winning transition can initiate collection. Losing callers may look for receipts but must not repeat a debit.</remarks>
+    /// <example><code>var acquired = await funding.ClaimAsync(applied, token);</code></example>
     public Task<bool> ClaimAsync(XuiV3RenewalOperation row, CancellationToken token) =>
         operations.TryClaimSettlementAsync(row, token);
 
@@ -114,6 +118,8 @@ public sealed class OwnedRenewalFunding(UserDbContextFactory users, XuiV3Renewal
     /// <param name="row">Applied row for which neither journal could prove a debit.</param>
     /// <param name="token">Cancellation for the conditional users.db transition.</param>
     /// <returns>Current persisted settlement state.</returns>
+    /// <remarks>Expiration is evidence of an abandoned claim, not proof that the website or local wallet was untouched.</remarks>
+    /// <example><code>var state = await funding.CheckLeaseAsync(applied, token);</code></example>
     public Task<string> CheckLeaseAsync(XuiV3RenewalOperation row, CancellationToken token) =>
         operations.ResolveSettlementStateAsync(row, token);
 }

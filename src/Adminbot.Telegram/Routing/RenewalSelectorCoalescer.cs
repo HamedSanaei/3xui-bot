@@ -149,8 +149,19 @@ public sealed class RenewalSelectorCoalescer
         return true;
     }
 
+    /// <summary>Identifies a renewal menu tap within one bot and Telegram sender's queue.</summary>
+    /// <param name="ChatId">Telegram chat ID from the callback message.</param>
+    /// <param name="MessageId">Positive Telegram message ID within the chat.</param>
+    /// <param name="ClientId">Positive numeric panel client ID from the selector, not proof of ownership.</param>
+    /// <param name="Page">Nonnegative source list page.</param>
+    /// <param name="Origin">Validated selector route: aren or asren.</param>
     private readonly record struct Selector(long ChatId, int MessageId, int ClientId, int Page, string Origin);
 
+    /// <summary>Retains a recently completed selector solely to coalesce taps already queued during execution.</summary>
+    /// <param name="Selector">Exact chat, message, client, page and route for this conversation.</param>
+    /// <param name="Sequence">Original admission sequence; only later entries can be coalesced.</param>
+    /// <param name="AcceptedAtUtc">UTC instant the first tap entered the durable inbox.</param>
+    /// <param name="CompletedAtUtc">UTC completion instant; later user intent outside this interval remains independent.</param>
     private sealed record CompletedSelector(
         Selector Selector,
         long Sequence,

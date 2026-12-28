@@ -10,6 +10,7 @@ public static class PurchaseBatch
     /// <param name="orderId">Required existing unique order identity; must not contain credentials.</param>
     /// <param name="position">One-based slot in the accepted order, from one to ten.</param>
     /// <returns>Logical creation-journal key; not authorization for a POST.</returns>
+    /// <remarks>Use the persisted ordinal even if earlier slots failed. Reindexing on restart could create a second account.</remarks>
     /// <example><code>var key = PurchaseBatch.CreationKey(order.Id, 1);</code></example>
     public static string CreationKey(string orderId, int position) => $"create:{orderId}:{position}";
 

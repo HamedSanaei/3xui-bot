@@ -614,7 +614,8 @@ public sealed class TelegramUpdateLatencyScope : IDisposable
     /// <remarks>
     /// Called immediately around the decorator's single inner SendRequest await. The lock protects only metadata,
     /// never network work. Unique slot ownership prevents late or duplicate completion from removing a newer request.
-    /// never network work. The immutable attempt is captured once. Unique slot ownership protects later requests.
+    /// The first visible response records its attempt timestamp once, before any completion event.
+    /// </remarks>
     /// <example><code>var timer = scope.MeasureTelegramRequest(kind); // Complete once in the request's finally block.</code></example>
     internal TelegramRequestTimer MeasureTelegramRequest(TelegramForegroundRequestKind kind)
     {

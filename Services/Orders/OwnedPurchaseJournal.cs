@@ -17,6 +17,7 @@ public sealed class OwnedPurchaseJournal(UserDbContextFactory users)
     /// <param name="session">Optional bot-scoped purchase session read from durable state, never from callback data.</param>
     /// <param name="token">Cancellation of the detached read.</param>
     /// <returns>The order and all slots, or null for a fresh session. Verify chat, panel and route with CanResume before use.</returns>
+    /// <remarks>A session key alone is insufficient: the query also binds the originating bot and Telegram buyer. It does not reserve another item.</remarks>
     /// <example><code>var prior = await journal.FindAsync(botId, buyerId, state.PurchaseSessionId, token);</code></example>
     public async Task<OwnedPurchaseOrder> FindAsync(string botId, long buyerId, string session, CancellationToken token)
     {
@@ -130,6 +131,7 @@ public sealed class OwnedPurchaseJournal(UserDbContextFactory users)
     /// <param name="messageId">Positive Telegram message ID returned in the bound delivery chat.</param>
     /// <param name="token">Cancellation of the short acknowledgement write; a failed write leaves the claim closed.</param>
     /// <returns>Completion after persisting the message ID once.</returns>
+    /// <remarks>Only an existing send claim can record a positive message ID. A replay with a different ID cannot overwrite delivery evidence.</remarks>
     /// <exception cref="InvalidOperationException">Telegram returned no message identity or the claim is absent or conflicting.</exception>
     /// <example><code>await journal.DeliveredAsync(item, message.Id, token);</code></example>
     public async Task DeliveredAsync(OwnedPurchaseItem item, int messageId, CancellationToken token)

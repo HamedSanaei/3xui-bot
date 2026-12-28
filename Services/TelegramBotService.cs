@@ -4513,6 +4513,11 @@ public partial class TelegramBotService
         return null;
     }
 
+    /// <summary>Checks the global operator list independently of tenant ownership.</summary>
+    /// <param name="telegramUserId">Telegram sender ID from the current update, not the destination chat or a store ID.</param>
+    /// <returns>True only for an operator recognized by the global access policy.</returns>
+    /// <remarks>A store role or colleague flag cannot grant this permission.</remarks>
+    /// <example><code>if (!IsSuperAdminUser(senderId)) return;</code></example>
     private bool IsSuperAdminUser(long telegramUserId) =>
         TelegramAccessPolicy.IsGlobalSuperAdmin(telegramUserId, _appConfig.AdminsUserIds);
 

@@ -39,6 +39,10 @@ internal readonly struct TelegramNavigationCommand
         _inner = new AppRouting.TelegramNavigationCommand(appKind, payload);
     }
 
+    /// <summary>Wraps a parsed application command for existing Telegram handlers.</summary>
+    /// <param name="inner">Command kind and payload already parsed by the application router; do not log the payload.</param>
+    /// <remarks>Does not parse untrusted text again or change conversation state.</remarks>
+    /// <example><code>var command = new TelegramNavigationCommand(parsed);</code></example>
     internal TelegramNavigationCommand(AppRouting.TelegramNavigationCommand inner)
     {
         _inner = inner;

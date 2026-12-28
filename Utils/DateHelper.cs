@@ -10,13 +10,14 @@ namespace Adminbot.Utils
 {
     static class DateHelper
     {
+        /// <summary>Formats an already localized time with the Persian calendar for display.</summary>
+        /// <param name="GregorianDate">Date and wall clock in the caller's chosen time zone, within the Persian calendar range.</param>
+        /// <returns>Year, month and day followed by a 24-hour clock to the minute.</returns>
+        /// <remarks>Does not convert UTC or select a time zone. Preserve the original timestamp for ordering.</remarks>
+        /// <exception cref="ArgumentOutOfRangeException">The date is outside the calendar's supported range.</exception>
+        /// <example><code>var displayDate = localTime.ConvertToHijriShamsi();</code></example>
         public static string ConvertToHijriShamsi(this DateTime GregorianDate)
         {
-            // DateTime d = GregorianDate;
-            // PersianCalendar pc = new PersianCalendar();
-            // return string.Format("{0}/{1}/{2} - {3}:{4}", pc.GetYear(d), pc.GetMonth(d), pc.GetDayOfMonth(d), GregorianDate.Hour, GregorianDate.Minute);
-            // //Console.WriteLine(string.Format("{0}/{1}/{2}", pc.GetYear(d), pc.GetMonth(d), pc.GetDayOfMonth(d)));
-
             PersianCalendar pc = new PersianCalendar();
             return string.Format("{0:0000}/{1:00}/{2:00} - {3:00}:{4:00}",
                 pc.GetYear(GregorianDate),

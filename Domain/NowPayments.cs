@@ -302,6 +302,13 @@ namespace Adminbot.Domain
         {
         }
 
+        /// <summary>Binds the host settings, exchange-rate source and optional transport to one invoice client.</summary>
+        /// <param name="configuration">Required application settings including provider credentials; do not log this object.</param>
+        /// <param name="httpClient">Optional injected transport owned by the caller. Supply no automatic POST retry handler.</param>
+        /// <param name="dollarPriceQuoteProvider">Required source of current USDT quotes normalized to toman.</param>
+        /// <remarks>Construction reads configuration only. Rate queries and payment requests happen later.</remarks>
+        /// <exception cref="ArgumentNullException">The rate provider is missing.</exception>
+        /// <example><code>var gateway = new NowPayments(settings, transport, fixedRates);</code></example>
         internal NowPayments(
             IConfiguration configuration,
             HttpClient httpClient,
@@ -454,6 +461,14 @@ namespace Adminbot.Domain
             CancellationToken cancellationToken = default)
             => _client.FindPaymentStatusByInvoiceOrOrderAsync(invoiceId, orderId, cancellationToken);
 
+        /// <summary>Quotes a wallet principal using a canonical toman rate without opening an invoice.</summary>
+        /// <param name="tomanAmount">Positive wallet principal in whole Iranian toman.</param>
+        /// <param name="priceTomanPerUsdt">Positive whole toman for one USDT; convert rial first.</param>
+        /// <returns>The quoted USDT rounded to six decimals, with a minimum of 0.000001.</returns>
+        /// <remarks>Midpoints round away from zero. No network lookup or wallet change occurs.</remarks>
+        /// <exception cref="ArgumentException">The principal is not positive.</exception>
+        /// <exception cref="NowPaymentsRateUnavailableException">No positive conversion rate was supplied.</exception>
+        /// <example><code>var quote = NowPayments.ConvertTomanUsingCanonicalIrtPrice(200_000, 100_000);</code></example>
         internal static decimal ConvertTomanUsingCanonicalIrtPrice(long tomanAmount, long priceTomanPerUsdt)
         {
             if (tomanAmount <= 0)
@@ -463,6 +478,12 @@ namespace Adminbot.Domain
             return NowPaymentsRateRules.ConvertTomanUsingCanonicalIrtPrice(tomanAmount, priceTomanPerUsdt);
         }
 
+        /// <summary>Converts the optional fallback exchange rate to the same units as a live quote.</summary>
+        /// <param name="configuredPrice">Configured whole currency units per USDT, or zero when disabled.</param>
+        /// <param name="configuredUnit">Configured source unit interpreted by the domain policy; never inferred from magnitude.</param>
+        /// <returns>Whole toman per USDT, or zero when no usable fallback exists.</returns>
+        /// <remarks>Normalizes configuration only; a zero result must not be used as a divisor.</remarks>
+        /// <example><code>var price = NowPayments.NormalizeConfiguredFallbackPriceIrt(1_000_000, "rial");</code></example>
         internal static long NormalizeConfiguredFallbackPriceIrt(long configuredPrice, string configuredUnit)
             => NowPaymentsRateRules.NormalizeConfiguredFallbackPriceIrt(configuredPrice, configuredUnit);
     }

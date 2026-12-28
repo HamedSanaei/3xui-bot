@@ -362,6 +362,8 @@ public sealed class TetraminatorSettlementService
     /// <param name="payment">Officially paid wallet payment; its immutable origin excludes tenant credits from owned referrals.</param>
     /// <param name="cancellationToken">Cancellation token for referral persistence and notifications.</param>
     /// <returns>A task that completes after reward application or durable retry state is recorded.</returns>
+    /// <remarks>Use the original bot and credited wallet amount in toman, not a later profile or provider total. The reward has its own replay protection; retrying it must not credit principal again.</remarks>
+    /// <example><code>await ProcessReferralAsync(payment, token);</code></example>
     private Task ProcessReferralAsync(TetraminatorPaymentInfo payment, CancellationToken cancellationToken)
         => _referralService.ProcessFinalOwnedWalletPaymentAsync(
             new ReferralPaymentSource(
@@ -411,6 +413,8 @@ public sealed class TetraminatorSettlementService
     /// <param name="payment">Payment officially confirmed after its prior provisional credit.</param>
     /// <param name="user">Wallet owner displayed in the central audit.</param>
     /// <param name="source">Non-secret callback or manual-check source.</param>
+    /// <remarks>A previously credited invoice is reported as confirmed, not credited again. Failure to notify does not reverse either receipt.</remarks>
+    /// <example><code>LogOfficialConfirmationAfterProvisional(payment, user, source);</code></example>
     private void LogOfficialConfirmationAfterProvisional(TetraminatorPaymentInfo payment, CredUser user, string source)
     {
         _logger.LogPayment(
@@ -427,6 +431,8 @@ public sealed class TetraminatorSettlementService
     /// </summary>
     /// <param name="payment">Payment whose strongest stable identifier is required.</param>
     /// <returns>Provider pay id, local order id, or invariant internal id in that priority order.</returns>
+    /// <remarks>Use the recorded invoice identity across retries. A Telegram update or notification ID changes on redelivery and is not a substitute.</remarks>
+    /// <example><code>var reference = GetStablePaymentId(payment);</code></example>
     private static string GetStablePaymentId(TetraminatorPaymentInfo payment)
         => !string.IsNullOrWhiteSpace(payment.PayId)
             ? payment.PayId.Trim()
@@ -439,6 +445,8 @@ public sealed class TetraminatorSettlementService
     /// </summary>
     /// <param name="payment">Payment being considered for owned-wallet settlement.</param>
     /// <returns><c>true</c> for owned wallet charges; <c>false</c> for tenant orders.</returns>
+    /// <remarks>This checks the purpose label only, including compatible historical blanks. Revalidate invoice ownership and order linkage before settlement.</remarks>
+    /// <example><code>var charge = IsWalletCharge(payment);</code></example>
     private static bool IsWalletCharge(TetraminatorPaymentInfo payment)
         => PaymentPurposePolicy.CanSettleAsWalletCharge(payment?.PaymentPurpose);
 
@@ -467,6 +475,8 @@ public sealed class TetraminatorSettlementService
     /// </summary>
     /// <param name="payment">Payment containing originating bot id and username attribution.</param>
     /// <returns>Runtime context used only for central payment logging.</returns>
+    /// <remarks>Use the persisted origin during asynchronous confirmation. Selecting this log context does not authorize a wallet operation.</remarks>
+    /// <example><code>var context = CreatePaymentBotContext(payment);</code></example>
     private BotRuntimeContext CreatePaymentBotContext(TetraminatorPaymentInfo payment)
     {
         var bot = _botRegistry.GetById(payment.BotId);
@@ -476,5 +486,7 @@ public sealed class TetraminatorSettlementService
     /// <summary>HTML-encodes provider and audit values before Telegram delivery.</summary>
     /// <param name="value">Potentially null text that may contain Telegram HTML metacharacters.</param>
     /// <returns>Non-null HTML-safe text.</returns>
+    /// <remarks>Escape display values once. Encoding markup is not redaction; keep credentials and provider payloads out of messages.</remarks>
+    /// <example><code>var escaped = Html(displayName);</code></example>
     private static string Html(string value) => WebUtility.HtmlEncode(value ?? string.Empty);
 }

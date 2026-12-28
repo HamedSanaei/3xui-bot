@@ -359,6 +359,8 @@ namespace Adminbot.Domain
         /// <param name="isProvisional">Whether the source credit is provisional; NOWPayments callers pass <c>false</c>.</param>
         /// <param name="cancellationToken">Cancellation token for referral persistence and notifications.</param>
         /// <returns>A task that completes after referral work is applied or safely persisted for retry.</returns>
+        /// <remarks>Pass partial or provisional status through unchanged: neither is eligible for a final referral. The reward has its own replay protection; retrying it must not credit principal again.</remarks>
+        /// <example><code>await ProcessReferralAsync(payment, isProvisional, token);</code></example>
         private Task ProcessReferralAsync(
             SwapinoPaymentInfo payment,
             bool isProvisional,
@@ -426,6 +428,8 @@ namespace Adminbot.Domain
         /// </summary>
         /// <param name="payment">Local NOWPayments row containing provider and local identifiers.</param>
         /// <returns>Payment id, invoice id, order id, or local row id in that precedence order.</returns>
+        /// <remarks>Use the recorded invoice identity across retries. A Telegram update or notification ID changes on redelivery and is not a substitute.</remarks>
+        /// <example><code>var reference = GetReferralProviderPaymentId(payment);</code></example>
         private static string GetReferralProviderPaymentId(SwapinoPaymentInfo payment)
         {
             return FirstNonEmpty(
@@ -440,6 +444,9 @@ namespace Adminbot.Domain
         /// </summary>
         /// <param name="values">Identifiers ordered from strongest provider id to local fallback.</param>
         /// <returns>A trimmed non-empty identifier.</returns>
+        /// <remarks>Supply a stable final fallback, normally the invariant local invoice ID, so recovery never chooses a fresh identifier.</remarks>
+        /// <exception cref="InvalidOperationException">No nonblank identifier was supplied.</exception>
+        /// <example><code>var reference = FirstNonEmpty(paymentId, invoiceId, orderId);</code></example>
         private static string FirstNonEmpty(params string[] values)
         {
             return values.First(x => !string.IsNullOrWhiteSpace(x)).Trim();
@@ -684,6 +691,8 @@ namespace Adminbot.Domain
         /// <summary>Escapes a value for the HTML payment audit message.</summary>
         /// <param name="value">Optional non-secret display text from the payment or user record.</param>
         /// <returns>HTML-safe text, empty for null. Never use this to expose a secret.</returns>
+        /// <remarks>Escape display values once. Encoding markup is not redaction; keep credentials and provider payloads out of messages.</remarks>
+        /// <example><code>var escaped = Html(displayName);</code></example>
         private static string Html(string value)
         {
             return System.Net.WebUtility.HtmlEncode(value ?? string.Empty);
@@ -692,6 +701,8 @@ namespace Adminbot.Domain
         /// <summary>Formats a crypto amount for the audit, without changing its stored precision.</summary>
         /// <param name="value">Provider-reported decimal in the associated crypto currency.</param>
         /// <returns>Invariant text with at most eight fractional digits, not an accounting input.</returns>
+        /// <remarks>Formatting rounds the audit display only. The provider comparison must use the original numeric value.</remarks>
+        /// <example><code>var displayed = FormatDecimal(payAmount);</code></example>
         private static string FormatDecimal(decimal value)
         {
             return value.ToString("0.########", CultureInfo.InvariantCulture);

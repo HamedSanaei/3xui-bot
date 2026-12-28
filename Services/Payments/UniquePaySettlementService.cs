@@ -545,6 +545,8 @@ public sealed class UniquePaySettlementService
     /// <param name="payment">Final wallet payment with durable credit; immutable origin excludes tenant charges from referral rewards.</param>
     /// <param name="cancellationToken">Cancellation token for referral event processing.</param>
     /// <returns>A task that completes after reward work succeeds or is durably left retryable.</returns>
+    /// <remarks>Use the credited principal in toman, excluding the customer invoice fee. The reward has its own replay protection; retrying it must not credit principal again.</remarks>
+    /// <example><code>await ProcessReferralAsync(payment, token);</code></example>
     private Task ProcessReferralAsync(UniquePayPaymentInfo payment, CancellationToken cancellationToken)
         => _referralService.ProcessFinalOwnedWalletPaymentAsync(
             new ReferralPaymentSource(
@@ -684,6 +686,8 @@ public sealed class UniquePaySettlementService
     /// </summary>
     /// <param name="payment">UniquePay payment containing provider and merchant identifiers.</param>
     /// <returns>Provider reference when present; otherwise merchant hash or invariant local id.</returns>
+    /// <remarks>Use the recorded invoice identity across retries. A Telegram update or notification ID changes on redelivery and is not a substitute.</remarks>
+    /// <example><code>var reference = GetStableProviderId(payment);</code></example>
     private static string GetStableProviderId(UniquePayPaymentInfo payment)
         => !string.IsNullOrWhiteSpace(payment.RefId)
             ? payment.RefId.Trim()
@@ -696,11 +700,15 @@ public sealed class UniquePaySettlementService
     /// </summary>
     /// <param name="payment">Payment proposed for wallet settlement.</param>
     /// <returns><c>true</c> for wallet charges and <c>false</c> for tenant orders.</returns>
+    /// <remarks>This checks the purpose label only, including compatible historical blanks. Revalidate invoice ownership and order linkage before settlement.</remarks>
+    /// <example><code>var charge = IsOwnedWalletCharge(payment);</code></example>
     private static bool IsOwnedWalletCharge(UniquePayPaymentInfo payment)
         => PaymentPurposePolicy.CanSettleAsWalletCharge(payment?.PaymentPurpose);
 
     /// <summary>HTML-encodes provider and audit values before Telegram delivery.</summary>
     /// <param name="value">Potentially null user/provider text.</param>
     /// <returns>Non-null HTML-safe text.</returns>
+    /// <remarks>Escape display values once. Encoding markup is not redaction; keep credentials and provider payloads out of messages.</remarks>
+    /// <example><code>var escaped = Html(displayName);</code></example>
     private static string Html(string value) => WebUtility.HtmlEncode(value ?? string.Empty);
 }

@@ -121,6 +121,13 @@ public sealed class MandatoryJoinMembershipCache : IMandatoryJoinMembershipCache
                 .OrderBy(channel => channel, StringComparer.Ordinal));
     }
 
+    /// <summary>Builds a positive membership cache key from the exact bot, viewer and required channel set.</summary>
+    /// <param name="botId">Logical bot ID for the requesting owned or tenant bot. Missing or blank disables caching.</param>
+    /// <param name="telegramUserId">Positive Telegram sender ID; nonpositive IDs must bypass the cache.</param>
+    /// <param name="channelIds">Current required channels for this bot. An absent or empty normalized set disables caching.</param>
+    /// <returns>An internal key, or null when the membership context cannot be identified.</returns>
+    /// <remarks>Never reuse a positive result across stores or different required channel sets. The key is not for logs.</remarks>
+    /// <example><code>var key = TryBuildKey(botId, senderId, channels);</code></example>
     private static string? TryBuildKey(string? botId, long telegramUserId, IEnumerable<string>? channelIds)
     {
         var normalizedBotId = (botId ?? string.Empty).Trim();

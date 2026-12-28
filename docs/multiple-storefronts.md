@@ -158,11 +158,11 @@ financial/XUI claim remains for the global super-admin's reviewed recovery. Atla
 financial approval stays global-super-admin-only; this owner button never grants it. The returned outcome clears
 only the active owned-bot/user input and refreshes the same storefront panel; notification failure cannot undo settlement.
 
-## Deployment (manual)
+## Deployment checks for the approved release
 
 1. Run full tests, Release build and both `dotnet ef migrations has-pending-model-changes --context ...` checks.
    Publish to a new release directory with
-   `dotnet publish -c Release -f net10.0 -r linux-x64 --self-contained false`.
+   `dotnet publish src/Adminbot.Host/Adminbot.Host.csproj -c Release -f net10.0 -r linux-x64 --self-contained false`.
 2. Run the published migration preflight on fresh databases and backup copies of the current databases:
    `Adminbot --migration-check --users-source <copy-users.db> --credentials-source <copy-credentials.db>`.
    This mode starts no Telegram receiver or web server. Follow the immutable-release procedure in `deployment.md`.

@@ -86,6 +86,11 @@ public sealed class UserStateStore : IConversationTransientResetPort
         return ConversationStateTransition.IsReadyToUpdate(ToSnapshot(row));
     }
 
+    /// <summary>Projects the selection fields required for conversation routing.</summary>
+    /// <param name="row">Required user view of the already resolved bot and Telegram sender.</param>
+    /// <returns>Detached routing values only; not a quote, authorization or writable state row.</returns>
+    /// <remarks>The snapshot contains no recipient identifier. Keep it within the same conversation.</remarks>
+    /// <example><code>var selection = ToSnapshot(user);</code></example>
     private static ConversationStateSnapshot ToSnapshot(User row) => new()
     {
         LastStep = row.LastStep,
@@ -193,6 +198,17 @@ public sealed class UserStateStore : IConversationTransientResetPort
     private Task WriteAsync(User user, bool clear, bool replace) =>
         WriteForBotAsync(BotContextAccessor.CurrentBotId, user, clear, replace, CancellationToken.None);
 
+    /// <summary>Commits a reset, partial update or reset followed by an update for one conversation.</summary>
+    /// <param name="botId">Logical bot ID resolved by the host. Empty uses the legacy default bot.</param>
+    /// <param name="user">Required state input whose Id is the Telegram sender ID, not a tenant or chat ID.</param>
+    /// <param name="clear">Clear transient state before applying any supplied fields when true.</param>
+    /// <param name="replace">When true, apply supplied fields; null values preserve the state left by the clear step.</param>
+    /// <param name="cancellationToken">Cancellation from the owning update, including SQLite admission and commit.</param>
+    /// <returns>Completion after the transaction commits. No caller save is required.</returns>
+    /// <remarks>Both keys participate in the lookup. A missing row starts empty. SQLite retry encloses the entire local transaction, never a provider call.</remarks>
+    /// <exception cref="ArgumentNullException">The user input was null.</exception>
+    /// <exception cref="OperationCanceledException">Cancellation was observed during the database operation.</exception>
+    /// <example><code>await WriteForBotAsync(botId, user, clear: true, replace: false, cancellationToken: token);</code></example>
     private async Task WriteForBotAsync(string botId, User user, bool clear, bool replace, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(user);

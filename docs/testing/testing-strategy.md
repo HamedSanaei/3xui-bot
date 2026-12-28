@@ -52,6 +52,13 @@ and `--include '[Adminbot.Domain]*'` alongside `--include '[Adminbot]*'`. Run
 original host-only check still applies. The line and branch definitions are unchanged; a library with
 only enum declarations has no executable probes and is reported as not measurable, not 100%.
 
+For the final layout, instrument the host and all seven production assemblies using Coverlet 10.1.1
+on an isolated Release test output. Run `python3 -B scripts/phase0-coverage.py --solution coverage.json`.
+This mode requires the exact production set; a missing assembly or test assembly fails validation.
+Exclude generated migrations from both the host and Persistence for application comparisons. Keep
+`--with-core` for reproducing earlier reports, not as evidence of current whole-solution coverage.
+See [refactor verification](refactor-verification.md) for the measured baseline comparison and known gaps.
+
 ## Critical scenario matrix
 
 | Scenario | Required assertions |

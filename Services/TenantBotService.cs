@@ -14480,8 +14480,15 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     internal static bool ISTELEGRAMMESSAGENOTMODIFIED(int errorCode, string message) =>
         TelegramDeliveryErrorClassifier.IsMessageNotModified(errorCode, message);
 
+    /// <summary>Distinguishes a vanished tenant message from an unchanged edit or transport failure.</summary>
+    /// <param name="errorCode">HTTP-style Telegram API error number returned for the edit.</param>
+    /// <param name="message">Optional Telegram error detail. Inspect locally; never forward or log it.</param>
+    /// <returns>True only for a 400 response describing a missing edit target.</returns>
+    /// <remarks>A missing message is not evidence that a new invoice or quote was accepted.</remarks>
+    /// <example><code>var missing = ISTELEGRAMEDITTARGETMISSING(error.ErrorCode, error.Message);</code></example>
     internal static bool ISTELEGRAMEDITTARGETMISSING(int errorCode, string message) =>
         TelegramDeliveryErrorClassifier.IsEditTargetMissing(errorCode, message);
+
     /// <summary>Edits a message while treating only Telegram's message-not-modified response as success.</summary>
     /// <param name="botClient">Required Telegram transport belonging to the bot that owns the message.</param>
     /// <param name="chatId">Required Telegram chat identifier containing the message, not an internal tenant id.</param>

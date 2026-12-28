@@ -34,6 +34,11 @@ internal sealed class TelegramRenewalSelectorCoalescer
     public void RecordSuccess(TelegramUpdateWorkItem item) =>
         _inner.RecordSuccess(ToQueuedUpdate(item));
 
+    /// <summary>Projects one inbox entry into the renewal selector coalescer.</summary>
+    /// <param name="item">Required admitted Telegram work item with its original bot ID, sender, update and UTC admission time.</param>
+    /// <returns>A transient view that retains the queue sequence and exact conversation key.</returns>
+    /// <remarks>The same sender in another bot is a different queue. This projection does not acknowledge callbacks.</remarks>
+    /// <example><code>var candidate = ToQueuedUpdate(item);</code></example>
     private static QueuedRenewalUpdate ToQueuedUpdate(TelegramUpdateWorkItem item) =>
         new(item.Sequence, new ConversationKey(item.Key.BotId, item.Key.TelegramUserId), item.Update, item.AcceptedAtUtc);
 }

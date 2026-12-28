@@ -99,6 +99,7 @@ public sealed class PaymentGatewayContractTests
     /// <summary>Ensures ambiguous HTTP/transport/malformed failures during invoice creation never trigger a second POST across all five gateways.</summary>
     /// <param name="provider">One of the five live payment providers.</param>
     /// <param name="failureMode">Simulated ambiguous response: 503, transport drop, timeout, malformed JSON, or 307 redirect.</param>
+    /// <returns>Completes after the scripted ambiguous creation makes only one outgoing request.</returns>
     [Theory]
     [InlineData("tetraminator", "503")]
     [InlineData("tetraminator", "transport")]
@@ -177,6 +178,7 @@ public sealed class PaymentGatewayContractTests
     }
 
     /// <summary>Verifies read-only inquiries retry transient failures while non-retried create/verify endpoints still send once.</summary>
+    /// <returns>Completes after the simulated outage exercises read retries without retrying a verification POST.</returns>
     [Fact]
     public async Task Read_only_inquiries_retry_transient_errors_while_verify_posts_execute_once()
     {
@@ -239,6 +241,7 @@ public sealed class PaymentGatewayContractTests
     }
 
     /// <summary>Rejects mismatched HooshPay and NOWPayments signed IPNs before mutating amounts or settling wallets.</summary>
+    /// <returns>Completes after rejected payment evidence leaves the recorded amounts and balances intact.</returns>
     [Fact]
     public async Task Signed_ipns_with_mismatched_identity_amount_or_fee_return_conflict_without_mutation()
     {
@@ -1470,6 +1473,8 @@ public sealed class PaymentGatewayContractTests
     private sealed class FixedQuoteProvider(DollarPriceQuote quote) : IDollarPriceQuoteProvider
     {
         /// <summary>Returns the preconfigured test quote without performing network I/O.</summary>
+        /// <param name="cancellationToken">Optional query cancellation; the fixed result is synchronous.</param>
+        /// <returns>The market quote injected for this test, without a price request.</returns>
         public Task<DollarPriceQuote> NobitexUSDTIRTQuote(CancellationToken cancellationToken = default) => Task.FromResult(quote);
     }
 
@@ -1477,6 +1482,9 @@ public sealed class PaymentGatewayContractTests
     private sealed class DelegateHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
     {
         /// <summary>Invokes the configured delegate for the outgoing HTTP request.</summary>
+        /// <param name="request">Outgoing synthetic gateway request inspected by the fixture.</param>
+        /// <param name="cancellationToken">Caller token forwarded unmodified to the scripted handler.</param>
+        /// <returns>The simulated HTTP response; the requesting code owns disposal.</returns>
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
             send(request, cancellationToken);
     }
@@ -1485,6 +1493,11 @@ public sealed class PaymentGatewayContractTests
     private sealed class NullReferralNotificationSender : IReferralNotificationSender
     {
         /// <summary>Returns <c>false</c> immediately without contacting Telegram.</summary>
+        /// <param name="telegramUserId">Ignored synthetic Telegram recipient.</param>
+        /// <param name="preferredBotId">Ignored logical bot ID for routing.</param>
+        /// <param name="text">Unused referral notice, never logged.</param>
+        /// <param name="cancellationToken">Unused cancellation token for this immediate no-op.</param>
+        /// <returns>False to indicate that no notice was delivered.</returns>
         public Task<bool> SendAsync(long telegramUserId, string preferredBotId, string text, CancellationToken cancellationToken) =>
             Task.FromResult(false);
     }
@@ -1496,6 +1509,12 @@ public sealed class PaymentGatewayContractTests
         public List<string> Calls { get; } = [];
 
         /// <summary>Records a Tetraminator direct tenant order fulfillment call without mutating any wallet.</summary>
+        /// <param name="payment">Synthetic Tetraminator sale whose order ID is recorded.</param>
+        /// <param name="source">Confirmation source provided by the callback path, not used to authorize a payment.</param>
+        /// <param name="cancellationToken">Unused token for the synchronous recording stub.</param>
+        /// <param name="retryAuthorization">Optional retry proof, ignored because this test records dispatch only.</param>
+        /// <returns>A synthetic applied result with zero balance movement.</returns>
+        /// <remarks>The locked call list detects duplicate dispatch. No real provisioning or ledger update is allowed.</remarks>
         public Task<NowPaymentsSettlementResult> ApplyPaidTenantOrderAsync(TetraminatorPaymentInfo payment, string source,
             CancellationToken cancellationToken = default, TenantProvisioningRetryAuthorization? retryAuthorization = null)
         {
@@ -1504,6 +1523,12 @@ public sealed class PaymentGatewayContractTests
         }
 
         /// <summary>Records a HooshPay direct tenant order fulfillment call without mutating any wallet.</summary>
+        /// <param name="payment">Synthetic HooshPay sale whose order ID is recorded.</param>
+        /// <param name="source">Confirmation source provided by the callback path, not used to authorize a payment.</param>
+        /// <param name="cancellationToken">Unused token for the synchronous recording stub.</param>
+        /// <param name="retryAuthorization">Optional retry proof, ignored because this test records dispatch only.</param>
+        /// <returns>A synthetic applied result with zero balance movement.</returns>
+        /// <remarks>The locked call list detects duplicate dispatch. No real provisioning or ledger update is allowed.</remarks>
         public Task<NowPaymentsSettlementResult> ApplyPaidTenantOrderAsync(HooshPayPaymentInfo payment, string source,
             CancellationToken cancellationToken = default, TenantProvisioningRetryAuthorization? retryAuthorization = null)
         {
@@ -1512,6 +1537,12 @@ public sealed class PaymentGatewayContractTests
         }
 
         /// <summary>Records a NOWPayments direct tenant order fulfillment call without mutating any wallet.</summary>
+        /// <param name="payment">Synthetic NOWPayments sale whose order ID is recorded.</param>
+        /// <param name="source">Confirmation source provided by the callback path, not used to authorize a payment.</param>
+        /// <param name="cancellationToken">Unused token for the synchronous recording stub.</param>
+        /// <param name="retryAuthorization">Optional retry proof, ignored because this test records dispatch only.</param>
+        /// <returns>A synthetic applied result with zero balance movement.</returns>
+        /// <remarks>The locked call list detects duplicate dispatch. No real provisioning or ledger update is allowed.</remarks>
         public Task<NowPaymentsSettlementResult> ApplyPaidTenantOrderAsync(SwapinoPaymentInfo payment, string source,
             CancellationToken cancellationToken = default, TenantProvisioningRetryAuthorization? retryAuthorization = null)
         {
@@ -1553,6 +1584,14 @@ public sealed class PaymentGatewayContractTests
         /// <summary>Recording tenant direct-order fulfiller injected into <see cref="PaymentController"/>.</summary>
         public RecordingTenantOrderFulfiller Fulfiller { get; } = new();
 
+        /// <summary>Composes the payment contract fixture with local stores and simulated transports.</summary>
+        /// <param name="dir">Unique disposable fixture directory, never a deployed data path.</param>
+        /// <param name="users">Factory scoped to the test order and invoice database.</param>
+        /// <param name="credentialsFactory">Factory scoped to the separate synthetic wallet database.</param>
+        /// <param name="config">In-memory settings for these test bot origins and providers.</param>
+        /// <param name="tetraHttp">Scripted Tetraminator HTTP client owned by the fixture.</param>
+        /// <param name="telegramHttp">Fake Telegram transport shared only within this fixture.</param>
+        /// <remarks>The fixture records dispatch and retains separate users and credentials transactions. Dispose after assertions.</remarks>
         private TestEnvironment(
             string dir,
             UserDbContextFactory users,

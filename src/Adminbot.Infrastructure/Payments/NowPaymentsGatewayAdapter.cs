@@ -470,6 +470,11 @@ namespace Adminbot.Infrastructure.Payments
             return _cachedJwtToken!;
         }
 
+        /// <summary>Removes an optional bearer prefix before building the provider authentication header.</summary>
+        /// <param name="token">Optional confidential token from configuration or the provider. Never log it.</param>
+        /// <returns>Trimmed token, or null for blank input; the caller must still require a usable credential.</returns>
+        /// <remarks>This string transformation does not validate the token or issue an HTTP request.</remarks>
+        /// <example><code>var credential = NormalizeBearerToken(configuredToken);</code></example>
         private static string? NormalizeBearerToken(string? token)
         {
             if (string.IsNullOrWhiteSpace(token)) return null;
@@ -480,6 +485,11 @@ namespace Adminbot.Infrastructure.Payments
             return token;
         }
 
+        /// <summary>Reads the authorization value from the provider's JSON or legacy plain-text login response.</summary>
+        /// <param name="responseBody">Optional private provider reply. Do not include it in exceptions, logs or test output.</param>
+        /// <returns>Normalized authorization value or null when no recognized value is present.</returns>
+        /// <remarks>Only a JSON parse failure selects the legacy raw-text fallback. This does not prove payment status.</remarks>
+        /// <example><code>var credential = ExtractJwtToken(reply);</code></example>
         private static string? ExtractJwtToken(string? responseBody)
         {
             if (string.IsNullOrWhiteSpace(responseBody)) return null;
@@ -494,6 +504,12 @@ namespace Adminbot.Infrastructure.Payments
             }
         }
 
+        /// <summary>Finds a nonblank field under supported provider response aliases.</summary>
+        /// <param name="token">Optional parsed response subtree. Keep any values private.</param>
+        /// <param name="names">Accepted field names, matched case-insensitively within each object.</param>
+        /// <returns>The first nonblank match as text or compact JSON, or null when absent.</returns>
+        /// <remarks>Object fields are searched before descending into child objects and arrays. Results are not safe for logs.</remarks>
+        /// <example><code>var value = FindStringProperty(document, "token", "access_token");</code></example>
         private static string? FindStringProperty(JToken? token, params string[] names)
         {
             if (token == null) return null;
@@ -696,6 +712,11 @@ namespace Adminbot.Domain
                    CryptographicOperations.FixedTimeEquals(computedBytes, receivedBytes);
         }
 
+        /// <summary>Builds the canonical JSON tree expected by the NOWPayments signature verifier.</summary>
+        /// <param name="token">Required parsed notification subtree. Do not log the payload.</param>
+        /// <returns>A detached deep copy with object keys ordered ordinally and array order retained.</returns>
+        /// <remarks>Does not change the parsed notification. Only the verifier determines whether the signature is valid.</remarks>
+        /// <example><code>var canonical = SortToken(document).ToString(Formatting.None);</code></example>
         private static JToken SortToken(JToken token)
         {
             if (token is JObject obj)

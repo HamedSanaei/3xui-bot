@@ -19,12 +19,14 @@ public readonly record struct PurchaseQuote(string Service, string Plan, int Qua
 {
     /// <summary>Issues a fresh 52-byte ASCII session identity fitting the longest 64-byte wallet callback.</summary>
     /// <returns>An opaque, bot-scoped quote identifier to save before sending its buttons.</returns>
+    /// <remarks>Persist the returned ID in the active bot's buyer state. Reissuing a quote creates a distinct checkout even at the same price.</remarks>
     /// <example><code>var id = quote.Issue();</code></example>
     public string Issue() => $"q2.{Guid.NewGuid():N}.{Fingerprint()}";
 
     /// <summary>Checks that a versioned preview still has the same terms after a restart or price/role change.</summary>
     /// <param name="session">Required ID from the active bot and sender's persisted confirmation, not from a button.</param>
     /// <returns>True only for the current format and exact current commercial facts.</returns>
+    /// <remarks>Compare the complete live terms before accepting a new order. This check never reprices or reauthorizes an existing purchase.</remarks>
     /// <example><code>if (!quote.Matches(stateId)) return;</code></example>
     public bool Matches(string session) => IsBound(session) && session.Length == 52 && session[35] == '.' &&
         Guid.TryParseExact(session.AsSpan(3, 32), "N", out _) && session.AsSpan(36).SequenceEqual(Fingerprint());
@@ -32,6 +34,7 @@ public readonly record struct PurchaseQuote(string Service, string Plan, int Qua
     /// <summary>Identifies new confirmation state, including malformed new values that must not downgrade to a legacy callback.</summary>
     /// <param name="session">Optional persisted purchase session from the current bot and buyer.</param>
     /// <returns>True for the versioned preview family; false for historical or absent state.</returns>
+    /// <remarks>The prefix distinguishes historical sessions. It is not evidence of a matching quote or of the user's role.</remarks>
     /// <example><code>var pinned = PurchaseQuote.IsBound(session);</code></example>
     public static bool IsBound(string? session) => session?.StartsWith("q2.", StringComparison.Ordinal) == true;
 

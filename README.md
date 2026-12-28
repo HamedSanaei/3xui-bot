@@ -98,7 +98,7 @@ https://payment.tofanservice.ir/hooshpay-ipn
 
 ## تنظیمات مهم
 
-فایل اصلی تنظیمات:
+در قالب فعلی، تنظیمات اصلی در مسیر زیر است. برای استفاده از [قالب چندفایلی](docs/configuration/README.md) ابتدا برابری دو قالب را بررسی کنید؛ نیازی به تغییر فایل‌های فعلی نیست.
 
 ```text
 Data/configuration.json
@@ -142,17 +142,21 @@ Data/xui-v3-service-plans.json
 
 ## اجرا
 
-برای build پروژه:
+از ریشهٔ مخزن، ابتدا نسخهٔ Release را بسازید و مشخصات آن را بدون اتصال به تلگرام ببینید:
 
 ```bash
-dotnet build
+dotnet restore Adminbot.sln
+dotnet build Adminbot.sln -c Release --no-restore
+dotnet run --project src/Adminbot.Host/Adminbot.Host.csproj -c Release --no-build -- --release-info
 ```
 
-برای اجرای ربات:
+تنها میزبان اجرایی `Adminbot.Host` است. اجرای دستور زیر، برخلاف بررسی بالا، سرویس واقعی را راه‌اندازی می‌کند. برای توسعه از تنظیمات و داده‌های آزمایشی جداگانه استفاده کنید و نمونهٔ دوم را با همان توکن‌ها یا دیتابیس اجرا نکنید.
 
 ```bash
-dotnet run
+dotnet run --project src/Adminbot.Host/Adminbot.Host.csproj -c Release --no-build
 ```
+
+[آزمون‌ها و انتشار لینوکس](CONTRIBUTING.md#verify-this-checkout) · [راهنمای استقرار و بازگشت](docs/deployment.md)
 
 ## نکات امنیتی
 

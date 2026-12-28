@@ -48,7 +48,7 @@ python3 scripts/verify-projects.py
 dotnet test Adminbot.Tests/Adminbot.Tests.csproj --configuration Release --no-build
 dotnet ef migrations has-pending-model-changes --no-build --project src/Adminbot.Host/Adminbot.Host.csproj --startup-project src/Adminbot.Host/Adminbot.Host.csproj --context UserDbContext --configuration Release
 dotnet ef migrations has-pending-model-changes --no-build --project src/Adminbot.Persistence/Adminbot.Persistence.csproj --startup-project src/Adminbot.Host/Adminbot.Host.csproj --context CredentialsDbContext --configuration Release
-dotnet publish -c Release -f net10.0 -r linux-x64 --self-contained false
+dotnet publish src/Adminbot.Host/Adminbot.Host.csproj -c Release -f net10.0 -r linux-x64 --self-contained false
 git diff --check
 git diff --word-diff
 ```

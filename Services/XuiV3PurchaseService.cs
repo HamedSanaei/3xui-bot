@@ -1837,6 +1837,12 @@ public class XuiV3PurchaseService
         return Math.Min(accountCount, MaxBulkAccountCount);
     }
 
+    /// <summary>Formats panel traffic for the shared purchase and renewal messages.</summary>
+    /// <param name="trafficBytes">Traffic allowance in bytes, preferably the panel value.</param>
+    /// <param name="fallbackTrafficGb">Optional positive plan allowance in binary gigabytes when the byte count is unavailable.</param>
+    /// <returns>A localized size label or an unknown-size label when neither value is positive.</returns>
+    /// <remarks>These rounded display values must not be used to decide quota, eligibility or price.</remarks>
+    /// <example><code>var label = XuiV3PurchaseService.FormatTrafficSize(bytes, fallbackTrafficGb: 10);</code></example>
     public static string FormatTrafficSize(long trafficBytes, int fallbackTrafficGb = 0) =>
         TelegramHtml.FormatTrafficSize(trafficBytes, fallbackTrafficGb);
 

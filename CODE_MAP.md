@@ -1,7 +1,8 @@
 # CODE_MAP.md
 
 - Refactoring: [architecture and 12 accepted ADRs](docs/architecture/overview.md), [conventions](CONTRIBUTING.md),
-  [testing](docs/testing/testing-strategy.md), [roadmap](docs/refactoring/ROADMAP.md) and
+  [testing](docs/testing/testing-strategy.md), [verification and limits](docs/testing/refactor-verification.md),
+  [roadmap](docs/refactoring/ROADMAP.md) and
   [progress](docs/refactoring/PROGRESS.md). The **only** executable is [Adminbot.Host](src/Adminbot.Host/Adminbot.Host.csproj)
   (assembly/CLI `Adminbot`). `Hosting/HostCommands` routes offline checks before host startup;
   `Hosting/HostWriterLease` exclusively holds both database sidecars through shutdown. Never delete a live lock
@@ -486,6 +487,8 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
 
 ## Build and Publish
 
+- Whole-solution coverage: `python3 -B scripts/phase0-coverage.py --solution coverage.json` requires the
+  host and seven production libraries. Compare non-migration lines, not the generated EF total.
 - Restore/build: `dotnet tool restore`, `dotnet restore`, then
   `dotnet build Adminbot.sln --configuration Release --no-restore`. The repo-local manifest pins `dotnet-ef` to the
   same 10.0.8 release as EF runtime/design packages.
