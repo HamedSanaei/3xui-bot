@@ -26,3 +26,6 @@ No cross-file atomicity is assumed. Test contention and both sides of every comm
 isolated SQLite files, not just in-memory substitutes. Validate fresh and upgraded databases for
 both contexts. Before any later engine cutover, rehearse row/amount/receipt reconciliation,
 outstanding claims, writer fencing and a safe recovery path. A schema change alone cannot prove parity.
+
+Phase 16 received separate approval for the [isolated synthetic rehearsal](../postgresql-rehearsal.md)
+only. This does not approve a live data copy or a change to the host's database provider.

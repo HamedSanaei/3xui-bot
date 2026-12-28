@@ -8,6 +8,9 @@
   or run the previous binary concurrently. Same schema/workflow proof and drained service are required for rollback.
   `Adminbot.Web` exposes the existing routes through `Application/Payments/CallbackDispatch`; handlers under
   `src/Adminbot.Host/Payments` verify evidence, serialize updates and call the original settlement coordinators.
+- Phase 16 is a [synthetic-only handover lab](docs/postgresql-rehearsal.md), not a provider switch.
+  `scripts/postgresql/rehearse.py` drives `Adminbot.Tests/PostgreSqlHandoverTests.cs`, a private PostgreSQL
+  cluster, fenced SQLite snapshots and reverse export after one concurrent purchase debit. No operator DB input.
 - Phase 0 at `03663bb`: [current entry points and callbacks](docs/refactoring/FEATURE-INVENTORY.md),
   [behavior and tests](docs/refactoring/BEHAVIOR.md), [measurements](docs/testing/baseline.md) and
   [open risks](docs/refactoring/RISKS.md). Use `scripts/phase0-coverage.py` on Coverlet JSON to separate
