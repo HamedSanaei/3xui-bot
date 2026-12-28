@@ -48,7 +48,7 @@ type mismatches or data outside the reviewed mapping. No invented provider table
 | XUI quotas and expiry | signed `bigint` | Preserve bytes, source time units, zero and negative first-use sentinels; never interpret them as CLR ticks. |
 | Calendar boundaries | `date` / `integer` | GrantDateIran must be local midnight, then store the calendar date. IranDay remains the application's Tehran day number. No server-local timezone conversion. |
 
-**Time precision decision for review.** Store CLR DateTime values as signed `bigint` ticks from
+**Time precision in the isolated provider.** Store CLR DateTime values as signed `bigint` ticks from
 0001-01-01 (10,000,000 per second, valid range 0–3155378975999999999). Use a consistent value
 converter for columns **and** query parameters. Parse the seven fractional digits directly, not
 through floating point. Restore UTC for `*_utc_ticks`; do not reinterpret the legacy free-account
@@ -190,6 +190,98 @@ historical payloads against B-tree entry limits; stop on overflow rather than tr
 Only consider dropping a non-unique prefix index after checking all readers, e.g. owner lookups
 on `bot_instances` and store-only lookups on `tenant_manual_payment_receipts`. Never discard a
 business constraint because its scan count is zero.
+
+## Provider verification
+
+[AdminbotDbContext](../../../src/Adminbot.Persistence/PostgreSql/AdminbotDbContext.cs) is a separate
+Npgsql model. It has **no** host registration, connection setting, startup migration or write retry
+policy. The design factory creates a disconnected model. The only history for this provider is
+`app."__EFMigrationsHistory"`. Scaffold into `PostgreSql/Migrations` in Persistence; never modify a
+SQLite snapshot to incorporate this model. Roll back failed experiments by discarding the temporary
+cluster, not by applying a destructive downgrade to a populated database.
+
+[Module mappings](../../../src/Adminbot.Persistence/PostgreSql/Mappings) reuse inward types where
+available. [Internal rows](../../../src/Adminbot.Persistence/PostgreSql/Rows) replace dependencies on
+legacy host types and raw SQL, not their business services. Column references are explicit, not a
+runtime renaming algorithm. Load by name even when EF emits a different column order. For non-identity
+defaults, `ValueGeneratedNever` preserves explicit zero, false and null values instead of letting a
+database default change the imported value. The importer must supply the complete row. Never treat
+direct access to these types as authorization to settle, deliver or bypass workflow admission.
+
+[Converters](../../../src/Adminbot.Persistence/PostgreSql/StorageConversions.cs) require UTC for
+nonzero instants. SQLite timestamps can be unspecified: determine their source meaning before
+constructing the typed row. Preserve local calendar labels, ordered recipient IDs and cookie offsets.
+No live data conversion is part of this step.
+
+After a Release build, run the normal xUnit suite for offline model, migration and conversion checks.
+Run these additional checks from the repository root (provider tests require Linux, a non-root user,
+the .NET 10 SDK and local PostgreSQL server binaries, not a running database):
+
+```sh
+dotnet ef migrations has-pending-model-changes --no-build --configuration Release --project src/Adminbot.Persistence --startup-project src/Adminbot.Host --context AdminbotDbContext
+python3 -B scripts/postgresql/check_model.py --pg-bin /usr/lib/postgresql/16/bin
+python3 -B scripts/postgresql/check_model.py --pg-bin /usr/lib/postgresql/18/bin
+```
+
+The [runner](../../../scripts/postgresql/check_model.py) evaluates the rollback-only SQL in an
+empty ephemeral cluster, then runs the [EF fixture](../../../Adminbot.Tests/PostgreSqlPersistenceTests.cs)
+through its private Unix socket. It verifies migration history and compares the resulting catalog
+by name, including column types, collations, nullability, defaults, identities, key order, partial
+indexes, FK actions and checks. Skipped or missing tests fail the runner. The fixture also reopens
+the database, tests conflicting writers and verifies that migration does not backfill notifications.
+This is **not** the older handover lab or a data import tool.
+
+## Frozen copy rehearsal
+
+Use the [copy runner](../../../scripts/postgresql/rehearse_copy.py) only with explicit approval for
+the data and a protected local Linux account. It takes **neither a remote host nor a database URL**.
+Build Release first. Supply three finalized, mutually consistent SQLite online backups under
+`/var/tmp/adminbot-isolated.XXXXXXXX/source/` (replace the eight letters with the private lab suffix).
+The directory and files must be owned by the invoking non-root user, mode 0700 and 0600 respectively,
+outside version control. No symlinks or WAL sidecars. Never use a live path, config, credentials from
+the host environment, or a copy made by reading only the main file while WAL writers were active.
+Treat the source directory as sensitive even after the cluster is gone. A concurrent source backup
+establishes a point-in-time rehearsal, **not** a cutover fence across application transactions.
+
+```sh
+python3 -B scripts/postgresql/single_schema.tests.py
+python3 -B scripts/postgresql/rehearse_copy.py --pg-bin /usr/lib/postgresql/18/bin --snapshot /var/tmp/adminbot-isolated.XXXXXXXX
+```
+
+Run again with the other server version. Linux needs Python 3.10+, local .NET 10 SDK, PostgreSQL
+server and matching client tools, a disk-backed private temporary directory and space for the database,
+dump and restored copies. The transfer buffers one COPY script in memory; size for the full input plus
+conversion overhead. No bot, worker, remote provider or delivery path starts. Each run discards its
+private cluster, socket, dump, result files and reverse outputs. Source backups stay read-only.
+
+1. Migrate an empty database with EF, compare the physical catalog to rollback-only review SQL,
+   then create fresh SQLite schemas through the original migrations and outbox initializer.
+   [Conversion](../../../scripts/postgresql/single_schema.py) validates source inventory, key order,
+   migration ids, integrity and index definitions, then uses explicit file/table/column annotations.
+   Disconnect before commit and prove that all rows and identity restarts rolled back. Commit a fresh
+   import only after that proof. Never retry an ambiguous operational mutation.
+2. Stream the typed model and [check scoped evidence](../../../src/Adminbot.Application/Storefronts/IStorefrontEvidence.cs).
+   [Logical joins](../../../scripts/postgresql/relationships.py) report counts only. Any exception
+   requires review before cutover, even if it was already present in the source. No new FK or repair.
+   Compare every canonical field per primary key. Reverse into **new** SQLite databases, removing only
+   the template's default route and backup singleton before inserting the verified rows. Restore EF
+   histories and sequence high-water marks, then read back and check integrity. Preserve the original
+   spelling of equivalent values only after checking conversion in both directions.
+3. Grant a separate writer only the lab capabilities. Use a reserved synthetic wallet and eight
+   competing clients. A transaction-scoped operation lock precedes the wallet row lock; balance and
+   receipt commit together, ledger projection separately. Test a mismatched replay and insufficient
+   funds. Disable login, require all writer sessions drained, verify reconnect fails, then dump and
+   restore into an empty database on the same private cluster. Reject the stale baseline. Compare again
+   against an independently predicted delta of three rows and one ledger sequence advance. Reopen the
+   new SQLite files with the application readers. This is **not** an arbitrary live change capture tool.
+4. Recheck the original receipt after restore; race different debits, global renewal reservations with
+   mixed UUID/email keys, and overlapping daily reminder claims. Order locks consistently. Grant only
+   inserted reminder ids, preserving isolation across bots. No account, notification or payment is sent.
+5. Compare prepared account-balance lookups (same 512-key maximum sample) and an isolated contended
+   counter, using one and eight dedicated clients, five warm-ups per client and 1,000 reads or 100 writes
+   each. Verify exact balances and update counts. SQLite uses WAL/FULL, PostgreSQL checks fsync and
+   synchronous commit. Report throughput and p50/p95/p99 per command, not an end-to-end bot SLA. Do
+   not use these results to select production pool sizes or an outage budget.
 
 ## Verification boundary
 

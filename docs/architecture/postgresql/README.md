@@ -1,6 +1,6 @@
 # PostgreSQL entity relationships · phase 16
 
-**Design review, not deployed.** [ADR 013](../../decisions/ADR-013-postgresql-single-schema.md) · [Implementation plan #22](https://github.com/HamedSanaei/3xui-bot/issues/22) · [Physical model and source mappings](schema.sql) · [Types, constraints and index strategy](design.md)
+**Isolated provider, not deployed.** [ADR 013](../../decisions/ADR-013-postgresql-single-schema.md) · [Implementation plan #22](https://github.com/HamedSanaei/3xui-bot/issues/22) · [Physical model and source mappings](schema.sql) · [Types, constraints and index strategy](design.md) · [Provider verification](design.md#provider-verification)
 
 The target is one database (`adminbot`), one application schema (`app`) and one modular PostgreSQL
 context. The baseline at [2797ca8](https://github.com/HamedSanaei/3xui-bot/commit/2797ca86164d0ad5a61a10bfe6fc1f5c32a9f062)

@@ -8,22 +8,28 @@ namespace Adminbot.Persistence.Renewals;
 public static class RenewalAdmission
 {
     /// <summary>Reserves a single operation or returns a previously admitted operation for the same payer and account.</summary>
-    /// <param name="context">Fresh caller-owned users context, without a transaction or unrelated pending changes.</param>
+    /// <param name="context">Fresh SQLite users or PostgreSQL application context, without a transaction or unrelated pending changes.</param>
     /// <param name="row">New prepared operation including bot, payer, original terms and both normalized identifiers.</param>
     /// <param name="token">Cancellation before commit rolls back the reservation. No panel request is sent.</param>
     /// <returns>Detached existing operation and false, inserted row and true, or null and the blocking operation ID.
     /// Only a newly committed reservation can request the separate pre-mutation claim.</returns>
-    /// <remarks>The SQLite writer transaction covers the fallback read and insert. Unique account indexes alone
+    /// <remarks>The SQLite writer transaction or PostgreSQL transaction-scoped identity locks cover the fallback read and insert. Unique account indexes alone
     /// cannot serialize a UUID key against an email-only legacy key. Historical manual rows also block admission.
     /// No balance changes occur and no provider or UI call runs with a database transaction open.</remarks>
     /// <exception cref="DbUpdateException">Persistence failed; this is not evidence of a duplicate request.</exception>
+    /// <exception cref="ArgumentException">The PostgreSQL reservation lacks a complete, consistent lock identity.</exception>
     /// <example><code>var admission = await RenewalAdmission.ReserveAsync(db, row, cancellationToken);</code></example>
     public static async Task<(XuiV3RenewalOperation? Operation, bool Created, string? BlockerId)> ReserveAsync(
         DbContext context, XuiV3RenewalOperation row, CancellationToken token)
     {
-        // SQLite begins an immediate transaction here. A competing writer sees the committed snapshot,
-        // including a manual-review duplicate whose nullable physical lock key cannot protect the email.
-        await using var transaction = await context.Database.BeginTransactionAsync(token);
+        // SQLite begins an immediate transaction. PostgreSQL must read a new snapshot after any
+        // lock wait, including for a historical manual hold without a physical account key.
+        var postgres = context.Database.IsNpgsql();
+        await using var transaction = postgres
+            ? await context.Database.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, token)
+            : await context.Database.BeginTransactionAsync(token);
+        if (postgres)
+            await LockPostgreSqlIdentityAsync(context, row, token);
         var existing = await context.Set<XuiV3RenewalOperation>().AsNoTracking()
             .SingleOrDefaultAsync(x => x.OperationKey == row.OperationKey, token);
         if (existing != null)
@@ -47,10 +53,38 @@ public static class RenewalAdmission
         return (row, true, null);
     }
 
+    /// <summary>Fences concurrent reservations by business key, UUID and fallback email across all storefronts.</summary>
+    /// <param name="context">Caller-owned PostgreSQL context with a read-committed transaction in progress.</param>
+    /// <param name="row">Prepared operation with real panel email and optional canonical UUID. Never log these values.</param>
+    /// <param name="token">Cancellation releases acquired locks when the caller rolls back.</param>
+    /// <returns>Completes when all matching writer keys are fenced until the caller ends its transaction.</returns>
+    /// <exception cref="ArgumentException">A supplied identity is missing, malformed or inconsistently normalized.</exception>
+    /// <remarks>Lock even the fallback email when a UUID exists. Order by numeric lock ID to avoid cycles.
+    /// A hash collision can serialize unrelated requests but cannot replace the full blocker lookup.</remarks>
+    /// <example><code>await LockPostgreSqlIdentityAsync(context, row, token);</code></example>
+    private static async Task LockPostgreSqlIdentityAsync(DbContext context, XuiV3RenewalOperation row, CancellationToken token)
+    {
+        var email = RenewalIdentity.NormalizeEmail(row.TargetEmail);
+        var uuid = RenewalIdentity.NormalizeUuid(row.TargetUuid);
+        if (email.Length == 0 || string.IsNullOrWhiteSpace(row.OperationKey) ||
+            (!string.IsNullOrWhiteSpace(row.TargetUuid) && uuid.Length == 0) ||
+            email != row.NormalizedTargetEmail || uuid != (row.NormalizedTargetUuid ?? "") ||
+            row.AccountLockKey != RenewalIdentity.BuildAccountLockKey(uuid, email))
+            throw new ArgumentException("Incomplete renewal identity.", nameof(row));
+
+        string[] keys = uuid.Length == 0
+            ? ["operation:" + row.OperationKey, "email:" + email]
+            : ["operation:" + row.OperationKey, "email:" + email, "uuid:" + uuid];
+        await context.Database.ExecuteSqlInterpolatedAsync($"""
+            SELECT pg_advisory_xact_lock(k)
+            FROM (SELECT DISTINCT hashtextextended(value, 102) AS k FROM unnest({keys}::text[]) AS value ORDER BY k) locks
+            """, token);
+    }
+
     /// <summary>
-    /// Executes the account-level unresolved lookup on an existing users.db context.
+    /// Executes the account-level unresolved lookup on an existing application context.
     /// </summary>
-    /// <param name="context">Independent users.db context owned by the caller.</param>
+    /// <param name="context">Independent SQLite or PostgreSQL workflow context owned by the caller.</param>
     /// <param name="normalizedUuid">Canonical UUID or empty string.</param>
     /// <param name="normalizedEmail">Canonical email or empty string.</param>
     /// <param name="excludedOperationKey">Optional operation key excluded from the result.</param>

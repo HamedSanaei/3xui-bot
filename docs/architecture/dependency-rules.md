@@ -46,7 +46,7 @@ It permits Host → Application/Domain/Telegram/Infrastructure/Persistence/Worke
 Web → Application (ASP.NET Core shared framework only),
 Workers → Application (no transport or database packages), Telegram → Application (with only pinned
 `Telegram.Bot`), Infrastructure → Application/Domain (pinned `Newtonsoft.Json` 13.0.4),
-Persistence → Application/Domain (pinned EF/SQLite dependencies), and Application → Domain.
+Persistence → Application/Domain (pinned EF/SQLite and Npgsql provider dependencies), and Application → Domain.
 Add a layer to this allowlist only with its reviewed direct edges. The check rejects duplicate source ownership,
 nested SDK items in the host, extra production executables and omitted tracked projects. It emits
 the non-publishable test suite paths only after validating the full graph.

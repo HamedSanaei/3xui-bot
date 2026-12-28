@@ -23,7 +23,14 @@
   defer financial transaction consolidation and legacy removal. Runtime still uses SQLite.
   [ERD and review DDL](docs/architecture/postgresql/README.md) cover 55 tables; dotted joins are not FKs.
   Tenant renewals reference the public text order key, not the numeric order ID on gateway rows.
-  Never deploy the review SQL.
+  [PostgreSQL persistence](src/Adminbot.Persistence/PostgreSql/AdminbotDbContext.cs) has independent Npgsql
+  migrations, typed module mappings and exact tick converters. No host registration. Never deploy
+  the review SQL. [Provider checks](docs/architecture/postgresql/design.md#provider-verification) use
+  `scripts/postgresql/check_model.py` on a disposable Linux socket; normal tests are offline.
+  [Frozen-copy lab](docs/architecture/postgresql/design.md#frozen-copy-rehearsal): `scripts/postgresql/rehearse_copy.py`
+  checks a private three-file snapshot, exact round trips, scoped evidence, writer fencing and restore.
+  `PostgreSqlWalletJournal` locks event then wallet and commits both atomically; renewal locks cover UUID and fallback
+  email; reminder claims use ordered insert/returning. No historical settlement or general rollback authority.
   The [three-schema handover lab](docs/postgresql-rehearsal.md) is synthetic only.
   `scripts/postgresql/rehearse.py` drives `Adminbot.Tests/PostgreSqlHandoverTests.cs`, a private PostgreSQL
   cluster, fenced SQLite snapshots and reverse export after one concurrent purchase debit. No operator DB input.
