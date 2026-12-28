@@ -49,6 +49,7 @@ module contracts must preserve access boundaries previously expressed by separat
 | `telegram-log-outbox.db` → `TelegramLogOutbox` | `app.telegram_log_outbox` |
 | `telegram-log-outbox.db` → `DatabaseBackupState` | `app.database_backup_state` |
 
+See the [ERD and full mapping](../architecture/postgresql/README.md) for the proposed physical model.
 These mappings anchor the full inventory, not a whitelist of data to retain. Test a round trip
 with equal IDs and different values in the two source tables, independent bot states, and
 post-import writes. Verify the real host without SQLite files, per-wallet amounts and receipts,

@@ -21,6 +21,9 @@
 - Phase 16 [accepted target](docs/decisions/ADR-013-postgresql-single-schema.md): one PostgreSQL schema
   `app`, modular `AdminbotDbContext`, explicit snake_case. Keep `users` and `legacy_user_states` separate;
   defer financial transaction consolidation and legacy removal. Runtime still uses SQLite.
+  [ERD and review DDL](docs/architecture/postgresql/README.md) cover 55 tables; dotted joins are not FKs.
+  Tenant renewals reference the public text order key, not the numeric order ID on gateway rows.
+  Never deploy the review SQL.
   The [three-schema handover lab](docs/postgresql-rehearsal.md) is synthetic only.
   `scripts/postgresql/rehearse.py` drives `Adminbot.Tests/PostgreSqlHandoverTests.cs`, a private PostgreSQL
   cluster, fenced SQLite snapshots and reverse export after one concurrent purchase debit. No operator DB input.

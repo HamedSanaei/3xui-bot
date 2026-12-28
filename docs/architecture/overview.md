@@ -25,6 +25,7 @@ work and defines the ports that adapters implement. The host is the only composi
 - [Dependency rules](dependency-rules.md): reference matrix, cross-module calls and enforcement.
 - [Module boundaries](module-boundaries.md): who owns each decision and durable effect.
 - [Migration strategy](migration-strategy.md): how to replace a live path without two writers.
+- [PostgreSQL design](postgresql/README.md): relationship views, exact source mappings and index review; not a live provider.
 - [Engineering conventions](../../CONTRIBUTING.md) and [test strategy](../testing/testing-strategy.md).
 - [Release lifecycle](release-lifecycle.md): version proposals, announcements, automation and rollback.
 

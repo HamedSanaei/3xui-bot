@@ -218,6 +218,8 @@
 
 [تصمیم معماری ۰۱۳](../decisions/ADR-013-postgresql-single-schema.md) · [برنامهٔ اجرایی #22](https://github.com/HamedSanaei/3xui-bot/issues/22)
 
+[نمودار روابط و نگاشت ستون‌ها](../architecture/postgresql/README.md) · [نوع داده، کلیدها و راهبرد ایندکس‌گذاری](../architecture/postgresql/design.md)
+
 مقصد یک دیتابیس `adminbot` با یک اسکیمای کاربردی `app` و یک `AdminbotDbContext` ماژولار است.
 تأیید طراحی مجوز کپی دادهٔ واقعی یا تغییر موتور محیط عملیاتی نیست. هرکدام تأیید جداگانه می‌خواهد.
 
