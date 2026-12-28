@@ -1,5 +1,6 @@
 using Adminbot.Application.Wallets;
 using Adminbot.Domain;
+using Adminbot.Services.Orders;
 using Microsoft.EntityFrameworkCore;
 
 /// <summary>Repairs committed wallet audit metadata and exact paid-test refunds after a cross-database crash.</summary>
@@ -68,6 +69,7 @@ public sealed partial class WalletOperationReconciliationService : BackgroundSer
     /// Tenant customer receipts reconstruct exact order-linked debit/refund metadata; charge origin comes from persisted
     /// provider rows so a background worker cannot mislabel tenant credit as owned or redirect its notification.
     /// A tenant provisional principal waits for the original provider's recorded confirmation before mirroring to its owner.
+    /// Sealed owned purchases recover their order-linked ledger and settlement marker without debit or delivery authority.
     /// Owned paid-test receipts rebuild their grant-linked purchase/refund audit without starting panel work.
     /// Rejected or durably proven-absent paid tests receive the exact original debit-linked refund once, independently
     /// of cleared Telegram conversation state. Ambiguous/Applied creations never authorize compensation.
@@ -111,6 +113,7 @@ public sealed partial class WalletOperationReconciliationService : BackgroundSer
             }
         }
         var repaired = 0;
+        var purchases = new OwnedPurchaseProjection(_users, _ledger);
         foreach (var receipt in receipts)
         {
             try
@@ -188,7 +191,7 @@ public sealed partial class WalletOperationReconciliationService : BackgroundSer
                     var reward = await RecoverRewardAsync(receipt, token);
                     await _ledger.RecordReferralAsync(reward, token);
                 }
-                else
+                else if (!await purchases.TryRecoverAsync(receipt, token))
                 {
                     var payment = receipt.OperationKey.StartsWith("payment:", StringComparison.Ordinal);
                     var origin = payment ? await RepairSettlementAsync(receipt, token) : null;

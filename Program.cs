@@ -245,6 +245,8 @@ public class Program
     /// Latency telemetry owns one bounded JSONL writer and is registered first so it stops after receivers, inbox drain
     /// and workers. Its directory is adjacent to the resolved users.db in persistent Data, never the shell working directory.
     /// EF interceptors measure commands and transactions without SQL values; telemetry adds no database model or migration.
+    /// A shared order journal and scoped execution/funding adapters reuse the existing users and credentials stores;
+    /// no second receiver, wallet writer or order processor is started.
     /// Endpoint routing adds separate identity-bound state/history/operator-alert tables only in users.db, shares the
     /// pooled transport and existing lifecycle gate, and hydrates committed routes before hosted work starts.</remarks>
     /// <example><code>RegisterApplicationServices(services, configuration, validatedOptions, contentRootPath);</code></example>
@@ -415,6 +417,11 @@ public class Program
         // exactly-once creation-operation store the normal purchase path uses, so a provisional client can never be POSTed
         // twice; finalization and revocation share one forward-only saga table.
         services.AddSingleton<XuiV3CreationOperationStore>();
+        services.AddSingleton<Adminbot.Services.Orders.OwnedPurchaseJournal>();
+        services.AddScoped<Adminbot.Services.Orders.OwnedPurchaseExecution>();
+        services.AddScoped<Adminbot.Application.Orders.IPurchaseFunding, Adminbot.Services.Orders.OwnedPurchaseFunding>();
+        services.AddScoped<Adminbot.Application.Orders.IPurchaseProjection, Adminbot.Services.Orders.OwnedPurchaseProjection>();
+        services.AddScoped<Adminbot.Application.Orders.SettleOwnedPurchase>();
         services.AddSingleton<ColleagueTrialQuotaStore>();
         services.AddScoped<TenantCardProvisionalOperationStore>();
         services.AddScoped<TenantCardProvisionalProvisioningService>();

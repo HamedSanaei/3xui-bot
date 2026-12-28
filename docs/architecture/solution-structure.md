@@ -95,6 +95,15 @@ Phase 11 splits the global journal from dependent financial effects:
 See [PaymentGatewayContractTests](../../Adminbot.Tests/PaymentGatewayContractTests.cs) and
 [ArchitectureTests](../../Adminbot.Tests/ArchitectureTests.cs).
 
+Phase 12 separates purchase admission and recovery. [Domain](../../src/Adminbot.Domain/Orders) validates
+an ordered prefix; [Application](../../src/Adminbot.Application/Orders) binds confirmation to a quote
+and verifies the original receipt. [Persistence](../../src/Adminbot.Persistence/Orders) maps immutable sale
+terms and per-slot progress in users.db. [Host adapters](../../Services/Orders) coordinate the existing
+XUI journal and two wallet sources. Only a new accepted header authorizes first provisioning; recovery
+can read panel identities but cannot create again. The ledger worker uses a projection-only port. A
+durable Telegram send claim with no acknowledgement is not a fresh slot. Tenant attempts keep their
+existing keys and share the same conservative evidence classification. See [restart tests](../../Adminbot.Tests/OwnedOrderTests.cs).
+
 For pricing, [the catalog adapter](../../Services/XuiV3PurchaseService.cs) resolves eligibility and
 two rates from one catalog. [Domain pricing](../../src/Adminbot.Domain/Pricing) handles unit arithmetic;
 [StorefrontQuote](../../src/Adminbot.Application/Pricing/StorefrontQuote.cs) computes a gross selling

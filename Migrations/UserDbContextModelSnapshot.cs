@@ -8,7 +8,7 @@ using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 
 namespace Adminbot.Migrations
 {
-    /// <summary>Current users.db model including issued wallet campaign promises and their recovery index.</summary>
+    /// <summary>Current users.db model including owned purchase terms, item evidence and delivery claims.</summary>
     [DbContext(typeof(UserDbContext))]
     partial class UserDbContextModelSnapshot : ModelSnapshot
     {
@@ -891,6 +891,102 @@ namespace Adminbot.Migrations
                     b.HasIndex("TenantOwnerTelegramUserId");
 
                     b.ToTable("HooshPayPaymentInfos", (string)null);
+                });
+
+            modelBuilder.Entity("Adminbot.Domain.Orders.OwnedPurchaseItem", b =>
+                {
+                    b.Property<string>("OrderId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Position")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("MessageId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("Result")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime?>("SendStartedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("OrderId", "Position");
+
+                    b.ToTable("OwnedPurchaseItems", (string)null);
+                });
+
+            modelBuilder.Entity("Adminbot.Domain.Orders.OwnedPurchaseOrder", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime>("AcceptedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("BotId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("BuyerId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long>("ChatId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("DurationDays")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime?>("FundedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("IsUnlimited")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("PanelKey")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PlanKey")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Quantity")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime?>("SealedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ServiceKey")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ServiceName")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime?>("SettledAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("SiteWallet")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime?>("StoppedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("TrafficBytes")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("TrafficGb")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long>("UnitToman")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("BotId", "BuyerId", "AcceptedAtUtc");
+
+                    b.ToTable("OwnedPurchaseOrders", (string)null);
                 });
 
             modelBuilder.Entity("Adminbot.Domain.PaymentSettlementNotification", b =>
@@ -3873,6 +3969,20 @@ namespace Adminbot.Migrations
                 b.HasKey("IncidentKey");
                 b.ToTable("TelegramEndpointAlertReceipts");
             });
+
+            modelBuilder.Entity("Adminbot.Domain.Orders.OwnedPurchaseItem", b =>
+                {
+                    b.HasOne("Adminbot.Domain.Orders.OwnedPurchaseOrder", null)
+                        .WithMany("Items")
+                        .HasForeignKey("OrderId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Adminbot.Domain.Orders.OwnedPurchaseOrder", b =>
+                {
+                    b.Navigation("Items");
+                });
 #pragma warning restore 612, 618
         }
     }

@@ -1,3 +1,6 @@
+using Adminbot.Application.Orders;
+using Adminbot.Domain.Orders;
+using Adminbot.Services.Orders;
 using Adminbot.Domain;
 using Adminbot.Domain.Identity;
 using Adminbot.Services;
@@ -103,6 +106,14 @@ public partial class XuiV3BotFlowService
     private readonly ColleagueTrialQuotaStore _colleagueTrialQuotaStore;
     /// <summary>Immutable panel creation evidence for paid-test recovery and already-started owned sale-batch admission.</summary>
     private readonly XuiV3CreationOperationStore _trialCreationOperations;
+    /// <summary>Serializes private owned confirmations; durable order and item keys, not this local gate, guard effects.</summary>
+    private static readonly AsyncKeyedGate PurchaseConfirmations = new();
+    /// <summary>Bot/user/session-scoped accepted order and per-position Telegram claims.</summary>
+    private readonly OwnedPurchaseJournal _purchaseJournal;
+    /// <summary>Single-pass provisioning and GET-only recovery for owned purchases.</summary>
+    private readonly OwnedPurchaseExecution _purchaseExecution;
+    /// <summary>Application use case for funding and ledger repair before any ownership-bearing message.</summary>
+    private readonly SettleOwnedPurchase _purchaseSettlement;
     /// <summary>Startup-validated allowance from the singleton application options; the daily count is not rebound per execution.</summary>
     private readonly int _colleagueDailyFreeTrialLimit;
 
@@ -164,6 +175,9 @@ public partial class XuiV3BotFlowService
     /// </param>
     /// <param name="colleagueTrialQuotaStore">Required durable global-per-colleague Tehran-day quota and paid-test receipt store.</param>
     /// <param name="trialCreationOperations">Required shared panel creation evidence store; preserves funded paid-test recovery and started owned-batch settlement across later global sales closure.</param>
+    /// <param name="purchaseJournal">Persistent owned sale and Telegram claim store. Required for payment actions, optional in read-only test compositions.</param>
+    /// <param name="purchaseExecution">Owned order creation and recovery adapter, required to execute a sale.</param>
+    /// <param name="purchaseSettlement">Receipt-driven settlement use case, required to fund and release a purchase.</param>
     /// <param name="appConfig">Required singleton startup options supplying the nonnegative colleague daily free-test count; not rebound per Telegram execution.</param>
     /// <param name="phoneVerification">Optional live phone policy for owned sales bots. Without it, existing phone checks require a verified number.</param>
     /// <param name="clientDownloadAvailability">Optional live global switch for purchase delivery. Null shows the guide without downloads.</param>
@@ -196,7 +210,10 @@ public partial class XuiV3BotFlowService
         AppConfig appConfig,
         TelegramInteractionTimeouts interactionTimeouts = null,
         PhoneVerificationSettings phoneVerification = null,
-        IClientDownloadAvailability clientDownloadAvailability = null)
+        IClientDownloadAvailability clientDownloadAvailability = null,
+        OwnedPurchaseJournal purchaseJournal = null,
+        OwnedPurchaseExecution purchaseExecution = null,
+        SettleOwnedPurchase purchaseSettlement = null)
     {
         _purchaseService = purchaseService;
         _sessionStore = sessionStore;
@@ -218,6 +235,9 @@ public partial class XuiV3BotFlowService
         _interactionTimeouts = interactionTimeouts ?? TelegramInteractionTimeouts.Production;
         _phoneVerification = phoneVerification;
         _clientDownloadAvailability = clientDownloadAvailability;
+        _purchaseJournal = purchaseJournal;
+        _purchaseExecution = purchaseExecution;
+        _purchaseSettlement = purchaseSettlement;
     }
 
     public bool IsEnabledForPurchaseFlow()
@@ -3436,6 +3456,8 @@ public partial class XuiV3BotFlowService
     /// or confirmation text is consumed. Invalid state is lazily reset in the current bot only and the triggering text
     /// is not saved as an order value. A valid comment preview resolves pricing once and reuses that snapshot for the
     /// summary, total amount, and site-wallet eligibility; confirmation resolves the live catalog again before effects.
+    /// New owned previews persist a fresh bot/user-scoped quote binding before the Telegram send. Older previews
+    /// cannot authorize a different price, quota or quantity, even after a restart.
     /// Restored and typed selections also require live sale permission; denial retains state so reopening can resume.
     /// </remarks>
     /// <exception cref="OperationCanceledException">
@@ -3612,11 +3634,13 @@ public partial class XuiV3BotFlowService
             selection.UserComment = userComment;
             _sessionStore.Set(credUser.TelegramUserId, selection);
 
+            var quoteId = OwnedPurchaseExecution.Quote(resolved, selection, credUser.IsColleague).Issue();
             await _state.SaveUserStatus(new User
             {
                 Id = message.From.Id,
                 Flow = PurchaseFlowName,
                 LastStep = PurchaseStepConfirm,
+                PurchaseSessionId = quoteId,
                 PendingUserComment = userComment
             });
 
@@ -3624,7 +3648,7 @@ public partial class XuiV3BotFlowService
                 chatId: message.Chat.Id,
                 text: _purchaseService.BuildSummaryText(selection, resolved),
                 parseMode: ParseMode.Html,
-                replyMarkup: BuildPurchaseConfirmKeyboard(selection, canUseSiteWallet),
+                replyMarkup: BuildPurchaseConfirmKeyboard(selection, quoteId, canUseSiteWallet),
                 cancellationToken: cancellationToken);
             return true;
         }
@@ -4079,7 +4103,8 @@ public partial class XuiV3BotFlowService
     /// after closure, while new and merely Reserved work is rejected before provisioning.
     /// Successful creates enqueue their website mirror locally with deferred send; website outages cannot delay
     /// customer account delivery or make a completed creation depend on a remote ownership lookup.
-    /// Confirmation totals the current whole-toman unit price using the same count policy as the preview.
+    /// Confirmation checks the persisted preview and pinning of a single route. A started order resumes from
+    /// creation, wallet and delivery proofs without recomputing prices or reissuing mutations.
     /// Each newly purchased account's QR or text message includes a connection guide action, with no release lookup during settlement or delivery.
     /// Management routes require a signed selection and live owner check; renewal-only routes cannot mint account buttons.
     /// </remarks>
@@ -4703,474 +4728,9 @@ public partial class XuiV3BotFlowService
             return true;
         }
 
-        if (callback.Action == "ok" || callback.Action == "sitepay")
-        {
-            if (!string.Equals(user.Flow, PurchaseFlowName, StringComparison.Ordinal) ||
-                !string.Equals(user.LastStep, PurchaseStepConfirm, StringComparison.Ordinal))
-            {
-                // Confirmation data contains enough plan detail to recover from a process restart. The persisted
-                // confirmation state is therefore the authority that distinguishes a recoverable callback from one
-                // abandoned through wallet charging, cancellation, or another bot-scoped flow.
-                _sessionStore.Clear(credUser.TelegramUserId);
-                if (messageId != 0)
-                {
-                    await SafeEditMessageTextAsync(
-                        botClient,
-                        chatId: chatId,
-                        messageId: messageId,
-                        text: "این درخواست خرید منقضی شده است. لطفاً خرید را از ابتدا آغاز کنید.",
-                        cancellationToken: cancellationToken);
-                }
-
-                return true;
-            }
-
-            var hasSession = _sessionStore.TryGet(credUser.TelegramUserId, out var selection);
-            if (!hasSession || selection == null || string.IsNullOrWhiteSpace(selection.ServiceKey))
-            {
-                // Callback payloads are presentation data and can outlive another purchase. Rebuild from the active
-                // bot-scoped confirmation row so an older button cannot replace the service, duration, plan, or count.
-                selection = new XuiV3PurchaseSelection
-                {
-                    ServiceKey = user.SelectedCountry,
-                    AccountCount = XuiV3PurchaseService.NormalizeAccountCount(user.PendingAccountCount),
-                    UserComment = user.PendingUserComment
-                };
-                Console.WriteLine($"[XUIv3] confirm fallback from bot-scoped state for user {credUser.TelegramUserId}");
-            }
-
-            if (selection == null || string.IsNullOrWhiteSpace(selection.ServiceKey))
-            {
-                Console.WriteLine($"[XUIv3] confirm failed: selection is still empty for user {credUser.TelegramUserId}");
-                return true;
-            }
-
-            var confirmationService = FindService(selection.ServiceKey);
-            if (confirmationService != null)
-                RehydratePurchaseSelectionFromState(selection, confirmationService, user);
-
-            if (confirmationService != null && !await AdmitOwnedSaleExecutionAsync(
-                    botClient, chatId, credUser, user, confirmationService, cancellationToken))
-                return true;
-
-            var confirmationRecoveryTarget = DeterminePurchaseRecoveryTarget(
-                confirmationService,
-                selection,
-                PurchaseStepConfirm,
-                credUser.IsColleague);
-            if (confirmationRecoveryTarget != PurchaseRecoveryTarget.None)
-            {
-                await RecoverPurchaseStateAsync(
-                    botClient,
-                    chatId,
-                    messageId,
-                    credUser,
-                    user,
-                    selection,
-                    confirmationService,
-                    confirmationRecoveryTarget,
-                    cancellationToken);
-                return true;
-            }
-
-            XuiOperationTiming operationTiming = null;
-            try
-            {
-                if (selection.AccountCount <= 0)
-                    selection.AccountCount = XuiV3PurchaseService.NormalizeAccountCount(user.PendingAccountCount);
-                if (selection.UserComment == null)
-                    selection.UserComment = user.PendingUserComment;
-
-                var resolved = _purchaseService.ResolveOwnedPurchase(selection, credUser.IsColleague);
-                var accountCount = XuiV3PurchaseService.NormalizeAccountCount(selection.AccountCount);
-                var totalPrice = PricePolicy.ForAccounts(resolved.PriceToman, accountCount);
-                var useSiteWallet = callback.Action == "sitepay";
-                Console.WriteLine($"[XUIv3] confirm start user={credUser.TelegramUserId} service={resolved.Service.Key} trafficGb={resolved.TrafficGb} durationDays={resolved.DurationDays} count={accountCount} unitPrice={resolved.PriceToman} totalPrice={totalPrice}");
-
-                if (!useSiteWallet && credUser.AccountBalance < totalPrice)
-                {
-                    Console.WriteLine($"[XUIv3] insufficient balance user={credUser.TelegramUserId} balance={credUser.AccountBalance} price={totalPrice}");
-                    await _activityLog.LogWarningAsync(
-                        "xui_v3_create_insufficient_balance",
-                        credUser,
-                        false,
-                        new Dictionary<string, object>
-                        {
-                            ["serviceKey"] = resolved.Service.Key,
-                            ["trafficGb"] = resolved.TrafficGb,
-                            ["durationDays"] = resolved.DurationDays,
-                            ["accountCount"] = accountCount,
-                            ["priceToman"] = totalPrice,
-                            ["balanceToman"] = credUser.AccountBalance
-                        },
-                        cancellationToken);
-
-                    if (messageId != 0)
-                    {
-                        await SafeEditMessageTextAsync(
-                            botClient,
-                            chatId: chatId,
-                            messageId: messageId,
-                            text: "⛔️ موجودی کیف پول شما برای خرید کافی نیست.\n" +
-                                  $"💳 موجودی فعلی: {credUser.AccountBalance.FormatCurrency()}\n" +
-                                  $"💰 مبلغ مورد نیاز: {totalPrice.FormatCurrency()}\n\n" +
-                                  "برای ادامه، کیف پول خود را شارژ کنید.",
-                            replyMarkup: BuildPurchaseInsufficientBalanceKeyboard(),
-                            cancellationToken: cancellationToken);
-                    }
-                    return true;
-                }
-
-                if (useSiteWallet)
-                {
-                    var eligibility = await _gozargahSiteSyncService.CheckSiteWalletEligibilityAsync(
-                        credUser.TelegramUserId,
-                        totalPrice,
-                        cancellationToken);
-                    if (!eligibility.CanUse)
-                    {
-                        if (messageId != 0)
-                        {
-                            await SafeEditMessageTextAsync(
-                                botClient,
-                                chatId: chatId,
-                                messageId: messageId,
-                                text: $"پرداخت با کیف پول سایت گذرگاه ممکن نیست.\n{eligibility.Message}",
-                                replyMarkup: BuildPurchaseConfirmKeyboard(selection),
-                                cancellationToken: cancellationToken);
-                        }
-                        return true;
-                    }
-                }
-
-                // Begin actual execution only after plan and wallet eligibility are valid. This deliberately excludes
-                // the time the customer spent reviewing or confirming the purchase.
-                operationTiming = XuiOperationTiming.Start();
-
-                if (messageId != 0)
-                {
-                    await SafeEditMessageTextAsync(
-                        botClient,
-                        chatId: chatId,
-                        messageId: messageId,
-                        text: "در حال ساخت اکانت، لطفاً چند لحظه صبر کنید...",
-                        cancellationToken: cancellationToken);
-                }
-
-                var serverInfo = BuildConfiguredPanelServerInfo();
-                Console.WriteLine($"[XUIv3] using configured panel url={serverInfo.Url}, rootPath={serverInfo.RootPath}, token={(string.IsNullOrWhiteSpace(serverInfo.ApiToken) ? "missing" : "set")}");
-
-                if (string.IsNullOrWhiteSpace(user.PurchaseSessionId))
-                {
-                    user.PurchaseSessionId = Guid.NewGuid().ToString("N");
-                    await _state.SaveUserStatus(user);
-                }
-
-                // This is the last admission boundary before provisioning. Once the durable batch starts, both
-                // bot-wallet and site-wallet settlement must finish even if the global switch closes afterwards.
-                if (!await AdmitOwnedSaleExecutionAsync(
-                        botClient, chatId, credUser, user, resolved.Service, cancellationToken))
-                    return true;
-
-                var bulkResult = await _purchaseService.CreateBulkAccountsAsync(
-                    credUser,
-                    serverInfo,
-                    selection,
-                    serverInfo.Url,
-                    new XuiV3BulkCreateOptions
-                    {
-                        BulkOrderId = $"purchase:{BotContextAccessor.CurrentBotId}:{user.PurchaseSessionId}",
-                        AccountCount = accountCount,
-                        UserComment = selection.UserComment,
-                        CreatedByTelegramUserId = credUser.TelegramUserId,
-                        LastUpdatedByTelegramUserId = credUser.TelegramUserId,
-                        LastAction = "customer-create",
-                        NextAccountCounter = user.AccountCounter + 1,
-                        SaveUserStatus = true
-                    },
-                    cancellationToken);
-
-                Console.WriteLine($"[XUIv3] bulk create result user={credUser.TelegramUserId} success={bulkResult.Success} requested={bulkResult.RequestedCount} created={bulkResult.SuccessfulCount} failures={bulkResult.Failures.Count} serverUrl={serverInfo.Url} rootPath={serverInfo.RootPath}");
-
-                if (bulkResult.SuccessfulCount == 0)
-                {
-                    var failureMessage = XuiV3UserSafeError.ForAccountCreation(
-                        bulkResult.Failures.FirstOrDefault()?.Message);
-                    await _activityLog.LogWarningAsync(
-                        "xui_v3_bulk_account_create_failed",
-                        credUser,
-                        false,
-                        new Dictionary<string, object>
-                        {
-                            ["serviceKey"] = resolved.Service.Key,
-                            ["trafficGb"] = resolved.TrafficGb,
-                            ["durationDays"] = resolved.DurationDays,
-                            ["accountCount"] = accountCount,
-                            ["priceToman"] = totalPrice,
-                            ["message"] = failureMessage,
-                            ["panelUrl"] = serverInfo.Url,
-                            ["rootPath"] = serverInfo.RootPath
-                        },
-                        cancellationToken);
-
-                    LogXuiOperationOutcome(
-                        accountCount > 1 ? "ساخت انبوه اکانت نسخه ۳" : "ساخت اکانت نسخه ۳",
-                        "ناموفق",
-                        credUser,
-                        operationTiming,
-                        source: "purchase",
-                        requestedCount: bulkResult.RequestedCount,
-                        successfulCount: 0);
-
-                    if (messageId != 0)
-                    {
-                        await SafeEditMessageTextAsync(
-                            botClient,
-                            chatId: chatId,
-                            messageId: messageId,
-                            text: $"ساخت اکانت ناموفق بود.\n{failureMessage}",
-                            cancellationToken: cancellationToken);
-                    }
-                    await ReturnToMainMenuAsync(
-                        botClient, chatId, 0, credUser, user, mainReplyMarkup, cancellationToken);
-                    return true;
-                }
-
-                GozargahSiteWalletDebitResult siteWalletDebitResult = null;
-                if (useSiteWallet)
-                {
-                    var debitResult = await _gozargahSiteSyncService.DeductSiteWalletAfterPanelSuccessAsync(
-                        credUser.TelegramUserId,
-                        bulkResult.TotalSuccessfulPriceToman,
-                        "xui-v3-bulk",
-                        bulkResult.BulkOrderId,
-                        $"XuiV3 purchase via Gozargah site wallet: {string.Join(", ", bulkResult.CreatedAccounts.Select(x => x.Email).Take(10))}",
-                        cancellationToken);
-                    if (!debitResult.Success)
-                    {
-                        await TryRollbackCreatedAccountsAsync(serverInfo, bulkResult.CreatedAccounts, cancellationToken);
-                        await _activityLog.LogWarningAsync(
-                            "gozargah_site_wallet_debit_failed_after_create",
-                            credUser,
-                            false,
-                            new Dictionary<string, object>
-                            {
-                                ["bulkOrderId"] = bulkResult.BulkOrderId,
-                                ["priceToman"] = bulkResult.TotalSuccessfulPriceToman,
-                                ["createdAccounts"] = string.Join(",", bulkResult.CreatedAccounts.Select(x => x.Email)),
-                                ["error"] = debitResult.ErrorMessage ?? string.Empty
-                            },
-                            cancellationToken);
-
-                        LogXuiOperationOutcome(
-                            accountCount > 1 ? "ساخت انبوه اکانت نسخه ۳" : "ساخت اکانت نسخه ۳",
-                            "ساخته شد و پس از خطای تسویه برگشت خورد",
-                            credUser,
-                            operationTiming,
-                            source: "purchase-site-wallet",
-                            requestedCount: bulkResult.RequestedCount,
-                            successfulCount: bulkResult.SuccessfulCount);
-
-                        if (messageId != 0)
-                        {
-                            await SafeEditMessageTextAsync(
-                                botClient,
-                                chatId: chatId,
-                                messageId: messageId,
-                                text: "ساخت اکانت روی پنل انجام شد، اما کسر کیف پول سایت گذرگاه ناموفق بود. اکانت‌های ساخته‌شده برای جلوگیری از تحویل بدون پرداخت حذف شدند و موضوع برای بررسی ثبت شد.",
-                                cancellationToken: cancellationToken);
-                        }
-                        await ReturnToMainMenuAsync(
-                            botClient, chatId, 0, credUser, user, mainReplyMarkup, cancellationToken);
-                        return true;
-                    }
-
-                    siteWalletDebitResult = debitResult;
-                }
-
-                var bulkBeforeBalance = useSiteWallet && siteWalletDebitResult?.Success == true
-                    ? siteWalletDebitResult.BeforeWallet
-                    : credUser.AccountBalance;
-                var bulkAfterBalance = useSiteWallet && siteWalletDebitResult?.Success == true
-                    ? siteWalletDebitResult.AfterWallet
-                    : bulkBeforeBalance;
-                if (!useSiteWallet)
-                {
-                    if (bulkResult.TotalSuccessfulPriceToman > 0)
-                        await _credentialsDbContext.Pay(credUser, bulkResult.TotalSuccessfulPriceToman, $"purchase:{bulkResult.BulkOrderId}:debit");
-                    bulkAfterBalance = await _credentialsDbContext.GetAccountBalance(credUser.TelegramUserId);
-                    // One ledger row represents the whole successful bulk purchase so the order can be
-                    // audited without creating a noisy transaction per generated account.
-                    await _walletLedgerService.RecordAsync(
-                        credUser.TelegramUserId,
-                        WalletLedgerDirections.Debit,
-                        bulkResult.TotalSuccessfulPriceToman,
-                        bulkBeforeBalance,
-                        bulkAfterBalance,
-                        WalletLedgerReasons.AccountPurchase,
-                        provider: "wallet",
-                        referenceType: "xui-v3-bulk",
-                        referenceId: bulkResult.BulkOrderId,
-                        orderId: bulkResult.BulkOrderId,
-                        description: string.Join(", ", bulkResult.CreatedAccounts.Select(x => x.Email).Take(10)),
-                        idempotencyKey: $"purchase:{bulkResult.BulkOrderId}:debit",
-                        cancellationToken: cancellationToken);
-                }
-
-                if (messageId != 0)
-                {
-                    await SafeEditMessageTextAsync(
-                        botClient,
-                        chatId: chatId,
-                        messageId: messageId,
-                        text: bulkResult.Success
-                            ? $"✅ {bulkResult.SuccessfulCount} اکانت ساخته شد. مشخصات و QR Code در پیام‌های بعدی ارسال می‌شود."
-                            : $"⚠️ {bulkResult.SuccessfulCount} اکانت ساخته شد، اما ادامه ساخت متوقف شد. مشخصات اکانت‌های موفق ارسال می‌شود.",
-                        parseMode: ParseMode.Html,
-                        cancellationToken: cancellationToken);
-                }
-
-                foreach (var createdAccount in bulkResult.CreatedAccounts)
-                {
-                    // Queue the committed account snapshot before delivery, without any foreground website HTTP.
-                    await QueueGozargahSyncBestEffortAsync(
-                        "create",
-                        () => _gozargahSiteSyncService.QueueCreateAsync(
-                            ResolveGozargahSiteOwnerTelegramUserId(credUser),
-                            credUser.TelegramUserId,
-                            createdAccount,
-                            bulkResult.BulkOrderId,
-                            ResolveGozargahTenantBotId(),
-                            cancellationToken: cancellationToken,
-                            deferSend: true));
-
-                    var createdAccountText = _purchaseService.BuildCreatedAccountText(createdAccount);
-                    var connectionGuide = ConnectionGuideFlow.BuildPurchaseMarkup(ConnectionGuideFlow.OwnedPrefix,
-                        _clientDownloadAvailability?.Snapshot.Enabled == true);
-                    if (!string.IsNullOrWhiteSpace(createdAccount.SubLink))
-                    {
-                        using var qrStream = new MemoryStream(QrCodeGen.GenerateQRCodeWithMargin(createdAccount.SubLink, 200));
-                        await botClient.SendPhoto(
-                            chatId: chatId,
-                            photo: InputFile.FromStream(qrStream, "subscription-qr.png"),
-                            caption: createdAccountText,
-                            parseMode: ParseMode.Html,
-                            replyMarkup: connectionGuide,
-                            cancellationToken: cancellationToken);
-                    }
-                    else
-                    {
-                        await botClient.SendMessage(
-                            chatId: chatId,
-                            text: createdAccountText,
-                            parseMode: ParseMode.Html,
-                            replyMarkup: connectionGuide,
-                            cancellationToken: cancellationToken);
-                    }
-
-                    await Task.Delay(250, cancellationToken);
-                }
-
-                if (bulkResult.Failures.Count > 0)
-                {
-                    await botClient.SendMessage(
-                        chatId: chatId,
-                        text: BuildBulkFailureText(bulkResult),
-                        parseMode: ParseMode.Html,
-                        cancellationToken: cancellationToken);
-                }
-
-                LogV3Purchase(
-                    title: accountCount > 1 ? "ساخت انبوه اکانت نسخه ۳" : "ساخت اکانت نسخه ۳",
-                    credUser: credUser,
-                    priceToman: bulkResult.TotalSuccessfulPriceToman,
-                    beforeBalance: bulkBeforeBalance,
-                    afterBalance: bulkAfterBalance,
-                    paymentWalletSource: useSiteWallet && siteWalletDebitResult?.Success == true
-                        ? "کیف پول سایت گذرگاه"
-                        : "کیف پول ربات",
-                    details: BuildBulkPurchaseLogDetails(bulkResult, selection.UserComment),
-                    timing: operationTiming.Snapshot());
-
-                var purchaseTiming = operationTiming.Snapshot();
-
-                await _activityLog.LogBotActionAsync(
-                    accountCount > 1 ? "xui_v3_bulk_accounts_created" : "xui_v3_account_created",
-                    credUser,
-                    false,
-                    new Dictionary<string, object>
-                    {
-                        ["bulkOrderId"] = bulkResult.BulkOrderId,
-                        ["requestedCount"] = bulkResult.RequestedCount,
-                        ["successfulCount"] = bulkResult.SuccessfulCount,
-                        ["accountEmails"] = bulkResult.CreatedAccounts.Select(item => item.Email).ToList(),
-                        ["serviceKey"] = resolved.Service.Key,
-                        ["serviceName"] = resolved.Service.DisplayName,
-                        ["trafficGb"] = resolved.TrafficGb,
-                        ["trafficBytes"] = bulkResult.TrafficBytes,
-                        ["durationDays"] = resolved.DurationDays,
-                        ["unitPriceToman"] = bulkResult.UnitPriceToman,
-                        ["priceToman"] = bulkResult.TotalSuccessfulPriceToman,
-                        ["balanceBeforeToman"] = bulkBeforeBalance,
-                        ["balanceAfterToman"] = bulkAfterBalance,
-                        ["paymentSource"] = useSiteWallet && siteWalletDebitResult?.Success == true
-                            ? "gozargah_site_wallet"
-                            : "bot_wallet",
-                        ["panelUrl"] = serverInfo.Url,
-                        ["rootPath"] = serverInfo.RootPath,
-                        ["userComment"] = selection.UserComment ?? string.Empty,
-                        ["panelApiElapsedMs"] = (long)purchaseTiming.PanelApiElapsed.TotalMilliseconds,
-                        ["totalElapsedMs"] = (long)purchaseTiming.TotalElapsed.TotalMilliseconds
-                    },
-                    cancellationToken);
-
-                _sessionStore.Clear(credUser.TelegramUserId);
-                await _state.ClearUserStatus(user);
-                await botClient.SendMessage(
-                    chatId: chatId,
-                    text: "✅ خرید با موفقیت انجام شد.\n\n" +
-                          BuildSelectedWalletBalanceText(useSiteWallet, bulkBeforeBalance, bulkResult.TotalSuccessfulPriceToman, bulkAfterBalance, siteWalletDebitResult) +
-                          "\n\nمنوی اصلی",
-                    parseMode: ParseMode.Html,
-                    replyMarkup: mainReplyMarkup,
-                    cancellationToken: cancellationToken);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[XUIv3] confirm exception user={credUser.TelegramUserId}: {ex}");
-                await _activityLog.LogErrorAsync(
-                    "xui_v3_confirm_failed",
-                    ex,
-                    credUser,
-                    false,
-                    new Dictionary<string, object>
-                    {
-                        ["callbackData"] = callbackQuery.Data ?? string.Empty
-                    },
-                    cancellationToken);
-                LogXuiOperationOutcome(
-                    "ساخت اکانت نسخه ۳",
-                    $"خطا ({ex.GetType().Name})",
-                    credUser,
-                    operationTiming,
-                    source: "purchase");
-                if (messageId != 0)
-                {
-                    await SafeEditMessageTextAsync(
-                        botClient,
-                        chatId: chatId,
-                        messageId: messageId,
-                        text: "در ساخت اکانت خطا رخ داد. جزئیات در ترمینال ثبت شد.",
-                        cancellationToken: cancellationToken);
-                }
-            }
-            finally
-            {
-                operationTiming?.Dispose();
-            }
-            return true;
-        }
+        if (callback.Action is "ok" or "sitepay")
+            return await ConfirmOwnedPurchaseAsync(botClient, callbackQuery, credUser, chatId, messageId,
+                callback.Action == "sitepay", mainReplyMarkup, cancellationToken);
 
         return false;
     }
@@ -9118,7 +8678,8 @@ public partial class XuiV3BotFlowService
     /// <summary>
     /// Builds the final purchase confirmation keyboard and optionally exposes the Gozargah site wallet.
     /// </summary>
-    /// <param name="selection">Current XUI v3 purchase selection encoded into callback data.</param>
+    /// <param name="selection">Validated purchase terms for legacy confirmations still open during upgrade.</param>
+    /// <param name="quoteId">Current bot-scoped session. New previews emit only the short opaque binding.</param>
     /// <param name="canUseSiteWallet">
     /// <c>true</c> when the latest Gozargah website wallet precheck found an existing, non-banned user with
     /// enough balance for the selected purchase amount.
@@ -9128,20 +8689,25 @@ public partial class XuiV3BotFlowService
     /// </returns>
     /// <remarks>
     /// The callback handler repeats the website wallet precheck because balances can change after this keyboard is rendered.
+    /// A wallet callback only selects a route; it is not itself evidence of payment.
     /// </remarks>
-    private InlineKeyboardMarkup BuildPurchaseConfirmKeyboard(XuiV3PurchaseSelection selection, bool canUseSiteWallet = false)
+    /// <example><code>var keyboard = BuildPurchaseConfirmKeyboard(selection, saved.PurchaseSessionId, allowSite);</code></example>
+    private InlineKeyboardMarkup BuildPurchaseConfirmKeyboard(XuiV3PurchaseSelection selection, string quoteId, bool canUseSiteWallet = false)
     {
+        var bound = PurchaseQuote.IsBound(quoteId);
+        var botPay = bound ? $"x3:ok:{quoteId}" : XuiV3PurchaseCallbacks.Confirm(selection);
+        var sitePay = bound ? $"x3:sitepay:{quoteId}" : XuiV3PurchaseCallbacks.SiteWalletConfirm(selection);
         var rows = new List<InlineKeyboardButton[]>
         {
             new[]
             {
-                InlineKeyboardButton.WithCallbackData("تایید با کیف پول ربات", XuiV3PurchaseCallbacks.Confirm(selection)),
+                InlineKeyboardButton.WithCallbackData("تایید با کیف پول ربات", botPay),
                 InlineKeyboardButton.WithCallbackData("انصراف", XuiV3PurchaseCallbacks.Cancel())
             }
         };
 
         if (canUseSiteWallet)
-            rows.Insert(0, new[] { InlineKeyboardButton.WithCallbackData("پرداخت با کیف پول سایت گذرگاه", XuiV3PurchaseCallbacks.SiteWalletConfirm(selection)) });
+            rows.Insert(0, new[] { InlineKeyboardButton.WithCallbackData("پرداخت با کیف پول سایت گذرگاه", sitePay) });
 
         rows.Add(new[] { InlineKeyboardButton.WithCallbackData("بازگشت", XuiV3PurchaseCallbacks.BackToServices()) });
         return new InlineKeyboardMarkup(rows);
@@ -9375,40 +8941,6 @@ public partial class XuiV3BotFlowService
                 ex,
                 "Gozargah sync enqueue failed after XUI operation. operation={Operation}",
                 operation);
-        }
-    }
-
-    /// <summary>
-    /// Deletes accounts that were created before a post-create website-wallet debit failed.
-    /// </summary>
-    /// <param name="serverInfo">Configured XUI v3 panel descriptor.</param>
-    /// <param name="createdAccounts">Accounts created in the current purchase attempt.</param>
-    /// <param name="cancellationToken">Cancellation token for panel delete calls.</param>
-    /// <returns>A task that completes after best-effort rollback attempts finish.</returns>
-    /// <remarks>
-    /// This is a compensation path, not a transaction. It prevents accidental delivery after unpaid site-wallet
-    /// failures, but failures are logged and still require admin review.
-    /// </remarks>
-    private async Task TryRollbackCreatedAccountsAsync(
-        ServerInfo serverInfo,
-        IEnumerable<XuiV3AccountCreationResult> createdAccounts,
-        CancellationToken cancellationToken)
-    {
-        foreach (var account in createdAccounts ?? Enumerable.Empty<XuiV3AccountCreationResult>())
-        {
-            if (string.IsNullOrWhiteSpace(account.Email))
-                continue;
-
-            try
-            {
-                var deleteResponse = await ApiServicev3.DeleteClientAsync(serverInfo, _configuration, account.Email, cancellationToken);
-                if (!deleteResponse.Success)
-                    _logger.LogWarning("Rollback delete failed for Gozargah site wallet purchase. email={Email}, msg={Message}", account.Email, deleteResponse.Msg);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Rollback delete threw for Gozargah site wallet purchase. email={Email}", account.Email);
-            }
         }
     }
 

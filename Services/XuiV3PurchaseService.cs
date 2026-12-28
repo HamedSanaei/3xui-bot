@@ -1,3 +1,4 @@
+using Adminbot.Domain.Orders;
 using Microsoft.EntityFrameworkCore;
 using Adminbot.Domain;
 using Adminbot.Domain.Logging;
@@ -15,7 +16,8 @@ public class XuiV3PurchaseService
     /// <summary>Maximum custom duration that configuration and customer input may request, in whole days.</summary>
     public const int MaxCustomDurationDays = 365;
 
-    public const int MaxBulkAccountCount = 10;
+    /// <summary>Maximum accepted accounts per order, including manually issued batches.</summary>
+    public const int MaxBulkAccountCount = PurchaseBatch.MaximumQuantity;
 
     /// <summary>
     /// Normalizes an optional account comment before it is persisted in XUI metadata.
@@ -1201,7 +1203,7 @@ public class XuiV3PurchaseService
     /// <param name="adminActorTelegramUserId">Optional authenticated Telegram sender id for admin issuance, not the owner id.
     /// A positive configured super-admin id bypasses only the customer traffic minimum; null preserves customer policy.</param>
     /// <returns>Creation proof or a safe failed result. A failed or ambiguous reservation never authorizes another addClient.</returns>
-    /// <remarks>This method creates no wallet transaction. Callers settle proven creation separately before Telegram delivery.
+    /// <remarks>Both single and owned bulk items use the same resolved provisioning path. Callers settle separately before delivery.
     /// Client identity is persisted before HTTP when the operation key is supplied; repeated calls use read-back only.</remarks>
     /// <exception cref="UnauthorizedAccessException">The supplied admin actor is not a configured super-admin.</exception>
     /// <exception cref="InvalidOperationException">The selected service, traffic, duration or pricing is invalid.</exception>
@@ -1215,8 +1217,25 @@ public class XuiV3PurchaseService
         XuiV3AccountMetadataOptions metadataOptions = null,
         long? adminActorTelegramUserId = null)
     {
-        metadataOptions ??= new XuiV3AccountMetadataOptions();
         var resolved = ResolvePurchase(selection, user.IsColleague, adminActorTelegramUserId);
+        return await CreateResolvedAccountAsync(user, serverInfo, resolved, selectedCountry,
+            metadataOptions ?? new XuiV3AccountMetadataOptions(), cancellationToken);
+    }
+
+    /// <summary>Provisions one slot against the approved terms without reading a changing catalog a second time.</summary>
+    /// <param name="user">Required payer/recipient profile identified by Telegram owner ID.</param>
+    /// <param name="serverInfo">Authenticated XUI server, never persisted in order metadata.</param>
+    /// <param name="resolved">Already authorized price, quota, duration and placement from this execution.</param>
+    /// <param name="selectedCountry">Legacy server label passed through to the existing metadata builder.</param>
+    /// <param name="metadataOptions">Item-specific key, counter, state flags and any authorized price override.</param>
+    /// <param name="cancellationToken">Cancellation before reservation, HTTP or state persistence.</param>
+    /// <returns>One creation outcome for the given slot; no debit or Telegram delivery.</returns>
+    /// <remarks>Uses the existing irrevocable POST claim and GET-only recovery.</remarks>
+    /// <example><code>var result = await CreateResolvedAccountAsync(buyer, server, plan, tag, options, token);</code></example>
+    private async Task<XuiV3AccountCreationResult> CreateResolvedAccountAsync(CredUser user, ServerInfo serverInfo,
+        XuiV3ResolvedPurchase resolved, string selectedCountry, XuiV3AccountMetadataOptions metadataOptions,
+        CancellationToken cancellationToken)
+    {
         metadataOptions.AccountCounter = await ResolveAccountCounterAsync(user, metadataOptions);
         var inboundIds = ResolveServiceInboundIds(resolved.Service);
         var trafficBytes = metadataOptions.TrafficBytes > 0 ? metadataOptions.TrafficBytes : resolved.TrafficBytes;
@@ -1450,7 +1469,7 @@ public class XuiV3PurchaseService
     /// Telegram-safe text and must not be replaced with <see cref="Exception.Message"/>.
     /// Admin issuance bypasses only the customer traffic minimum for the batch and each child account; no wallet debit
     /// is performed here and durable operation keys and recipient ownership remain unchanged.
-    /// Requested and successful totals share the same unit price; the successful subtotal counts only delivered accounts.
+    /// Requested and successful totals share the same unit price. Only proven successes are eligible for delivery.
     /// </remarks>
     /// <exception cref="OverflowException">The requested batch exceeds signed 64-bit toman before provisioning.</exception>
     /// <exception cref="UnauthorizedAccessException">The supplied admin actor is not a configured super-admin.</exception>
@@ -1479,6 +1498,26 @@ public class XuiV3PurchaseService
     {
         options ??= new XuiV3BulkCreateOptions();
         var resolved = ResolvePurchase(selection, user.IsColleague, adminActorTelegramUserId);
+        return await CreateApprovedBatchAsync(user, serverInfo, selection, selectedCountry, options,
+            resolved, cancellationToken, adminActorTelegramUserId);
+    }
+
+    /// <summary>Runs ordered slots at one accepted owned price, stopping immediately on any unproved creation.</summary>
+    /// <param name="user">Global credentials of the authorized buyer or administrative recipient.</param>
+    /// <param name="serverInfo">Private XUI panel pinned at admission.</param>
+    /// <param name="selection">Approved selection with original account count, never parsed from a stale callback.</param>
+    /// <param name="selectedCountry">Existing panel tag passed to the legacy creation adapter.</param>
+    /// <param name="options">Required order identity and per-item metadata; owned sales omit all price overrides.</param>
+    /// <param name="resolved">Exact snapshot validated for this audience before the first slot.</param>
+    /// <param name="cancellationToken">Cancellation between items or during external work.</param>
+    /// <param name="adminActorTelegramUserId">Null in customer flows. A positive super-admin ID must be revalidated for every manual item.</param>
+    /// <returns>Private creation proofs for the successful prefix and at most one failed slot, without charging or sending.</returns>
+    /// <remarks>Manual issuance retains per-item administrative revalidation. Recovered sales do not enter this loop.</remarks>
+    /// <example><code>var batch = await CreateApprovedBatchAsync(buyer, server, plan, tag, options, quote, token);</code></example>
+    internal async Task<XuiV3BulkCreationResult> CreateApprovedBatchAsync(CredUser user, ServerInfo serverInfo,
+        XuiV3PurchaseSelection selection, string selectedCountry, XuiV3BulkCreateOptions options,
+        XuiV3ResolvedPurchase resolved, CancellationToken cancellationToken, long? adminActorTelegramUserId = null)
+    {
         var accountCount = NormalizeAccountCount(options.AccountCount > 0 ? options.AccountCount : selection.AccountCount);
         var bulkOrderId = string.IsNullOrWhiteSpace(options.BulkOrderId)
             ? $"x3-{user.TelegramUserId}-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}"
@@ -1503,7 +1542,7 @@ public class XuiV3PurchaseService
             cancellationToken.ThrowIfCancellationRequested();
             var createOptions = new XuiV3AccountMetadataOptions
             {
-                OperationKey = $"create:{bulkOrderId}:{i}",
+                OperationKey = PurchaseBatch.CreationKey(bulkOrderId, i),
                 UserComment = options.UserComment,
                 BulkOrderId = bulkOrderId,
                 BulkIndex = i,
@@ -1522,14 +1561,9 @@ public class XuiV3PurchaseService
             XuiV3AccountCreationResult created;
             try
             {
-                created = await CreateAccountAsync(
-                    user,
-                    serverInfo,
-                    selection,
-                    selectedCountry,
-                    cancellationToken,
-                    createOptions,
-                    adminActorTelegramUserId);
+                created = adminActorTelegramUserId.HasValue
+                    ? await CreateAccountAsync(user, serverInfo, selection, selectedCountry, cancellationToken, createOptions, adminActorTelegramUserId)
+                    : await CreateResolvedAccountAsync(user, serverInfo, resolved, selectedCountry, createOptions, cancellationToken);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {

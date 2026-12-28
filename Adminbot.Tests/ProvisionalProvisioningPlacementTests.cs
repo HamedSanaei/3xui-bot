@@ -351,6 +351,10 @@ public sealed partial class ConcurrencyTests
         /// <summary>Gets the number of add POST requests observed.</summary>
         public int PostCount { get; private set; }
 
+        /// <summary>Counts compensating deletes separately so a failed identity check cannot hide among provisioning calls.</summary>
+        public int DeleteCount { get; private set; }
+
+
         /// <summary>Optional synthetic panel failure on the second add; null preserves the all-success fixture.</summary>
         /// <remarks>The failed item is not persisted. A subsequent read must not mistake the first client for the second.</remarks>
         public string? SecondAddFailure { get; set; }
@@ -369,7 +373,7 @@ public sealed partial class ConcurrencyTests
 
         /// <summary>Starts the fake panel on an ephemeral loopback port.</summary>
         /// <returns>The started panel. Dispose it after the last read-back assertion.</returns>
-        /// <remarks>Counts every add, including any configured second-item failure, but echoes only the last accepted client.</remarks>
+        /// <remarks>Counts adds, separate compensation attempts and configured rejections. Echoes only the most recent accepted client.</remarks>
         public static async Task<ProvisionalPanel> StartAsync()
         {
             var panel = new ProvisionalPanel();
@@ -381,6 +385,12 @@ public sealed partial class ConcurrencyTests
             {
                 if (context.Request.Method == "POST")
                 {
+                    if (context.Request.Path.StartsWithSegments("/panel/api/clients/del"))
+                    {
+                        panel.DeleteCount++;
+                        await context.Response.WriteAsJsonAsync(new { success = true });
+                        return;
+                    }
                     var body = await new StreamReader(context.Request.Body).ReadToEndAsync();
                     var payload = JObject.Parse(body);
                     panel.PostCount++;

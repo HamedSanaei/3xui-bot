@@ -449,7 +449,10 @@ public class ApiServicev3
     /// important than failing the whole purchase because the link endpoint timed out.
     /// A local network deadline cannot downgrade positive proof. Subscription URLs are built locally from the
     /// accepted or durably reserved SubId; state persistence remains outside that network deadline.
+    /// Owned order read-backs must match the reserved owner, email and SubId. A valid observed UUID is pinned
+    /// to the existing journal for future delivery checks, independently of the optional configuration lookup.
     /// </remarks>
+    /// <exception cref="InvalidOperationException">The owned delivery identity conflicts with the panel reservation.</exception>
     /// <exception cref="OperationCanceledException">The caller cancels; no second add request is made.</exception>
     /// <example><code>var result = await BuildAccountCreationResultFromKnownClientAsync(request, configuration, submitted, observed, inbounds, gb, bytes, options, response, callerToken, networkToken);</code></example>
     private static async Task<XuiV3AccountCreationResult> BuildAccountCreationResultFromKnownClientAsync(
@@ -476,6 +479,17 @@ public class ApiServicev3
             if (!await options.OperationStore.RecordVerifiedPanelUuidAsync(options.OperationKey,
                 XuiV3LinkChangeOperationStore.BuildPanelKey(accountDto.ServerInfo), panelClient, persistence.Token))
                 return UnverifiedCourtesyCreation(client.Email);
+        }
+        else if (panelClient != null && options.OperationStore != null &&
+                 options.OperationKey?.StartsWith("create:purchase:", StringComparison.Ordinal) == true)
+        {
+            // Never attach a different customer's GET result to an authoritative, already-applied creation.
+            if (!MatchesReservedCreation(client, panelClient))
+                throw new InvalidOperationException("Created purchase identity conflict.");
+            if (Guid.TryParseExact(panelClient.Uuid, "D", out var uuid) && uuid != Guid.Empty &&
+                !await options.OperationStore.RecordVerifiedPanelUuidAsync(options.OperationKey,
+                    XuiV3LinkChangeOperationStore.BuildPanelKey(accountDto.ServerInfo), panelClient, cancellationToken))
+                throw new InvalidOperationException("Created purchase identity could not be pinned.");
         }
         XuiV3ApiResponse<List<string>> links = null;
         try
@@ -725,7 +739,47 @@ public class ApiServicev3
         && reserved.TgId == found.TgId
         && string.Equals(reserved.SubId, found.SubId, StringComparison.Ordinal);
 
+    /// <summary>Recreates one pending delivery from an applied creation by reading the current account only.</summary>
+    /// <param name="server">Authenticated XUI destination already checked against the purchase journal.</param>
+    /// <param name="configuration">Trusted transport settings, never logged.</param>
+    /// <param name="operation">Existing applied creation proof with private submitted identity and optional pinned UUID.</param>
+    /// <param name="trafficGb">Accepted positive display quota in GB.</param>
+    /// <param name="trafficBytes">Exact positive quota in bytes from the frozen order.</param>
+    /// <param name="durationDays">Original duration in whole days, zero for an unlimited period.</param>
+    /// <param name="token">Cancellation of read-only panel requests.</param>
+    /// <returns>Private delivery data for the authorized buyer; never expose configuration or panel responses in logs.</returns>
+    /// <remarks>Does not reserve, POST, save conversation fields or debit a wallet. A missing or changed identity blocks delivery.</remarks>
+    /// <exception cref="InvalidOperationException">Current identity differs from the persisted reservation.</exception>
+    /// <example><code>var delivery = await ReadPurchasedAccountAsync(panel, settings, creation, gb, bytes, days, token);</code></example>
+    internal static async Task<XuiV3AccountCreationResult> ReadPurchasedAccountAsync(ServerInfo server,
+        IConfiguration configuration, XuiV3CreationOperation operation, int trafficGb, long trafficBytes,
+        int durationDays, CancellationToken token)
+    {
+        var submitted = JsonConvert.DeserializeObject<XuiV3ClientPayload>(operation.ClientJson);
+        if (submitted == null || operation.Outcome != XuiV3CreationOutcome.Applied ||
+            submitted.TgId != operation.TelegramUserId || submitted.TotalGB != trafficBytes ||
+            string.IsNullOrWhiteSpace(submitted.Email) || operation.PanelKey != XuiV3LinkChangeOperationStore.BuildPanelKey(server))
+            throw new InvalidOperationException("Stored purchase evidence conflict.");
+        var response = await GetClientAsync(server, configuration, submitted.Email, token,
+            suppressIdentifierBearingRetryLogs: true);
+        if (!response.Success || !MatchesReservedCreation(submitted, response.Obj) ||
+            (operation.VerifiedPanelUuid != null &&
+             !string.Equals(operation.VerifiedPanelUuid, response.Obj.Uuid, StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("Live purchase identity conflict.");
+        return await BuildAccountCreationResultFromKnownClientAsync(
+            new AccountDto { ServerInfo = server, TelegramUserId = operation.TelegramUserId },
+            configuration, submitted, response.Obj, JsonConvert.DeserializeObject<List<int>>(operation.InboundIdsJson),
+            trafficGb, trafficBytes, new XuiV3CreateAccountOptions { DurationDays = durationDays, SaveUserStatus = false },
+            null, token, token);
+    }
+
     /// <summary>POST /login. Cookie-based UI login. Bearer-token callers do not need this method.</summary>
+    /// <param name="serverInfo">Trusted panel origin and private login settings. Never log their contents.</param>
+    /// <param name="twoFactorCode">Optional second factor required by some panels; not a customer identifier.</param>
+    /// <param name="cancellationToken">Cancellation of the panel login request.</param>
+    /// <returns>Private API envelope; inspect success before relying on the panel session.</returns>
+    /// <remarks>Login is separate from the bearer-authenticated purchase recovery reads.</remarks>
+    /// <example><code>var login = await LoginAsync(panel, cancellationToken: token);</code></example>
     public static Task<XuiV3ApiResponse<JToken>> LoginAsync(
         ServerInfo serverInfo,
         string twoFactorCode = null,
@@ -1228,7 +1282,39 @@ public class ApiServicev3
             StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>Checks the created identity immediately before one compensating delete for a definitively unfunded sale.</summary>
+    /// <param name="server">Original XUI panel already matched to the stopped order.</param>
+    /// <param name="configuration">Current transport settings; never log credentials or root paths.</param>
+    /// <param name="buyerId">Positive global Telegram owner ID of the owned purchase; not the operator or a store.</param>
+    /// <param name="item">Proven created account with private subscription identity. Must not be logged.</param>
+    /// <param name="token">Cancels requests but never authorizes replay of an uncertain delete.</param>
+    /// <returns>True only when full identity matched and the panel acknowledged deletion; false requires review.</returns>
+    /// <remarks>Only call after recording a pre-debit refusal. This API deletes by email, so the live read guards
+    /// against prior replacement but cannot make two HTTP operations atomic. Never retry on an ambiguous response.</remarks>
+    /// <exception cref="XuiV3ApiException">The panel could not verify or complete the operation.</exception>
+    /// <example><code>var removed = await TryDeleteUnfundedPurchaseAsync(server, settings, order.BuyerId, item, token);</code></example>
+    internal static async Task<bool> TryDeleteUnfundedPurchaseAsync(ServerInfo server, IConfiguration configuration,
+        long buyerId, XuiV3AccountCreationResult item, CancellationToken token)
+    {
+        if (buyerId <= 0 || string.IsNullOrWhiteSpace(item.Email) || string.IsNullOrWhiteSpace(item.SubId) ||
+            !Guid.TryParseExact(item.Uuid, "D", out var expected) || expected == Guid.Empty)
+            return false;
+        var live = await GetClientAsync(server, configuration, item.Email, token, suppressIdentifierBearingRetryLogs: true);
+        if (!live.Success || live.Obj == null || live.Obj.Email != item.Email || live.Obj.TgId != buyerId ||
+            live.Obj.SubId != item.SubId || !Guid.TryParseExact(live.Obj.Uuid, "D", out var observed) || observed != expected)
+            return false;
+
+        return (await DeleteClientAsync(server, configuration, item.Email, token)).Success;
+    }
+
     /// <summary>POST /panel/api/clients/del/{email}. Deletes one client from every attached inbound.</summary>
+    /// <param name="serverInfo">Authorized XUI server for this operation.</param>
+    /// <param name="configuration">Trusted host transport settings.</param>
+    /// <param name="email">Exact nonempty panel client email verified by the caller; never log it.</param>
+    /// <param name="cancellationToken">Cancellation does not prove the panel did not apply a delete.</param>
+    /// <returns>Private mutation envelope. A failure or exception must not trigger an automatic repeat.</returns>
+    /// <remarks>Callers own live identity and permission checks. Unfunded sales use the guarded compensation path.</remarks>
+    /// <example><code>var outcome = await DeleteClientAsync(panel, settings, verified.Email, token);</code></example>
     public static Task<XuiV3ApiResponse<JToken>> DeleteClientAsync(ServerInfo serverInfo, IConfiguration configuration, string email, CancellationToken cancellationToken = default)
         => SendAsync<JToken>(serverInfo, configuration, HttpMethod.Post, $"/panel/api/clients/del/{EscapePath(email)}", null, true, cancellationToken);
 

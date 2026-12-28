@@ -81,6 +81,15 @@
   permits only an orphan audit. Recovery pages pending receipts by (commit UTC, key). Never mirror a provisional
   tenant credit without persisted provider confirmation. Owned promotions in `src/Adminbot.Domain/Promotions`
   retain independent keys. See `WalletJournalTests` and `TenantCustomerWalletTopUpTests`.
+- Phase 12: `Application/Orders/PurchaseQuote` binds new owned confirmations; admitted sales keep their route,
+  terms and ordered slots in `OwnedPurchaseOrders` / `OwnedPurchaseItems` (migration `20261227235005`, no backfill).
+  `Services/Orders` joins existing creation keys, seals only the proven prefix, and never re-enters provisioning
+  on recovery. `SettleOwnedPurchase` reuses the exact site or local receipt. The wallet worker only has
+  `IPurchaseProjection` for these orders; it repairs the order-linked audit without sending or debiting.
+  A stopped pre-debit site refusal requires matching live owner, email, subscription and UUID to compensate.
+  `XuiV3BotFlowService.Purchases` handles follow-up; lost acknowledgements stay uncertain. A legacy started
+  creation lacking route evidence needs review. Tenant generations use the same `PurchaseBatch` classifier;
+  only explicit rejection can allow a fresh authorized generation. See `OwnedOrderTests`.
 
 - Issues #9/#11 connection guide: `ConnectionGuideFlow` renders the shared Android/v2rayNG, iOS/V2Box and Windows/v2rayN
   chooser for owned and tenant home menus, legacy installation entries and new-purchase delivery. The guide opens a

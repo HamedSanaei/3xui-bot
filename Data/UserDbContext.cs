@@ -5,6 +5,7 @@ using Adminbot.Services.TelegramEndpoints;
 
 /// <summary>
 /// Entity Framework context for <c>users.db</c>.
+/// Owned purchase snapshots link accepted terms, creation evidence, settlement and per-item delivery claims.
 /// It stores bot-scoped conversation state, payment metadata, tenant storefront definitions,
 /// tenant orders, tenant ledger rows, durable settlement-notification delivery, global owned-colleague daily trial grants,
 /// XUI volume-reminder cycles, identity-scoped Telegram endpoint routing and independent operator alerts,
@@ -196,9 +197,11 @@ public class UserDbContext : DbContext
     /// The pending receipt lookup is nonunique to retain existing receipt evidence. No restrictions are inferred during migration.
     /// Campaign promises use a provider/local-payment composite key and a due-recovery index; there is no historical backfill.
     /// Release receipt keys isolate the same sender across bots and order versions for downgrade suppression.
+    /// Owned order IDs bind the bot-scoped purchase session to immutable item keys without backfilling historical purchases.
     /// </remarks>
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        Adminbot.Persistence.Orders.PurchaseOrderMapping.Configure(modelBuilder);
         modelBuilder.Entity<ReleaseNoticeReceipt>(entity =>
         {
             entity.HasKey(x => new { x.BotId, x.TelegramUserId, x.VersionKey });
