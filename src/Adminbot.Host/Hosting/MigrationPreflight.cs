@@ -4,7 +4,7 @@ using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Migrations;
 
-/// <summary>Validates the exact published EF models and migrations against isolated temporary SQLite databases.</summary>
+/// <summary>Validates the single published host's EF models and migrations on isolated SQLite copies.</summary>
 /// <remarks>
 /// This non-serving mode starts no web host, Telegram receiver, hosted service, or remote logger. Optional source
 /// databases are copied with SQLite online backup before migrations run, so production business data is never changed.
@@ -16,6 +16,8 @@ public static class MigrationPreflight
     /// <summary>Determines whether command-line arguments select the non-serving migration preflight.</summary>
     /// <param name="args">Raw application arguments. Null and empty arrays mean normal serving mode.</param>
     /// <returns><c>true</c> only when the exact <c>--migration-check</c> switch is present.</returns>
+    /// <remarks>Call before normal startup; malformed combinations must never start receivers.</remarks>
+    /// <example><code>MigrationPreflight.IsRequested(["--migration-check"])</code></example>
     public static bool IsRequested(IReadOnlyCollection<string> args) => args?.Contains(Mode, StringComparer.Ordinal) == true;
 
     /// <summary>Runs pending-model and migration checks for both application DbContexts using temporary databases.</summary>
@@ -85,6 +87,8 @@ public static class MigrationPreflight
     /// <param name="output">Deployment or CI output writer.</param>
     /// <param name="cancellationToken">Cancellation token for EF migration work.</param>
     /// <returns><c>true</c> when the snapshot matches and migration succeeds; otherwise <c>false</c>.</returns>
+    /// <remarks>Disposes the context and confines schema writes to the temporary database.</remarks>
+    /// <example><code>await ValidateAsync(copy, "UserDbContext", Console.Out, cancellationToken);</code></example>
     private static async Task<bool> ValidateAsync(
         DbContext context,
         string name,
@@ -123,6 +127,7 @@ public static class MigrationPreflight
     /// <param name="snapshot">Last migration snapshot from the same migration assembly.</param>
     /// <returns><c>true</c> when an entity, property, key, index, constraint, or relational annotation differs.</returns>
     /// <remarks>This test seam uses the same EF model differ behind pending-model validation and performs no database I/O.</remarks>
+    /// <example><code>if (ModelHasDifferences(context, snapshot)) return false;</code></example>
     internal static bool ModelHasDifferences(DbContext context, ModelSnapshot snapshot)
     {
         ArgumentNullException.ThrowIfNull(context);
@@ -138,6 +143,8 @@ public static class MigrationPreflight
     /// <param name="sourcePath">Required existing users.db or credentials.db path supplied by deployment tooling.</param>
     /// <param name="destinationPath">New file inside the preflight-owned temporary directory.</param>
     /// <exception cref="FileNotFoundException">The requested production-shaped source database does not exist.</exception>
+    /// <remarks>The source may have a live WAL. The destination must be an isolated file owned by this run.</remarks>
+    /// <example><code>BackupDatabase(usersSource, temporaryUsersPath);</code></example>
     private static void BackupDatabase(string sourcePath, string destinationPath)
     {
         if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
@@ -154,6 +161,8 @@ public static class MigrationPreflight
     /// <param name="name">Exact supported option name.</param>
     /// <returns>The supplied nonempty value, or null when the option is absent.</returns>
     /// <exception cref="ArgumentException">The option is duplicated or lacks a value.</exception>
+    /// <remarks>The value is an operator-supplied path, not suitable for diagnostics.</remarks>
+    /// <example><code>var users = ReadOption(args, "--users-source");</code></example>
     private static string ReadOption(IReadOnlyList<string> args, string name)
     {
         var indexes = Enumerable.Range(0, args?.Count ?? 0).Where(i => args![i] == name).ToArray();
@@ -166,6 +175,8 @@ public static class MigrationPreflight
     /// <summary>Maps preflight exceptions to fixed categories without exposing database paths or row contents.</summary>
     /// <param name="exception">Caught local validation exception.</param>
     /// <returns>A safe fixed category for deployment logs.</returns>
+    /// <remarks>Do not append raw exception text or database paths.</remarks>
+    /// <example><code>var safeCategory = SanitizeFailure(exception);</code></example>
     private static string SanitizeFailure(Exception exception) => exception switch
     {
         FileNotFoundException => "SOURCE_DATABASE_NOT_FOUND",

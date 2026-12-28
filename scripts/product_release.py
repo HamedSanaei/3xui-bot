@@ -13,6 +13,16 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "HamedSanaei/3xui-bot"
 BASELINE = "03663bbb9d9cab7f36f6632859243198c7a82e11"
+HOST = "src/Adminbot.Host/Adminbot.Host.csproj"
+
+
+def previous_version(base):
+    """Read the version from the actual base tree, even when comparing across the host move."""
+    projects = git("ls-tree", "-r", "--name-only", base, "--", HOST, "Adminbot.csproj").splitlines()
+    require(len(projects) == 1, "release base must contain exactly one application project")
+    return ET.fromstring(git("show", f"{base}:{projects[0]}")).findtext("PropertyGroup/Version")
+
+
 
 
 def require(ok, reason):
@@ -40,7 +50,7 @@ def propose(previous, messages):
 
 
 def catalog():
-    version = ET.parse(ROOT / "Adminbot.csproj").findtext("PropertyGroup/Version")
+    version = ET.parse(ROOT / HOST).findtext("PropertyGroup/Version")
     entries = {}
     for file in (ROOT / "releases/versions").glob("*.json"):
         notes = json.loads(file.read_text(encoding="utf-8"))
@@ -83,7 +93,7 @@ def api(path, *args):
 
 def review(base, sha, version, entries):
     """Fail a PR before merge if its reviewed release, historical entries and fragments disagree."""
-    previous = ET.fromstring(git("show", f"{base}:Adminbot.csproj")).findtext("PropertyGroup/Version")
+    previous = previous_version(base)
     require(semver(version) > semver(previous), "release PR must advance the product version")
     changed = git("diff", "--name-only", base, sha, "--", "releases/versions").splitlines()
     path = f"releases/versions/{version}.json"
@@ -118,7 +128,7 @@ def main():
     args = parser.parse_args()
     version, entries = catalog()
     base = git("rev-parse", "--verify", args.base + "^{commit}")
-    previous = ET.fromstring(git("show", f"{base}:Adminbot.csproj")).findtext("PropertyGroup/Version")
+    previous = previous_version(base)
     anchor = git("log", "-1", "--format=%H", base, "--", f"releases/versions/{previous}.json") or BASELINE
     messages = git("log", "--format=%B", f"{anchor}..HEAD")
     print(f"Previous: {previous}; proposal: {propose(previous, messages)}; review candidate: {version}")

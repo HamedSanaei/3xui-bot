@@ -19,7 +19,7 @@
             "type": "process",
             "args": [
                 "publish",
-                "${workspaceFolder}/Adminbot.sln",
+                "${workspaceFolder}/src/Adminbot.Host/Adminbot.Host.csproj",
                 "/property:GenerateFullPaths=true",
                 "/consoleloggerparameters:NoSummary;ForceNoAlign"
             ],
@@ -31,9 +31,9 @@
             "type": "process",
             "args": [
                 "watch",
-                "run",
                 "--project",
-                "${workspaceFolder}/Adminbot.sln"
+                "${workspaceFolder}/src/Adminbot.Host/Adminbot.Host.csproj",
+                "run"
             ],
             "problemMatcher": "$msCompile"
         }

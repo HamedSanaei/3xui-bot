@@ -1,5 +1,6 @@
 <Project>
-  <!-- Only extracted production libraries use these defaults. The transitional host retains its own settings. -->
+  <Import Project="../Directory.Build.props" />
+  <!-- Libraries do not publish. The sole Host explicitly enables publishing. -->
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>

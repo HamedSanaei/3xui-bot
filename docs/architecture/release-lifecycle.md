@@ -8,7 +8,7 @@ are implemented on the refactoring branch. See [operator prerequisites](../deplo
 - Start from current main. Run `python3 -B scripts/product_release.py --base origin/main`.
   The suggestion uses the last integrated version entry (the pre-catalog baseline is `03663bb`)
   and commit messages, not a tag or a tariff change. Review the suggestion; it is not approval.
-- Set the host `Version` in `Adminbot.csproj`. Add new single-object JSON fragments under
+- Set the host `Version` in `src/Adminbot.Host/Adminbot.Host.csproj`. Add new single-object JSON fragments under
   `releases/unreleased/` with unique filenames. Assemble exactly those new objects in review order
   in `releases/versions/<version>.json` and add public outcomes under `## <version>` in `CHANGELOG.md`.
   Existing entries are immutable; previously integrated fragments are ignored. Audiences are

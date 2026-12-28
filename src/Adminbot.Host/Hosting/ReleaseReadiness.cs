@@ -3,7 +3,7 @@ using System.Text;
 using Adminbot.Domain;
 using Microsoft.EntityFrameworkCore;
 
-/// <summary>Answers local activation challenges after startup; exposes no public HTTP endpoint or private configuration.</summary>
+/// <summary>Answers local activation challenges only after the leased host and its workers are ready.</summary>
 /// <param name="registry">Required global inventory of configured Telegram bots, never serialized.</param>
 /// <param name="receivers">Current process's sole polling lifecycle owner.</param>
 /// <param name="scheduler">Current durable inbox coordinator.</param>
@@ -36,6 +36,7 @@ public sealed class ReleaseReadiness(BotRegistry registry,
     /// <param name="source">Required layout pinned by this process, not an independently selected path.</param>
     /// <returns>False for any unsupported custom location; no files are created or modified.</returns>
     /// <remarks>Applies only to automatic promotion, not ordinary host startup.</remarks>
+    /// <example><code>if (!ReleaseReadiness.SharedPathsMatch(config, source)) return 1;</code></example>
     internal static bool SharedPathsMatch(AppConfig config, ApplicationConfigurationSource source) =>
         Path.GetFullPath(config.UserDatabasePath) == Path.GetFullPath("Data/users.db") &&
         Path.GetFullPath(config.CredentialsDatabasePath) == Path.GetFullPath("Data/credentials.db") &&
@@ -47,6 +48,7 @@ public sealed class ReleaseReadiness(BotRegistry registry,
     /// <returns>The local probe loop; no Telegram requests, business writes or recovery attempts.</returns>
     /// <remarks>Outside activation only a file existence check runs. A stale response cannot match a new nonce.
     /// Failed probes leave the challenge unanswered; the bounded deployment controller owns rollback.</remarks>
+    /// <example><code>services.AddHostedService&lt;ReleaseReadiness&gt;();</code></example>
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         const string request = "Data/.release-request";

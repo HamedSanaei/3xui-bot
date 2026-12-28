@@ -1,7 +1,31 @@
-# The build stage needs the host's persistence sources, never runtime state or private layouts.
-Data/*
+# Send only the serving build inputs. Private settings, repository metadata and test fixtures stay out.
+**
+!global.json
+!Directory.Build.props
+!Directory.Build.targets
+!Directory.Packages.props
+!src/
+!src/**
+!Domain/
+!Domain/**/*.cs
+!Services/
+!Services/**/*.cs
+!Utils/
+!Utils/**/*.cs
+!Migrations/
+!Migrations/**/*.cs
+!Data/
 !Data/*.cs
+!Assets/
+!Assets/Fonts/**
+!Assets/tutorials/**
+!Assets/telegram-ui/**
+!releases/
+!releases/versions/*.json
 **/bin/
 **/obj/
-artifacts/
-published/
+**/*.user
+**/*.db*
+**/*.pfx
+**/*.key
+**/*.pem

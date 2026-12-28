@@ -66,6 +66,13 @@ class DeploymentWorkflowTests(unittest.TestCase):
         for change in (dict(action="opened"), dict(base="feature"), dict(approval=""), dict(approval="other")):
             self.assertFalse(evaluate_gate(self.gate, "refs/heads/main", "pull_request", True, **change))
 
+    def test_offline_handover_uses_published_host_before_approving_artifact(self):
+        """The same Linux binary that will be activated must understand both configuration layouts."""
+        gate = self.workflow.split("name: Run full isolated release gate", 1)[1].split("name: Preserve", 1)[0]
+        probe = 'scripts/host-handover.tests.py "$RUNNER_TEMP/verified-release/publish/Adminbot"'
+        self.assertLess(gate.index("scripts/verify-release.sh"), gate.index(probe))
+        self.assertLess(gate.index(probe), gate.index("archive_sha256="))
+
     def test_discovery_and_execution_evidence_for_each_suite_is_retained(self):
         """Nested results must remain available for review even when a later suite fails."""
         evidence = self.workflow.split("name: Preserve release-gate test evidence", 1)[1].split("if-no-files-found:", 1)[0]

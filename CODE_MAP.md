@@ -2,7 +2,12 @@
 
 - Refactoring: [architecture and 12 accepted ADRs](docs/architecture/overview.md), [conventions](CONTRIBUTING.md),
   [testing](docs/testing/testing-strategy.md), [roadmap](docs/refactoring/ROADMAP.md) and
-  [progress](docs/refactoring/PROGRESS.md). These describe the target; check the current host, tests and workflow below.
+  [progress](docs/refactoring/PROGRESS.md). The **only** executable is [Adminbot.Host](src/Adminbot.Host/Adminbot.Host.csproj)
+  (assembly/CLI `Adminbot`). `Hosting/HostCommands` routes offline checks before host startup;
+  `Hosting/HostWriterLease` exclusively holds both database sidecars through shutdown. Never delete a live lock
+  or run the previous binary concurrently. Same schema/workflow proof and drained service are required for rollback.
+  `Adminbot.Web` exposes the existing routes through `Application/Payments/CallbackDispatch`; handlers under
+  `src/Adminbot.Host/Payments` verify evidence, serialize updates and call the original settlement coordinators.
 - Phase 0 at `03663bb`: [current entry points and callbacks](docs/refactoring/FEATURE-INVENTORY.md),
   [behavior and tests](docs/refactoring/BEHAVIOR.md), [measurements](docs/testing/baseline.md) and
   [open risks](docs/refactoring/RISKS.md). Use `scripts/phase0-coverage.py` on Coverlet JSON to separate
@@ -63,8 +68,8 @@
   cooldown/failure policies. `src/Adminbot.Infrastructure/Payments/` (`PaymentGatewayHttp` and the five gateway clients/
   wire contracts/signatures) sends non-redirecting, single-attempt POSTs on create/verify and bounded transient retries
   only on read-only inquiries (`Adminbot.Infrastructure` now references `Adminbot.Application` and `Adminbot.Domain`).
-  `Controllers/PaymentController.cs` is decoupled from `TenantBotService` via `ITenantGatewayOrderFulfiller`, validates
-  signed HooshPay/NOWPayments IPNs fail-closed before row mutation (HTTP 409 on mismatch), and coordinates callback row
+  The typed handlers behind `src/Adminbot.Web/PaymentController.cs` use `ITenantGatewayOrderFulfiller` and validate
+  signed HooshPay/NOWPayments IPNs fail-closed before row mutation (HTTP 409 on mismatch), and coordinate callback row
   writes with each settlement service's per-invoice gate (`EnterPaymentGateAsync`) to prevent concurrency races with
   provisional/partial settlement. `NowPaymentsSettlementService.ApplyPartialPaymentAsync` and tenant direct-order
   overloads enforce strict purpose separation. Legacy Zibal (`ZibalAPI`/`ZibalPaymentInfos`, still read by referrals
@@ -238,9 +243,8 @@
   Bounded nonwaiting queue, cancellable previews, owned temp assets, ten-minute drafts/results; restart drops
   jobs without replay. `PublicChannelPostTests.cs` covers real-SDK authorization/media/limits/races/failures;
   constructor-only callers use the real inactive manager from `PublicChannelPostTestSupport.cs`.
-  Production `Adminbot.csproj` excludes `src/**`, `tests/**`, `Adminbot.Tests/**`, `artifacts/**` and `published/**` from all item
-  kinds; local old publish trees otherwise leak nested Data/configuration into a new release. Publish only the
-  application to a fresh external output directory; root Data is also never copied. Never delete user-owned old artifacts.
+  The Host links only reviewed compatibility sources (including `Data/*.cs`), release notes and assets.
+  Keep published files out of the source tree. Never publish private runtime Data or remove user-owned old artifacts.
 
 - Tenant public-channel consent: `BotInstance`/runtime `TenantPublicChannelPostsEnabled` defaults true via
   `20261005120000_AddTenantPublicChannelPostsEnabled` (users.db only). Selected-store owner `channelposts`
@@ -454,7 +458,7 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
   changes, account deletion, XUI operation outcomes) = durable Telegram HTML, no DB backup. Ordinary
   `LogInformation` = plain memory-only best-effort logs. See `docs/backup-recovery.md`.
 
-- `Program.cs`: ASP.NET host, DI registration, EF migration startup, controller mapping, bot runtime registration, hosted services.
+- `src/Adminbot.Host/Program.cs` and `Hosting/Program.*.cs`: entry point, DI, storage, configuration and listeners.
 - `Services/BotRuntimeServices.cs`: bot registry, bot context accessor, bot client provider, and multi-bot receiver startup.
   Every receiver generation first proves that no webhook remains. Transient webhook GET/delete/verification failures
   leave the bot enabled and enter host-lifetime recovery with capped exponential backoff; runtime webhook conflicts use
@@ -462,7 +466,7 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
   while a genuine second-process `getUpdates` conflict is stopped for operator review rather than auto-restarted.
 - `Services/TelegramBotService.cs`: main dispatcher for owned bots and legacy/admin/customer flows.
 - `Services/TenantBotService.cs`: tenant owner panel and tenant customer storefront flows.
-- `Controllers/PaymentController.cs`: payment IPN endpoints and gateway callbacks.
+- `src/Adminbot.Web/PaymentController.cs`: IPN endpoints and callback transport; never writes a balance.
 - `Services/TelegramUpdateScheduler.cs` + `Services/TelegramUpdateInboxStore.cs` + `Services/TelegramUpdateExecutor.cs`:
   durable bounded Telegram update inbox in `users.db`. Receivers only persist updates; the scheduler claims and
   executes them with per-bot/per-user FIFO lanes, weighted round-robin, bounded concurrency, startup recovery, and
@@ -479,7 +483,7 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
   --migration-check` executable validates fresh databases and SQLite online-backup copies; this mode starts no host,
   HTTP listener, Telegram receiver, hosted worker, or remote logger. The same non-serving shape is used by
   `--recover-missed-tenant-card-receipts` (see the tenant receipt recovery notes below).
-- Product version is compiled from `Adminbot.csproj`; `scripts/product_release.py` checks the embedded
+- Product version is compiled from `src/Adminbot.Host/Adminbot.Host.csproj`; `scripts/product_release.py` checks the embedded
   `releases/versions`, changelog and owner approval. `ReleaseHistory` filters owned/tenant outcomes;
   `BotVersionFlow` offers private `/version` / `🆕 تغییرات ربات`. `ReleaseNoticeStore` conditionally claims
   `ReleaseNoticeReceipts` (bot/sender/sortable version); never replay uncertain sends or prune on /start.
@@ -499,13 +503,13 @@ Adminbot is a multi-brand Telegram sales bot for XUI/3x-ui VPN accounts. It supp
   asserting zero loss/failure for both writers and all 41 records; forced-cancellation tests retain short deadlines.
   `scripts/deploy-production.tests.sh` exercises failure blocking, archive safety, timeout and real state preservation.
   Requires operator bootstrap, Python3/GNU timeout/Git/flock and .NET runtime, not SDK. See `docs/deployment.md`.
-- Server publish: `dotnet publish Adminbot.csproj -c Release -f net10.0 -r linux-x64 --self-contained false`.
+- Server publish: `dotnet publish src/Adminbot.Host/Adminbot.Host.csproj -c Release -f net10.0 -r linux-x64 --self-contained false`.
   `Data/**` is excluded because databases, production configuration, certificates, and the runtime plan catalog are
   shared state rather than release artifacts.
 - `python3 scripts/verify-projects.py` checks evaluated project edges and source ownership; update its allowlist
   when introducing a layer. `scripts/verify-release.sh` discovers and checks a TRX per active suite. Currently
   `Adminbot.Tests` alone runs the architecture, application, contract and integration tests and never ships.
-- `Adminbot.csproj` explicitly pins `SQLitePCLRaw.bundle_e_sqlite3` to patched 2.1.12 so EF Core's native
+- `Directory.Packages.props` explicitly pins `SQLitePCLRaw.bundle_e_sqlite3` to patched 2.1.12 so EF Core's native
   SQLite library, provider, and core packages resolve as one compatible family instead of vulnerable 2.1.11.
 
 ## Data Stores
@@ -1633,7 +1637,7 @@ provider-oriented external I/O (60 s per-attempt timeout x retry budget) and an 
   `tutorial-title` / `tutorial-url` input steps answer with a "disabled" notice and write nothing.
   **`TenantTutorialsJson` is preserved, not dropped or cleared** — the column, its historical migration, and existing
   values stay intact so owner-configurable tutorials can be re-enabled later. The legacy owner manager methods are
-  retained but dormant/unreachable. `Adminbot.csproj` copies `Assets\tutorials\**\*` to build and publish output as
+  retained but dormant/unreachable. `Adminbot.Host.csproj` copies `Assets\tutorials\**\*` to build and publish output as
   ordinary files (via `None Update`, not `Include`, to avoid duplicate SDK items); they are not embedded. Deployment
   refuses to release when the staged publish artifact is missing any of the three tutorial directories or when one
   contains no supported image (`assert_tutorial_assets` in `scripts/deploy-production.sh`, asserted by
@@ -1897,7 +1901,7 @@ provider-oriented external I/O (60 s per-attempt timeout x retry budget) and an 
   positive decimal identifiers (via `BigInteger`, so `0`, `-1`, `+1`, `00123`, whitespace and non-digits all fail), and
   duplicate JSON members inside `items`. A malformed asset fails startup instead of degrading at runtime. The file is
   copied to build and publish output and resolved from `AppContext.BaseDirectory`, so it does not depend on the
-  process working directory. `Adminbot.csproj` copies `Assets\telegram-ui\**\*` the same way as the tutorial images.
+  process working directory. `Adminbot.Host.csproj` copies `Assets\telegram-ui\**\*` the same way as the tutorial images.
 - `Domain/TelegramUi/` holds the infrastructure. `TelegramUiButtonFactory` renders `"{fallback} {label}"` with no
   `IconCustomEmojiId` and no `Style` in classic mode, and the bare label with the curated identifier plus the semantic
   tone in premium mode; a missing identifier degrades to the fallback prefix while still applying the tone.

@@ -26,8 +26,8 @@ dotnet tool restore
 dotnet restore Adminbot.sln
 dotnet build Adminbot.sln -c Release --no-restore "/p:SourceRevisionId=$commit_sha"
 dotnet test Adminbot.Tests/Adminbot.Tests.csproj -c Release --no-build
-dotnet ef migrations has-pending-model-changes --no-build --project Adminbot.csproj --startup-project Adminbot.csproj --context UserDbContext --configuration Release
-dotnet ef migrations has-pending-model-changes --no-build --project src/Adminbot.Persistence/Adminbot.Persistence.csproj --startup-project Adminbot.csproj --context CredentialsDbContext --configuration Release
+dotnet ef migrations has-pending-model-changes --no-build --project src/Adminbot.Host/Adminbot.Host.csproj --startup-project src/Adminbot.Host/Adminbot.Host.csproj --context UserDbContext --configuration Release
+dotnet ef migrations has-pending-model-changes --no-build --project src/Adminbot.Persistence/Adminbot.Persistence.csproj --startup-project src/Adminbot.Host/Adminbot.Host.csproj --context CredentialsDbContext --configuration Release
 
 releases_root="$install_root/releases"
 staging_dir="$releases_root/$commit_sha.staging.$$"
@@ -37,7 +37,7 @@ if [[ -e "$release_dir" || -e "$staging_dir" ]]; then
   echo "Deployment refused: release or staging directory already exists." >&2
   exit 1
 fi
-dotnet publish Adminbot.csproj -c Release -f net10.0 -r linux-x64 --self-contained false \
+dotnet publish src/Adminbot.Host/Adminbot.Host.csproj -c Release -f net10.0 -r linux-x64 --self-contained false \
   -o "$staging_dir" "/p:SourceRevisionId=$commit_sha"
 "$staging_dir/Adminbot" --migration-check
 "$staging_dir/Adminbot" --migration-check \

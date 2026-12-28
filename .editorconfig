@@ -1,6 +1,16 @@
-{
-  "editor.defaultFormatter": "esbenp.prettier-vscode",
-  "[csharp]": {
-    "editor.defaultFormatter": "ms-dotnettools.csharp"
-  }
-}
+root = true
+
+[*]
+charset = utf-8
+insert_final_newline = true
+
+[*.cs]
+indent_style = space
+indent_size = 4
+
+[*.{csproj,props,targets,yml,yaml}]
+indent_style = space
+indent_size = 2
+
+[*.sh]
+end_of_line = lf

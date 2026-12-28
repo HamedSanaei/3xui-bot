@@ -20,7 +20,7 @@ def area(document):
         return "Logging"
     if "/Data/" in path:
         return "Persistence"
-    if name == "Program.cs":
+    if name == "Program.cs" or "/Adminbot.Host/Hosting/" in path:
         return "Host"
     if "/Utils/" in path:
         return "Utilities"

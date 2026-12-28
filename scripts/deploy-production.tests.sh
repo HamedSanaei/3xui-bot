@@ -33,9 +33,10 @@ if [[ "$1" == test && "$*" == *--list-tests* ]]; then step=discovery; fi
 printf '%s\n' "$step" >> "$TEST_ROOT/gate.log"
 [[ "${MOCK_FAIL:-}" != "$step" ]] || exit 23
 if [[ "$step" == sln ]]; then
-  printf '%s\n' Adminbot.csproj src/Adminbot.Domain/Adminbot.Domain.csproj src/Adminbot.Application/Adminbot.Application.csproj \
+  printf '%s\n' src/Adminbot.Host/Adminbot.Host.csproj src/Adminbot.Domain/Adminbot.Domain.csproj src/Adminbot.Application/Adminbot.Application.csproj \
     src/Adminbot.Telegram/Adminbot.Telegram.csproj src/Adminbot.Infrastructure/Adminbot.Infrastructure.csproj \
     src/Adminbot.Persistence/Adminbot.Persistence.csproj src/Adminbot.Workers/Adminbot.Workers.csproj \
+    src/Adminbot.Web/Adminbot.Web.csproj \
     Adminbot.Tests/Adminbot.Tests.csproj tests/Secondary/Secondary.csproj
 elif [[ "$step" == msbuild ]]; then
   kind=Library
@@ -44,23 +45,26 @@ elif [[ "$step" == msbuild ]]; then
   packages=''
   sources=''
   case "$2" in
-    Adminbot.csproj) kind=Exe ;;
+    src/Adminbot.Host/Adminbot.Host.csproj) kind=Exe ;;
     Adminbot.Tests/*|tests/*) test_project=true ;;
     src/Adminbot.Domain/*)
-      if [[ "${MOCK_FAIL:-}" == outward ]]; then references='{"FullPath":"Adminbot.csproj"}'; fi
+      if [[ "${MOCK_FAIL:-}" == outward ]]; then references='{"FullPath":"src/Adminbot.Host/Adminbot.Host.csproj"}'; fi
       if [[ "${MOCK_FAIL:-}" == domain-sdk ]]; then packages='{"Identity":"Telegram.Bot"}'; fi ;;
     src/Adminbot.Infrastructure/*)
-      if [[ "${MOCK_FAIL:-}" == infrastructure-host ]]; then references='{"FullPath":"Adminbot.csproj"}'; fi
+      if [[ "${MOCK_FAIL:-}" == infrastructure-host ]]; then references='{"FullPath":"src/Adminbot.Host/Adminbot.Host.csproj"}'; fi
       if [[ "${MOCK_FAIL:-}" == infrastructure-telegram ]]; then references='{"FullPath":"src/Adminbot.Telegram/Adminbot.Telegram.csproj"}'; fi
       if [[ "${MOCK_FAIL:-}" == infrastructure-sdk ]]; then packages='{"Identity":"Telegram.Bot"}'; fi ;;
     src/Adminbot.Persistence/*)
-      if [[ "${MOCK_FAIL:-}" == persistence-host ]]; then references='{"FullPath":"Adminbot.csproj"}'; fi
+      if [[ "${MOCK_FAIL:-}" == persistence-host ]]; then references='{"FullPath":"src/Adminbot.Host/Adminbot.Host.csproj"}'; fi
       if [[ "${MOCK_FAIL:-}" == persistence-sdk ]]; then packages='{"Identity":"Telegram.Bot"}'; fi ;;
+    src/Adminbot.Web/*)
+      if [[ "${MOCK_FAIL:-}" == web-storage ]]; then references='{"FullPath":"src/Adminbot.Persistence/Adminbot.Persistence.csproj"}'; fi
+      if [[ "${MOCK_FAIL:-}" == web-sdk ]]; then packages='{"Identity":"Telegram.Bot"}'; fi ;;
     src/Adminbot.Workers/*)
       if [[ "${MOCK_FAIL:-}" == worker-transport ]]; then references='{"FullPath":"src/Adminbot.Telegram/Adminbot.Telegram.csproj"}'; fi
       if [[ "${MOCK_FAIL:-}" == worker-sdk ]]; then packages='{"Identity":"Telegram.Bot"}'; fi ;;
     src/Adminbot.Telegram/*)
-      if [[ "${MOCK_FAIL:-}" == telegram-outward ]]; then references='{"FullPath":"Adminbot.csproj"}'; fi
+      if [[ "${MOCK_FAIL:-}" == telegram-outward ]]; then references='{"FullPath":"src/Adminbot.Host/Adminbot.Host.csproj"}'; fi
       if [[ "${MOCK_FAIL:-}" == telegram-domain ]]; then references='{"FullPath":"src/Adminbot.Domain/Adminbot.Domain.csproj"}'; fi
       if [[ "${MOCK_FAIL:-}" == telegram-ef ]]; then packages='{"Identity":"Microsoft.EntityFrameworkCore"}'; fi ;;
   esac
@@ -95,6 +99,7 @@ elif [[ "$step" == publish ]]; then
   [[ "${MOCK_FAIL:-}" != missinginfra ]] || rm "$output/Adminbot.Infrastructure.dll"
   [[ "${MOCK_FAIL:-}" != missingpersistence ]] || rm "$output/Adminbot.Persistence.dll"
   [[ "${MOCK_FAIL:-}" != missingworker ]] || rm "$output/Adminbot.Workers.dll"
+  [[ "${MOCK_FAIL:-}" != missingweb ]] || rm "$output/Adminbot.Web.dll"
   [[ "${MOCK_FAIL:-}" != extrahost ]] || touch "$output/Second.runtimeconfig.json"
   [[ "${MOCK_FAIL:-}" != testdep ]] || touch "$output/xunit.core.dll"
 fi
@@ -124,7 +129,7 @@ if [[ "$#" -gt 1 ]]; then
 fi
 SH
 chmod +x "$test_root/fixtures/publish/Adminbot"
-for file in Adminbot.dll Adminbot.deps.json Adminbot.runtimeconfig.json Adminbot.Domain.dll Adminbot.Application.dll Adminbot.Telegram.dll Adminbot.Infrastructure.dll Adminbot.Persistence.dll Adminbot.Workers.dll; do
+for file in Adminbot.dll Adminbot.deps.json Adminbot.runtimeconfig.json Adminbot.Domain.dll Adminbot.Application.dll Adminbot.Telegram.dll Adminbot.Infrastructure.dll Adminbot.Persistence.dll Adminbot.Workers.dll Adminbot.Web.dll; do
   printf 'runtime\n' > "$test_root/fixtures/publish/$file"
 done
 cat > "$test_root/fixtures/complete.trx" <<'XML'
@@ -136,7 +141,7 @@ XML
 
 # Deliberately call under an OR-list, reproducing the Bash errexit suppression behind failed run 37996826248.
 for step in tool restore build sln omitted msbuild outward domain-sdk telegram-outward telegram-domain telegram-ef duplicate discovery test second-suite incomplete emptytests \
-            infrastructure-host infrastructure-telegram infrastructure-sdk persistence-host persistence-sdk worker-transport worker-sdk user-ef credentials-ef publish missingexec missinglib missingtelegramlib missinginfra missingpersistence missingworker extrahost testdep fresh-migration identity; do
+            infrastructure-host infrastructure-telegram infrastructure-sdk persistence-host persistence-sdk worker-transport worker-sdk web-storage web-sdk user-ef credentials-ef publish missingexec missinglib missingtelegramlib missinginfra missingpersistence missingworker missingweb extrahost testdep fresh-migration identity; do
   : > "$test_root/gate.log"
   export MOCK_FAIL="$step"
   if ( verify_release "$sha" "$test_root/output-$step" "$test_root/source" ) > "$test_root/failure.log" 2>&1; then

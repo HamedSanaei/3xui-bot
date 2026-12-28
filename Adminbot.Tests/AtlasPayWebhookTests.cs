@@ -25,6 +25,9 @@ public sealed partial class ConcurrencyTests
         Assert.False(AtlasPayWebhookSignature.Verify(body, signature, ""));
     }
 
+    /// <summary>A valid signed AtlasPay hint persists and queues inquiry without granting payment from the body.</summary>
+    /// <returns>Completes after confirming the durable receipt exists but no balance has been credited.</returns>
+    /// <remarks>Uses an isolated users database and the real callback adapter, without external delivery.</remarks>
     [Fact]
     public async Task AtlasPay_webhook_accepts_valid_identity_but_never_trusts_payload_as_payment_proof()
     {
@@ -49,7 +52,7 @@ public sealed partial class ConcurrencyTests
             config, databases.Users, new AtlasPay(config, new HttpClient(new AtlasHttpHandler(
                 (_, _, _, _) => throw new InvalidOperationException("webhook action must not call provider inline")))),
             null!, NullLogger<AtlasPayReconciliationHostedService>.Instance);
-        var controller = new PaymentController(
+        var controller = PaymentControllerFixture.Create(
             databases.Users, config, null!, null!, null!, null!, null!, reconciler, null!,
             NullLogger<PaymentController>.Instance);
         const string body = "{\"event\":\"order.confirmed\",\"orderId\":77,\"merchantOrderRef\":\"AtlasPay-test\",\"totalAmountToman\":250123,\"status\":\"confirmed\",\"timestamp\":\"2026-09-23T12:00:00Z\"}";
@@ -109,7 +112,7 @@ public sealed partial class ConcurrencyTests
                 config, databases.Users, new AtlasPay(config, new HttpClient(handler)),
                 provider.GetRequiredService<IServiceScopeFactory>(),
                 NullLogger<AtlasPayReconciliationHostedService>.Instance);
-            var controller = new PaymentController(
+            var controller = PaymentControllerFixture.Create(
                 databases.Users, config, null!, null!, null!, null!, null!, reconciler, null!,
                 NullLogger<PaymentController>.Instance);
             const string body = "{\"event\":\"order.confirmed\",\"orderId\":77,\"merchantOrderRef\":\"AtlasPay-test\",\"totalAmountToman\":250123,\"status\":\"confirmed\",\"timestamp\":\"2026-09-23T12:00:00Z\"}";
@@ -160,7 +163,7 @@ public sealed partial class ConcurrencyTests
             config, databases.Users, new AtlasPay(config, new HttpClient(new AtlasHttpHandler(
                 (_, _, _, _) => throw new InvalidOperationException("webhook must not inquire inline")))),
             null!, NullLogger<AtlasPayReconciliationHostedService>.Instance);
-        var controller = new PaymentController(
+        var controller = PaymentControllerFixture.Create(
             databases.Users, config, null!, null!, null!, null!, null!, reconciler, null!,
             NullLogger<PaymentController>.Instance);
         const string body = "{ \"timestamp\":\"2026-09-29T12:11:15.000Z\", \"reason\":\"invalid receipt\", \"status\":\"rejected\", \"totalAmountToman\":250123, \"merchantOrderRef\":\"AtlasPay-test\", \"orderId\":77, \"event\":\"order.rejected\" }";
@@ -179,6 +182,9 @@ public sealed partial class ConcurrencyTests
         Assert.Null(saved.WebhookProcessedAtUtc);
     }
 
+    /// <summary>Rejects tampered signatures and order-identity conflicts before accepting a webhook.</summary>
+    /// <returns>Completes after confirming no unverified evidence can change the stored order.</returns>
+    /// <remarks>Uses an isolated users database and the real callback adapter, without external delivery.</remarks>
     [Fact]
     public async Task AtlasPay_webhook_rejects_invalid_signature_and_identity_mismatch()
     {
@@ -194,7 +200,7 @@ public sealed partial class ConcurrencyTests
                 (_, _, _, _) => throw new InvalidOperationException()))), null!,
             NullLogger<AtlasPayReconciliationHostedService>.Instance);
         var diagnostics = new DiagnosticLogger<PaymentController>();
-        var controller = new PaymentController(
+        var controller = PaymentControllerFixture.Create(
             databases.Users, config, null!, null!, null!, null!, null!, reconciler, null!,
             diagnostics);
 
@@ -376,7 +382,7 @@ public sealed partial class ConcurrencyTests
         var worker = new AtlasPayReconciliationHostedService(
             config, databases.Users, new AtlasPay(config, new HttpClient(handler)), null!,
             NullLogger<AtlasPayReconciliationHostedService>.Instance);
-        var controller = new PaymentController(
+        var controller = PaymentControllerFixture.Create(
             databases.Users, config, null!, null!, null!, null!, null!, worker, null!,
             NullLogger<PaymentController>.Instance);
         const string body = "{\"event\":\"order.confirmed\",\"orderId\":77,\"merchantOrderRef\":\"AtlasPay-test\",\"totalAmountToman\":250123,\"status\":\"confirmed\",\"timestamp\":\"2026-09-30T12:00:00Z\"}";
@@ -429,7 +435,7 @@ public sealed partial class ConcurrencyTests
         var worker = new AtlasPayReconciliationHostedService(
             config, databases.Users, new AtlasPay(config, new HttpClient(handler)), null!,
             NullLogger<AtlasPayReconciliationHostedService>.Instance);
-        var controller = new PaymentController(
+        var controller = PaymentControllerFixture.Create(
             databases.Users, config, null!, null!, null!, null!, null!, worker, null!,
             NullLogger<PaymentController>.Instance);
         const string body = "{\"event\":\"order.confirmed\",\"orderId\":77,\"merchantOrderRef\":\"AtlasPay-test\",\"totalAmountToman\":250123,\"status\":\"confirmed\",\"timestamp\":\"2026-09-30T12:00:00Z\"}";

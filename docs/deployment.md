@@ -4,6 +4,16 @@ The [current workflow](../.github/workflows/deploy-production.yml) is verificati
 open PRs and dispatches. Only an [owner-approved merge](architecture/release-lifecycle.md) to main can
 activate the exact tested artifact. This document describes the new path, not proof of server provisioning.
 
+The only build/startup project is `src/Adminbot.Host/Adminbot.Host.csproj`. Publish the existing
+`Adminbot` executable into a fresh release; do not move shared files to a source or build directory.
+Run `python3 -B scripts/host-handover.tests.py /path/to/publish/Adminbot [compatible-previous-executable]`
+on isolated release binaries. This tests the legacy and split layouts using public fixtures only, never
+starts receivers and must leave both input files unchanged. The verification workflow probes the candidate
+before exposing the approved archive digest. The running Host keeps exclusive `*.db.host.lock` sidecars
+beside each database until application shutdown. Never remove or replace those files while a host may run.
+The lease is local to a filesystem, not a distributed election; stop all older services first.
+
+
 ## Incident finding
 
 The outage could not be reproduced from either known clean commit. At the start of this repair,

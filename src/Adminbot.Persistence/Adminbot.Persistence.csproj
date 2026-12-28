@@ -2,7 +2,7 @@
   <ItemGroup>
     <ProjectReference Include="../Adminbot.Application/Adminbot.Application.csproj" />
     <ProjectReference Include="../Adminbot.Domain/Adminbot.Domain.csproj" />
-    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.8" />
-    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.12" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" />
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" />
   </ItemGroup>
 </Project>

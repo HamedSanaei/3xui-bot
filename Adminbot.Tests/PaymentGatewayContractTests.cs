@@ -8,7 +8,7 @@ using Adminbot.Infrastructure.Payments;
 using Adminbot.Utils;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -297,7 +297,103 @@ public sealed class PaymentGatewayContractTests
         Assert.Empty(await verify.WalletLedgerEntries.ToListAsync());
     }
 
+    /// <summary>Unmatched signed callbacks are 404, not instructions to settle the newest invoice or create a new payment.</summary>
+    /// <returns>Completion after both signed routes, conflicting order aliases and an unpaid inquiry leave no financial effect.</returns>
+    /// <remarks>Uses synthetic signed requests and the historical alias. No real merchant or Telegram traffic.</remarks>
+    [Fact]
+    public async Task Unmatched_and_unpaid_signals_preserve_contract_without_financial_work()
+    {
+        await using var env = await TestEnvironment.CreateAsync();
+        var controller = env.CreateController();
+        const string query = "unmatched";
+        const string body = """{"order_id":"unmatched","invoice":"no-invoice","invoice_id":"no-invoice","payment_id":"absent"}""";
+        AttachBody(controller, body, "X-HooshPay-Signature", SignSortedSha256(body, env.HooshIpnSecret));
+        Assert.IsType<NotFoundObjectResult>(await controller.ReceiveHooshPay(default));
+        AttachBody(controller, body, "x-nowpayments-sig", SignSortedSha512(body, env.NowIpnSecret));
+        Assert.IsType<NotFoundObjectResult>(await controller.Receive(default));
+        Assert.IsType<NotFoundObjectResult>(await controller.ReceiveTetraminator(query));
+        Assert.IsType<BadRequestObjectResult>(await controller.ReceiveTetraminator(query, default, "another"));
+
+        var payment = TetraminatorPaymentInfo.CreateWalletCharge(610, 100_000, "https://merchant.example/callback", 610);
+        payment.OrderId = "not-paid";
+        payment.PayId = "payment-at-provider";
+        await using (var seed = env.Users.CreateDbContext())
+        {
+            seed.TetraminatorPaymentInfos.Add(payment);
+            await seed.SaveChangesAsync();
+        }
+        Assert.IsType<AcceptedResult>(await controller.ReceiveTetraminator(null, default, payment.OrderId));
+        await using var db = env.Users.CreateDbContext();
+        Assert.Empty(await db.WalletLedgerEntries.ToListAsync());
+        Assert.Empty(await db.PaymentSettlementNotifications.ToListAsync());
+        Assert.False((await db.TetraminatorPaymentInfos.SingleAsync()).IsAddedToBalance);
+        await using var auth = env.CredentialsFactory.CreateDbContext();
+        Assert.Empty(await auth.WalletOperations.ToListAsync());
+    }
+
+    /// <summary>An ambiguous create is reconciled by the original payment hash, even when both public triggers arrive together.</summary>
+    /// <returns>Completes after one inquiry, one wallet receipt, one ledger projection and one delivery intent.</returns>
+    /// <remarks>Neither trigger provides an amount or authorizes creation. The fake HTTP client permits only the check-invoice route.</remarks>
+    [Fact]
+    public async Task UniquePay_return_and_provider_callback_share_one_authoritative_inquiry_after_create_timeout()
+    {
+        await using var env = await TestEnvironment.CreateAsync();
+        await env.Credentials.AddEmptyUser(602);
+        var payment = UniquePayPaymentInfo.CreateWalletCharge(602, 602, 100_000, 12m);
+        payment.HashId = "synthetic-hash";
+        payment.BotId = "main";
+        payment.CreationState = UniquePayCreationStates.Ambiguous;
+        await using (var db = env.Users.CreateDbContext())
+        {
+            db.UniquePayPaymentInfos.Add(payment);
+            await db.SaveChangesAsync();
+        }
+
+        var config = new ConfigurationBuilder().AddConfiguration(env.Config).AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["UniquePayBusinessToken"] = "synthetic-only", ["UniquePayBaseUrl"] = "https://unique.example",
+            ["UniquePayInquiryRetryCount"] = "0"
+        }).Build();
+        int count = 0;
+        using var http = new HttpClient(new DelegateHandler(async (request, token) =>
+        {
+            Assert.EndsWith("/api/check-invoice", request.RequestUri!.AbsolutePath);
+            Assert.Contains(payment.HashId, await request.Content!.ReadAsStringAsync(token));
+            Interlocked.Increment(ref count);
+            return JsonOk(new
+            {
+                status = true, code = 200, hashId = payment.HashId, refId = "receipt",
+                invoice = new { id = "receipt", amount = 100_000, fee = 12_000, payableAmount = 112_500,
+                    uniqueAmount = 500, currency = "IRT", feePayer = "user", isPaid = true }
+            });
+        }));
+        await using var provider = new ServiceCollection().AddSingleton(env.UniqueSettlement).BuildServiceProvider();
+        using var inquiry = new UniquePayReconciliationHostedService(config, env.Users, new UniquePay(config, http),
+            provider.GetRequiredService<IServiceScopeFactory>(), NullLogger<UniquePayReconciliationHostedService>.Instance);
+        var browser = env.CreateController(inquiry);
+        var webhook = env.CreateController(inquiry);
+        Assert.IsType<NotFoundObjectResult>(await browser.ReceiveUniquePayReturn("unknown", default));
+        Assert.Equal(0, count);
+        var results = await Task.WhenAll(
+            Task.Run(() => browser.ReceiveUniquePayReturn(payment.HashId, default)),
+            Task.Run(() => webhook.ReceiveUniquePayCallback(payment.HashId, default)));
+        Assert.All(results, result => Assert.IsType<OkObjectResult>(result));
+        Assert.Equal(1, count);
+        Assert.Equal(100_000, await env.Credentials.GetAccountBalance(602));
+        await using var users = env.Users.CreateDbContext();
+        var stored = await users.UniquePayPaymentInfos.SingleAsync();
+        Assert.True(stored.IsAddedToBalance);
+        Assert.Equal("receipt", stored.RefId);
+        Assert.Equal(UniquePayCreationStates.Created, stored.CreationState);
+        Assert.Single(await users.WalletLedgerEntries.ToListAsync());
+        Assert.Single(await users.PaymentSettlementNotifications.ToListAsync());
+        await using var auth = env.CredentialsFactory.CreateDbContext();
+        Assert.Single(await auth.WalletOperations.ToListAsync());
+    }
+
     /// <summary>Races webhook, inquiry, and admin settlement concurrently across all five gateways and asserts exactly one credit per invoice.</summary>
+    /// <returns>Completes after the isolated stores show five distinct receipts, ledger entries and intents.</returns>
+    /// <remarks>Different triggers for one payment must converge on the same receipt before delivery is scheduled.</remarks>
     [Fact]
     public async Task Concurrent_webhook_inquiry_and_admin_verification_produce_one_financial_outcome_per_gateway()
     {
@@ -1123,18 +1219,22 @@ public sealed class PaymentGatewayContractTests
         }
 
         /// <summary>Creates a fresh <see cref="PaymentController"/> wired to this environment's isolated services and recording tenant fulfiller.</summary>
+        /// <param name="unique">Optional authoritative UniquePay coordinator for synthetic browser or server callbacks.</param>
         /// <returns>A controller ready for HTTP action invocation.</returns>
-        public PaymentController CreateController() => new(
+        /// <remarks>Uses one isolated SQLite pair, with no host or polling receivers.</remarks>
+        public PaymentController CreateController(UniquePayReconciliationHostedService? unique = null) => PaymentControllerFixture.Create(
             Users, Config, NowSettlement, HooshSettlement, TetraClient, TetraSettlement,
-            null!, null!, Fulfiller, NullLogger<PaymentController>.Instance);
+            unique!, null!, Fulfiller, NullLogger<PaymentController>.Instance);
 
-        /// <summary>Disposes HTTP handles, clears SQLite pools, and removes the temporary database directory.</summary>
+        /// <summary>Releases only this fixture's handles and removes its isolated database directory.</summary>
+        /// <returns>Completed after this fixture's pool keys have been cleared.</returns>
+        /// <remarks>Other tests may still be processing receipts; never clear unrelated pool keys.</remarks>
         public ValueTask DisposeAsync()
         {
             _tetraHttp.Dispose();
             _telegramHttp.Dispose();
-            SqliteConnection.ClearAllPools();
-            try { Directory.Delete(_dir, recursive: true); } catch { }
+            SqliteTestPools.ClearForDirectory(_dir);
+            Directory.Delete(_dir, recursive: true);
             return ValueTask.CompletedTask;
         }
     }

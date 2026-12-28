@@ -9,10 +9,10 @@ not an instruction to change production configuration, migrate data or start a s
 
 | Concern | Trace in the current application | Extraction boundary |
 |---|---|---|
-| Composition and startup | [Program](../../Program.cs) registers HTTP, databases, bots and hosted workers | Host composes; business decisions leave startup and transport code |
+| Composition and startup | [Program](../../src/Adminbot.Host/Program.cs) registers HTTP, databases, bots and hosted workers | Host composes; business decisions leave startup and transport code |
 | Telegram | [Bot runtime](../../Services/BotRuntimeServices.cs) → durable inbox → [scheduler](../../Services/TelegramUpdateScheduler.cs) → [executor](../../Services/TelegramUpdateExecutor.cs) | Keep bot identity, admission, FIFO and the authorized emergency path intact |
 | Storefront | [Owned](../../Services/TelegramBotService.cs), [tenant](../../Services/TenantBotService.cs) and [XUI flows](../../Services/XuiV3BotFlowService.cs) mix presentation with orchestration | Share use cases, not one giant handler with bot-type branches |
-| Money | [Payment controller](../../Controllers/PaymentController.cs) calls settlements and tenant fulfillment; [renewal recovery](../../Services/XuiV3RenewalAppliedSettlementRouter.cs) resolves bot flows | Web, Telegram and recovery submit evidence to the same application workflow |
+| Money | [Web](../../src/Adminbot.Web/PaymentController.cs) binds gateway evidence; [handlers](../../src/Adminbot.Host/Payments) and [renewal recovery](../../Services/XuiV3RenewalAppliedSettlementRouter.cs) hand off to effect owners | Web, Telegram and recovery submit evidence to the same application workflow |
 | Storage | [UserDbContext](../../Data/UserDbContext.cs), [CredentialsDbContext](../../src/Adminbot.Persistence/Wallets/CredentialsDbContext.cs) and a separate Telegram log outbox | Preserve transaction and recovery boundaries while moving adapters |
 
 ## Target design

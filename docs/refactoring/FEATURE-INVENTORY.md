@@ -93,7 +93,7 @@ Recheck that set before moving startup. Running an old and new writer at the sam
 
 ## Runtime dependencies to preserve
 
-Source: [project](../../Adminbot.csproj) and the `Program.cs` composition root, not the future technology stack.
+Historical source: `Adminbot.csproj` and `Program.cs` at the baseline commit. For current startup see [Host](../../src/Adminbot.Host/Program.cs).
 
 | Dependency at this revision | Why it crosses an extraction boundary |
 |---|---|

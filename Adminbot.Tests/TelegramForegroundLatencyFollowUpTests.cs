@@ -721,7 +721,7 @@ public sealed partial class ConcurrencyTests
     private static string ReadRepositoryFile(string relativePath)
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
-        while (directory != null && !System.IO.File.Exists(Path.Combine(directory.FullName, "Adminbot.csproj")))
+        while (directory != null && !System.IO.File.Exists(Path.Combine(directory.FullName, "Adminbot.sln")))
             directory = directory.Parent;
 
         Assert.NotNull(directory);

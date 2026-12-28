@@ -160,7 +160,7 @@ payment/order failures and events with attached exceptions remain visible. Local
 These modes return before configuration loading, migration, HTTP hosting, receivers or hosted workers:
 
 ```bash
-dotnet run --project Adminbot.csproj -c Release -- telemetry-report --hours 24 --bot GozargahNetwork_Bot --directory /absolute/persistent/Data/Telemetry
+dotnet run --project src/Adminbot.Host/Adminbot.Host.csproj -c Release -- telemetry-report --hours 24 --bot GozargahNetwork_Bot --directory /absolute/persistent/Data/Telemetry
 ./Adminbot telemetry-report --hours 24 --directory /root/vpnetiran/bin/Release/net10.0/linux-x64/publish/Data/Telemetry
 ```
 
@@ -189,7 +189,7 @@ Compare the degraded window with the next application's received timestamp. It m
 Initial target: **less than 1 ms additional producer P95 per update** in a controlled local Release benchmark. Run:
 
 ```bash
-dotnet run --project Adminbot.csproj -c Release -- telemetry-benchmark --iterations 10000
+dotnet run --project src/Adminbot.Host/Adminbot.Host.csproj -c Release -- telemetry-benchmark --iterations 10000
 ./Adminbot telemetry-benchmark --iterations 10000
 ```
 

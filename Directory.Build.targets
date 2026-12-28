@@ -1,0 +1,12 @@
+<Project>
+  <!-- Validate at build time as well as in the repository-wide Release graph check. -->
+  <Target Name="GuardProductionEntryPoint" BeforeTargets="CoreCompile"
+          Condition="'$(DesignTimeBuild)' != 'true'">
+    <Error Condition="'$(IsTestProject)' == 'true' and '$(IsPublishable)' == 'true'"
+           Text="Test assemblies cannot be published." />
+    <Error Condition="'$(IsTestProject)' != 'true' and '$(OutputType)' == 'Exe' and '$(MSBuildProjectName)' != 'Adminbot.Host'"
+           Text="Only Adminbot.Host owns a production entry point." />
+    <Error Condition="'$(MSBuildProjectName)' == 'Adminbot.Host' and ('$(AssemblyName)' != 'Adminbot' or '$(OutputType)' != 'Exe')"
+           Text="The host must preserve the Adminbot service entry point." />
+  </Target>
+</Project>

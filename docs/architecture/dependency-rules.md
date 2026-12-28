@@ -35,14 +35,15 @@ a bot. Application invokes a message port implemented by Telegram. The reference
 Use project-reference checks plus namespace/type tests for module internals. Probe a deliberately
 forbidden dependency to verify each rule catches violations. Production must never reference tests;
 TestSupport never references a test runner project. Check packaged output independently of compilation.
-Treat the root host as a temporary outer adapter; **no new library may reference the root host**.
+The composition root is `src/Adminbot.Host`; **no production library may reference it**.
 Record existing exceptions with their source, owner, removal phase and regression test.
 Fail on new exceptions; retire the allowance when the original violation is removed.
 
 ## Implemented checks
 
 [verify-projects.py](../../scripts/verify-projects.py) evaluates Release MSBuild items for the solution.
-It permits the transitional root → Application/Domain/Telegram/Infrastructure/Persistence/Workers,
+It permits Host → Application/Domain/Telegram/Infrastructure/Persistence/Workers/Web,
+Web → Application (ASP.NET Core shared framework only),
 Workers → Application (no transport or database packages), Telegram → Application (with only pinned
 `Telegram.Bot`), Infrastructure → Application/Domain (pinned `Newtonsoft.Json` 13.0.4),
 Persistence → Application/Domain (pinned EF/SQLite dependencies), and Application → Domain.
@@ -51,5 +52,5 @@ nested SDK items in the host, extra production executables and omitted tracked p
 the non-publishable test suite paths only after validating the full graph.
 [ArchitectureTests](../../Adminbot.Tests/ArchitectureTests.cs) additionally inspect compiled core, Telegram,
 Workers, Infrastructure and Persistence assemblies for forbidden references, verify panel, gateway, receipt and journal ownership,
-and verify `PaymentController` has no direct dependency on `TenantBotService`.
+and verify that `PaymentController` accepts only application inputs while coordinating adapters use the tenant fulfillment port.
 This is not yet a module-wide legacy namespace audit.

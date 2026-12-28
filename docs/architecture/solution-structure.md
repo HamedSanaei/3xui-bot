@@ -4,16 +4,19 @@
 
 ## Today
 
-[Adminbot.sln](../../Adminbot.sln) contains the root [web application](../../Adminbot.csproj),
+[Adminbot.sln](../../Adminbot.sln) contains one [Host](../../src/Adminbot.Host/Adminbot.Host.csproj),
+[Web](../../src/Adminbot.Web/Adminbot.Web.csproj),
 [Domain](../../src/Adminbot.Domain/Adminbot.Domain.csproj), [Application](../../src/Adminbot.Application/Adminbot.Application.csproj),
 [Telegram](../../src/Adminbot.Telegram/Adminbot.Telegram.csproj),
 [Infrastructure](../../src/Adminbot.Infrastructure/Adminbot.Infrastructure.csproj),
 [Persistence](../../src/Adminbot.Persistence/Adminbot.Persistence.csproj),
 [Workers](../../src/Adminbot.Workers/Adminbot.Workers.csproj)
 and the non-publishable [xUnit suite](../../Adminbot.Tests/Adminbot.Tests.csproj). The suite explicitly
-compiles only top-level `*.cs` files. [Shared library defaults](../../src/Directory.Build.props) enable
-nullable analysis without changing the transitional executable. The root `Domain/` still contains
-adapters; namespace alone is not evidence that a type is in the new Domain assembly.
+compiles only top-level `*.cs` files. [Build defaults](../../Directory.Build.props) and
+[central package versions](../../Directory.Packages.props) keep one tested graph. New libraries use nullable analysis.
+The only entry point is [Program](../../src/Adminbot.Host/Program.cs). Compatibility adapters under the root
+`Services/`, `Domain/`, `Utils/`, EF workflow context and historical migrations compile in Host, not the core.
+Namespaces alone are not evidence of assembly ownership. The root no longer contains an executable project.
 
 The first read-only slice is [GetClientDownloadMenu](../../src/Adminbot.Application/ClientDownloads/GetClientDownloadMenu.cs).
 Domain defines supported targets and commercial service categories. Application selects ordered options from the
@@ -79,9 +82,11 @@ Phase 10 moves pure payment rules and all five live payment gateway HTTP/wire ad
 - [Infrastructure payment adapters](../../src/Adminbot.Infrastructure/Payments) own the shared non-redirecting
   `PaymentGatewayHttp` engine plus the five gateway clients, wire DTOs and HMAC signature helpers. `POST` invoice
   creation and verification never retry on ambiguous failure; only read-only inquiries retry bounded transient faults.
-- [PaymentController](../../Controllers/PaymentController.cs) is decoupled from `TenantBotService` via the narrow
-  [ITenantGatewayOrderFulfiller](../../Services/ITenantGatewayOrderFulfiller.cs) seam, verifies signed HooshPay and
-  NOWPayments IPNs fail-closed before saving, and coordinates callback row writes with per-invoice settlement gates.
+- [PaymentController](../../src/Adminbot.Web/PaymentController.cs) binds HTTP to
+  [typed application signals](../../src/Adminbot.Application/Payments/CallbackDispatch.cs). Separate
+  [provider coordinators](../../src/Adminbot.Host/Payments) verify signatures, reload invoice evidence under
+  the matching gate, and call the original wallet owner or [tenant port](../../Services/ITenantGatewayOrderFulfiller.cs).
+  No request payload, forwarding headers or recent payment details are printed on invalid IPN or lookup miss.
 - The legacy Zibal handlers and live `SwapinoPaymentInfos` table retain their original names and history.
 
 Phase 11 splits the global journal from dependent financial effects:
@@ -128,7 +133,7 @@ settings, including manual service/plan keys. [DiscountTerms](../../src/Adminbot
 is numerical only. The existing discount service still checks the authenticated quote, locks the
 code and reserves it in the same transaction as the order. No second writer or pricing of paid orders.
 
-## Destination, not a list of files to scaffold immediately
+## Production layout and planned test categories (currently one test assembly)
 
 ```text
 Adminbot.sln
@@ -160,16 +165,15 @@ renders the result. A worker can request reconciliation without referencing a pr
 
 ## Transition constraints
 
-1. Before adding nested projects, exclude `src/**` and `tests/**` from all root SDK compile,
-   resource and content globs, including nested build output. Keep existing tests discovered;
-   update [release verification](../../scripts/verify-release.sh) to prove discovery and results
-   for every active suite in the same change. Never compile a source file in two projects.
-2. Keep the root project as the executable and compatibility adapter until phase 15. Move composition
-   into the final Host only with the solution, startup project, migration commands, test hosts,
-   packaging, service entry point and rollback checks updated together. Never start both hosts.
-3. Introduce `global.json`, `Directory.Build.props`, `Directory.Build.targets`,
-   `Directory.Packages.props` and compiler/editor rules incrementally. Preserve resolved versions;
-   do not bundle dependency upgrades with an extraction. New projects enable nullable analysis.
+1. [Project verification](../../scripts/verify-projects.py) checks evaluated Release items and references.
+   Never compile the same source in two projects or include nested build output. Verify discovery and results
+   in [release verification](../../scripts/verify-release.sh) for each active suite.
+2. Use `src/Adminbot.Host/Adminbot.Host.csproj` for local startup, EF startup and explicit Linux publish;
+   the deployed executable is still `Adminbot`. Offline commands select their mode before normal startup.
+   An exclusive writer lease on both configured database sidecars supplements stop-and-join. Old versions
+   without this guard must be stopped before activation. Keep both sidecars, even after stopping.
+3. `global.json`, common MSBuild settings and central package pins govern the build. Preserve resolved versions;
+   do not bundle dependency upgrades with an extraction. New libraries enable nullable analysis.
 4. Keep `Assets/` and Persian resources intact. `Data/` is persistent environment state,
    never release content. The seven-file configuration layout is [phase 3](../refactoring/ROADMAP.md),
    not a prerequisite for loading the two files currently used. No test project or test support

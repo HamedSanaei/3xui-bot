@@ -1,3 +1,4 @@
+using Adminbot.Application.Payments;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using Adminbot.Application.ClientDownloads;
@@ -74,7 +75,7 @@ public sealed class ArchitectureTests
     }
 
     /// <summary>Verifies that <see cref="PaymentController"/> is decoupled from <see cref="TenantBotService"/>.</summary>
-    /// <remarks>Guards risk B05: webhook controllers must depend on <see cref="ITenantGatewayOrderFulfiller"/> rather than Telegram handlers.</remarks>
+    /// <remarks>Guard B05: only typed application ports cross HTTP. Financial adapters receive a narrow tenant fulfiller.</remarks>
     [Fact]
     public void Payment_controller_has_no_direct_dependency_on_tenant_bot_service()
     {
@@ -83,8 +84,14 @@ public sealed class ArchitectureTests
             parameter => parameter.ParameterType == typeof(TenantBotService));
         Assert.DoesNotContain(controllerType.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public),
             field => field.FieldType == typeof(TenantBotService));
-        Assert.Contains(controllerType.GetConstructors().SelectMany(c => c.GetParameters()),
-            parameter => parameter.ParameterType == typeof(ITenantGatewayOrderFulfiller));
+        Assert.All(controllerType.GetConstructors().SelectMany(c => c.GetParameters()), parameter =>
+            Assert.Equal(typeof(IPaymentCallback<>), parameter.ParameterType.GetGenericTypeDefinition()));
+        foreach (var adapter in new[] { typeof(TetraminatorCallback), typeof(NowPaymentsCallback), typeof(HooshPayCallback) })
+        {
+            var dependencies = adapter.GetConstructors().SelectMany(c => c.GetParameters()).Select(p => p.ParameterType).ToArray();
+            Assert.Contains(typeof(ITenantGatewayOrderFulfiller), dependencies);
+            Assert.DoesNotContain(typeof(TenantBotService), dependencies);
+        }
     }
 
     /// <summary>Proves distinct core libraries are loaded and neither consumes transport, persistence or host types.</summary>

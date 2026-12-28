@@ -1,0 +1,66 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Adminbot</AssemblyName>
+    <RootNamespace>Adminbot</RootNamespace>
+    <IsPublishable>true</IsPublishable>
+    <!-- The compatibility adapters retain their existing annotations. New host types opt into nullable analysis. -->
+    <Nullable>disable</Nullable>
+    <RunWorkingDirectory>$(MSBuildThisFileDirectory)../..</RunWorkingDirectory>
+    <Version>1.2.0</Version>
+    <ProductBuild Condition="'$(GITHUB_RUN_NUMBER)' != ''">$(GITHUB_RUN_NUMBER).$(GITHUB_RUN_ATTEMPT)</ProductBuild>
+    <ProductBuild Condition="'$(ProductBuild)' == ''">$([System.DateTime]::UtcNow.ToString('yyyyMMddHHmmss'))</ProductBuild>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Adminbot.Domain/Adminbot.Domain.csproj" />
+    <ProjectReference Include="../Adminbot.Application/Adminbot.Application.csproj" />
+    <ProjectReference Include="../Adminbot.Infrastructure/Adminbot.Infrastructure.csproj" />
+    <ProjectReference Include="../Adminbot.Persistence/Adminbot.Persistence.csproj" />
+    <ProjectReference Include="../Adminbot.Telegram/Adminbot.Telegram.csproj" />
+    <ProjectReference Include="../Adminbot.Workers/Adminbot.Workers.csproj" />
+    <ProjectReference Include="../Adminbot.Web/Adminbot.Web.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <AssemblyMetadata Include="BuildConfiguration" Value="$(Configuration)" />
+    <AssemblyMetadata Include="ProductBuild" Value="$(ProductBuild)" />
+    <EmbeddedResource Include="../../releases/versions/*.json" LogicalName="ProductReleases.%(Filename).json" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.EntityFrameworkCore" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Design">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" />
+    <!-- Keep EF Core's SQLitePCLRaw component family on the patched 2.1 line. -->
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" />
+    <PackageReference Include="Newtonsoft.Json" />
+    <PackageReference Include="QRCoder" />
+    <PackageReference Include="SkiaSharp" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" />
+    <PackageReference Include="Telegram.Bot" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Explicit compatibility roots, never a parent-directory glob. These files are compiled once, by
+         the host. No JSON, certificates, database, test fixtures or build output are imported from Data. -->
+    <Compile Include="../../Data/*.cs" Link="Storage/%(Filename)%(Extension)" />
+    <Compile Include="../../Migrations/**/*.cs" Link="Migrations/%(RecursiveDir)%(Filename)%(Extension)" />
+    <Compile Include="../../Services/**/*.cs" Link="Adapters/Services/%(RecursiveDir)%(Filename)%(Extension)" />
+    <Compile Include="../../Domain/**/*.cs" Link="Adapters/Domain/%(RecursiveDir)%(Filename)%(Extension)" />
+    <Compile Include="../../Utils/**/*.cs" Link="Adapters/Utils/%(RecursiveDir)%(Filename)%(Extension)" />
+    <EmbeddedResource Include="../../Assets/Fonts/NotoSans-Regular.ttf"
+                      LogicalName="Adminbot.Assets.Fonts.NotoSans-Regular.ttf" />
+    <Content Include="../../Assets/Fonts/OFL.txt" Link="Assets/Fonts/OFL.txt"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="../../Assets/tutorials/**/*" Link="Assets/tutorials/%(RecursiveDir)%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="../../Assets/telegram-ui/**/*" Link="Assets/telegram-ui/%(RecursiveDir)%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

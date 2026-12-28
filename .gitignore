@@ -138,6 +138,7 @@ users.db
 bin
 
 Data/servers.json
+*.db.host.lock
 Data/configuration.json
 Data/Configuration/
 Data/.configuration-*/

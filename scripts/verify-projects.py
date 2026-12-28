@@ -5,7 +5,8 @@ import subprocess
 import sys
 
 
-HOST = Path("Adminbot.csproj")
+HOST = Path("src/Adminbot.Host/Adminbot.Host.csproj")
+WEB = Path("src/Adminbot.Web/Adminbot.Web.csproj")
 DOMAIN = Path("src/Adminbot.Domain/Adminbot.Domain.csproj")
 APPLICATION = Path("src/Adminbot.Application/Adminbot.Application.csproj")
 TELEGRAM = Path("src/Adminbot.Telegram/Adminbot.Telegram.csproj")
@@ -14,7 +15,8 @@ PERSISTENCE = Path("src/Adminbot.Persistence/Adminbot.Persistence.csproj")
 WORKERS = Path("src/Adminbot.Workers/Adminbot.Workers.csproj")
 LEGACY_TESTS = Path("Adminbot.Tests/Adminbot.Tests.csproj")
 ALLOWED = {
-    HOST: {APPLICATION, DOMAIN, TELEGRAM, INFRASTRUCTURE, PERSISTENCE, WORKERS},
+    HOST: {APPLICATION, DOMAIN, TELEGRAM, INFRASTRUCTURE, PERSISTENCE, WORKERS, WEB},
+    WEB: {APPLICATION},
     WORKERS: {APPLICATION},
     PERSISTENCE: {APPLICATION, DOMAIN},
     INFRASTRUCTURE: {APPLICATION, DOMAIN},
@@ -47,8 +49,15 @@ def verify():
             raise ValueError("invalid solution path")
         model = json.loads(dotnet("msbuild", str(project), "-nologo", "-p:Configuration=Release",
                                   "-getProperty:IsTestProject,IsPublishable,OutputType",
-                                  "-getItem:ProjectReference,PackageReference,FrameworkReference,Compile,Content,None,EmbeddedResource"))
+                                  "-getItem:ProjectReference,PackageReference,PackageVersion,FrameworkReference,Compile,Content,None,EmbeddedResource"))
         props, items = model["Properties"], model["Items"]
+        # The SDK's evaluated PackageReference lacks Version under Central Package Management.
+        versions = {pkg["Identity"]: pkg["Version"] for pkg in items.get("PackageVersion", [])}
+        for package in items["PackageReference"]:
+            if package.get("VersionOverride"):
+                raise ValueError(f"unreviewed package override: {project}")
+            if not package.get("Version"):
+                package["Version"] = versions.get(package["Identity"])
         if props["IsTestProject"].lower() == "true":
             if project in ALLOWED or props["IsPublishable"].lower() != "false":
                 raise ValueError(f"unexpected or publishable test project: {project}")
@@ -63,8 +72,12 @@ def verify():
             if project in (APPLICATION, WORKERS) and (items["PackageReference"] or any(
                     ref["Identity"] != "Microsoft.NETCore.App" for ref in items["FrameworkReference"])):
                 raise ValueError(f"{project.stem} must not reference external SDK packages")
+            if project == WEB and (items["PackageReference"] or any(
+                    ref["Identity"] not in {"Microsoft.NETCore.App", "Microsoft.AspNetCore.App"}
+                    for ref in items["FrameworkReference"])):
+                raise ValueError("Web accepts only the ASP.NET Core shared framework")
             if project == TELEGRAM and (any(
-                    pkg["Identity"] not in TELEGRAM_ALLOWED_PACKAGES for pkg in items["PackageReference"]) or any(
+                    pkg["Identity"] not in TELEGRAM_ALLOWED_PACKAGES or pkg["Version"] != "22.10.3.2" for pkg in items["PackageReference"]) or any(
                     ref["Identity"] != "Microsoft.NETCore.App" for ref in items["FrameworkReference"])):
                 raise ValueError("Telegram layer may reference only the pinned Telegram.Bot package")
             if project == INFRASTRUCTURE and (any(
@@ -87,9 +100,16 @@ def verify():
         for kind in ("Compile", "Content", "None", "EmbeddedResource"):
             for item in items[kind]:
                 path = Path(item["FullPath"]).resolve()
-                if project == HOST and path.is_relative_to(root) and path.relative_to(root).parts[0] in (
-                        "src", "tests", "Adminbot.Tests"):
-                    raise ValueError(f"nested {kind} item in root host: {path.name}")
+                if project == HOST and not path.is_relative_to(root / HOST.parent):
+                    rel = path.relative_to(root)
+                    # Allow only explicit compatibility code, packaged assets and reviewed release history.
+                    compatible = (kind == "Compile" and rel.suffix == ".cs" and
+                                  rel.parts[0] in {"Data", "Migrations", "Services", "Domain", "Utils"})
+                    packaged = ((kind in ("Content", "EmbeddedResource") and rel.parts[0] == "Assets") or
+                                (kind == "EmbeddedResource" and rel.parent == Path("releases/versions")
+                                 and rel.suffix == ".json"))
+                    if not compatible and not packaged:
+                        raise ValueError(f"unexpected {kind} in host: {path.name}")
                 if kind == "Compile":
                     if path in owners:
                         raise ValueError(f"duplicate source {path.name}: {owners[path]} and {project}")

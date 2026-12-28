@@ -37,7 +37,7 @@ in [AGENTS.md](AGENTS.md) even for non-trivial private helpers and regression te
 
 ## Verify this checkout
 
-These are the current local commands, not commands for the future Host layout. Use an isolated
+Use the SDK selected by `global.json` from the repository root, in an isolated
 checkout with no production credentials. The Release build supplies the executable for tests.
 
 ```sh
@@ -46,8 +46,8 @@ dotnet restore Adminbot.sln
 dotnet build Adminbot.sln --configuration Release --no-restore
 python3 scripts/verify-projects.py
 dotnet test Adminbot.Tests/Adminbot.Tests.csproj --configuration Release --no-build
-dotnet ef migrations has-pending-model-changes --no-build --project Adminbot.csproj --startup-project Adminbot.csproj --context UserDbContext --configuration Release
-dotnet ef migrations has-pending-model-changes --no-build --project src/Adminbot.Persistence/Adminbot.Persistence.csproj --startup-project Adminbot.csproj --context CredentialsDbContext --configuration Release
+dotnet ef migrations has-pending-model-changes --no-build --project src/Adminbot.Host/Adminbot.Host.csproj --startup-project src/Adminbot.Host/Adminbot.Host.csproj --context UserDbContext --configuration Release
+dotnet ef migrations has-pending-model-changes --no-build --project src/Adminbot.Persistence/Adminbot.Persistence.csproj --startup-project src/Adminbot.Host/Adminbot.Host.csproj --context CredentialsDbContext --configuration Release
 dotnet publish -c Release -f net10.0 -r linux-x64 --self-contained false
 git diff --check
 git diff --word-diff

@@ -193,7 +193,7 @@ dotnet test Adminbot.Tests/Adminbot.Tests.csproj -c Release --no-build \
   --filter "FullyQualifiedName~PremiumUi|FullyQualifiedName~EmojiCatalog"
 dotnet ef migrations has-pending-model-changes --context UserDbContext
 dotnet ef migrations has-pending-model-changes --context CredentialsDbContext
-dotnet publish Adminbot.csproj -c Release -f net10.0 -r linux-x64 --self-contained false
+dotnet publish src/Adminbot.Host/Adminbot.Host.csproj -c Release -f net10.0 -r linux-x64 --self-contained false
 ```
 
 After publishing, confirm `Assets/telegram-ui/emoji-map.json` exists in the publish directory.

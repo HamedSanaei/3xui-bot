@@ -2,6 +2,6 @@
   <ItemGroup>
     <ProjectReference Include="..\Adminbot.Domain\Adminbot.Domain.csproj" />
     <ProjectReference Include="..\Adminbot.Application\Adminbot.Application.csproj" />
-    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
+    <PackageReference Include="Newtonsoft.Json" />
   </ItemGroup>
 </Project>

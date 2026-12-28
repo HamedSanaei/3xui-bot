@@ -125,3 +125,11 @@ The receipt and ledger rules differ from the direct gateway route even when the 
   uncertain logout into a second automatic logout.
 - Local telemetry, app logs, channel alerts and customer outboxes are distinct sinks. Keep raw test
   results private and outside the publish directory. No production data is required for these checks.
+
+## Host handover (phase 15)
+
+- `HostUpgradeTests` migrates a synthetic schema from the historical application, preserves a pending order,
+  two bot-scoped states and a blocked renewal. The interrupted queue head is reviewed, only its successor runs,
+  and an existing wallet debit remains a single receipt on restart. Partial lease acquisition is unwound.
+- `WebRouteTests` exercises the eight existing public routes with real loopback HTTP; `PaymentWebBoundaryTests`
+  checks the assembly and rejects disclosure of invalid IPNs. Payment contracts still cover the financial handlers.
