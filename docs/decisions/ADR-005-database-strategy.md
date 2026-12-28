@@ -17,8 +17,9 @@ for reads, not a universal CRUD repository. An external call never holds a local
 
 Preserve external and historical IDs. Consider UUIDv7 for new internal identities where needed;
 never use this as a reason to rewrite existing keys or change external callback contracts.
-Any future PostgreSQL conversion requires separate approval in phase 16. Its design target is
-one database with multiple schemas and contexts aligned with transaction boundaries.
+The original multi-schema PostgreSQL proposal is superseded by
+[ADR 013](ADR-013-postgresql-single-schema.md): one application schema and one modular PostgreSQL
+context. The SQLite and transaction safeguards above remain in force.
 
 ## Consequences and verification
 
@@ -27,5 +28,5 @@ isolated SQLite files, not just in-memory substitutes. Validate fresh and upgrad
 both contexts. Before any later engine cutover, rehearse row/amount/receipt reconciliation,
 outstanding claims, writer fencing and a safe recovery path. A schema change alone cannot prove parity.
 
-Phase 16 received separate approval for the [isolated synthetic rehearsal](../postgresql-rehearsal.md)
-only. This does not approve a live data copy or a change to the host's database provider.
+The [isolated synthetic rehearsal](../postgresql-rehearsal.md) used the earlier layout.
+Neither that experiment nor design approval permits a live copy or provider switch.

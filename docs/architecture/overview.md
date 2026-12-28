@@ -61,3 +61,4 @@ Record a material reversal in a new numbered ADR and link it to the superseded d
 | [010 Versioning](../decisions/ADR-010-versioning.md) | What constitutes a user-visible release? |
 | [011 Deployment](../decisions/ADR-011-deployment.md) | What may reach production? |
 | [012 Testing](../decisions/ADR-012-testing.md) | What evidence is required before cutover? |
+| [013 PostgreSQL layout](../decisions/ADR-013-postgresql-single-schema.md) | How will one application schema preserve module boundaries and legacy data? |

@@ -1,6 +1,6 @@
 # CODE_MAP.md
 
-- Refactoring: [architecture and 12 accepted ADRs](docs/architecture/overview.md), [conventions](CONTRIBUTING.md),
+- Refactoring: [architecture and accepted ADRs](docs/architecture/overview.md), [conventions](CONTRIBUTING.md),
   [testing](docs/testing/testing-strategy.md), [verification and limits](docs/testing/refactor-verification.md),
   [roadmap](docs/refactoring/ROADMAP.md) and
   [progress](docs/refactoring/PROGRESS.md). The **only** executable is [Adminbot.Host](src/Adminbot.Host/Adminbot.Host.csproj)
@@ -18,7 +18,10 @@
   AtlasPay never imports paid status on a total mismatch; an exact reference with an explicit manual
   discrepancy retains the reported amount for support. Compare optional actual receipts against principal,
   not gross fees, except for explicit owner recovery which keeps its stricter full-total requirement.
-- Phase 16 is a [synthetic-only handover lab](docs/postgresql-rehearsal.md), not a provider switch.
+- Phase 16 [accepted target](docs/decisions/ADR-013-postgresql-single-schema.md): one PostgreSQL schema
+  `app`, modular `AdminbotDbContext`, explicit snake_case. Keep `users` and `legacy_user_states` separate;
+  defer financial transaction consolidation and legacy removal. Runtime still uses SQLite.
+  The [three-schema handover lab](docs/postgresql-rehearsal.md) is synthetic only.
   `scripts/postgresql/rehearse.py` drives `Adminbot.Tests/PostgreSqlHandoverTests.cs`, a private PostgreSQL
   cluster, fenced SQLite snapshots and reverse export after one concurrent purchase debit. No operator DB input.
 - Phase 0 at `03663bb`: [current entry points and callbacks](docs/refactoring/FEATURE-INVENTORY.md),
