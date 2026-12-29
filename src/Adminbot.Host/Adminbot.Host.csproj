@@ -8,7 +8,7 @@
     <!-- The compatibility adapters retain their existing annotations. New host types opt into nullable analysis. -->
     <Nullable>disable</Nullable>
     <RunWorkingDirectory>$(MSBuildThisFileDirectory)../..</RunWorkingDirectory>
-    <Version>1.2.0</Version>
+    <Version>1.3.0</Version>
     <ProductBuild Condition="'$(GITHUB_RUN_NUMBER)' != ''">$(GITHUB_RUN_NUMBER).$(GITHUB_RUN_ATTEMPT)</ProductBuild>
     <ProductBuild Condition="'$(ProductBuild)' == ''">$([System.DateTime]::UtcNow.ToString('yyyyMMddHHmmss'))</ProductBuild>
   </PropertyGroup>

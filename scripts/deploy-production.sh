@@ -40,6 +40,12 @@ prepare_verified_release() {
   local archive="$1" sha="$2" checksum="$3" candidate="$4" shared="$5" verifier="$6"
   run_bounded 120 python3 "$verifier" verify "$archive" "$sha" "$checksum" --extract "$candidate" || return $?
   assert_tutorial_assets "$candidate" || return $?
+  if [[ -e "$shared/Data/postgresql.active" || -L "$shared/Data/postgresql.active" ]]; then
+    [[ -f "$shared/Data/postgresql.active" && ! -L "$shared/Data/postgresql.active" ]] || return 1
+    ln -s -- "$shared/Data" "$candidate/Data" || return $?
+    (cd "$candidate" && run_bounded 45 ./Adminbot --release-preflight) || return $?
+    return 0
+  fi
   run_bounded 180 "$candidate/Adminbot" --migration-check \
     --users-source "$shared/Data/users.db" \
     --credentials-source "$shared/Data/credentials.db" || return $?
@@ -69,7 +75,9 @@ main() {
   [[ "$(realpath -e -- "$live_root/releases")" == "$live_root/releases" ]] || fail "immutable releases not provisioned."
   [[ "$(realpath -e -- "$shared/Data")" == "$shared/Data" ]] || fail "shared Data not provisioned."
   local file
-  for file in users.db credentials.db configuration.json xui-v3-service-plans.json; do
+  local files=(configuration.json xui-v3-service-plans.json)
+  if [[ ! -f "$shared/Data/postgresql.active" ]]; then files+=(users.db credentials.db); fi
+  for file in "${files[@]}"; do
     [[ -s "$shared/Data/$file" && ! -L "$shared/Data/$file" ]] || fail "shared file missing or linked."
   done
   prepare_verified_release "$incoming/release.tar.gz" "$deploy_sha" "$checksum" "$candidate" \

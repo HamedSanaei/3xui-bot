@@ -290,7 +290,7 @@ running the return/load drills. Linux must support unprivileged user and network
 `unshare`, `/usr/sbin/ip`, and the distribution PostgreSQL binaries. Never run as root. Only the
 disposable clone is writable by the host. The import and reverse comparison still need SQLite;
 the separate host process does not. No production DSN, real application settings or token is used
-to start receivers. The normal executable still selects the file lease and SQLite migrations.
+to start receivers. The normal executable retains the SQLite default unless explicitly provisioned.
 
 - [Binding](../../../src/Adminbot.Host/Hosting/PostgreSqlHostStorage.cs) takes a database-local session
   lock, checks the exact ordered migration history and selects one pool before building the normal
@@ -310,9 +310,9 @@ to start receivers. The normal executable still selects the file lease and SQLit
   restart admission and unchanged historical wallet evidence. No external Telegram, XUI, gateway or
   live backup calls. Raw test logs, private configuration and archives stay in the disposable directory.
 
-This is not an operational switch. Production still requires role provisioning, a monitored lease-loss
-fence, backup and restore procedures, representative throughput and a verified reverse path for general
-writes. Do not permit a SQLite writer and a PostgreSQL writer on the same live business identities.
+This is not an operational switch. Follow the [operator gates](operations.md) for role provisioning,
+lease loss, backup, transfer, restore and return. Do not permit SQLite and PostgreSQL writers on the
+same live business identities. Synthetic load results do not predict live request latency.
 
 ## Verification boundary
 

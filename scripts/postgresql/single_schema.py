@@ -1,7 +1,7 @@
 """Strict, offline conversion between frozen SQLite files and the migrated app schema.
 
-No network DSN, migrations, settlement, backfill, Telegram or provider calls. Only a private
-cluster supplied by the rehearsal runner is supported. Never print row values on failure.
+No network DSN, migrations, settlement, backfill, Telegram or provider calls. Use the private
+runner or the fenced local socket adapter. Never print row values on failure.
 """
 
 from contextlib import closing
@@ -163,6 +163,8 @@ def mappings():
 
 def pg_io(pg, sql):
     """Bounded COPY via pipes only. A psql exception or error detail can contain personal information."""
+    if hasattr(pg, "copy"):
+        return pg.copy(sql)
     result = subprocess.run([pg.bin / "psql", "-X", "-qAtw", "-h", str(pg.root), "-p", "55439",
                              "-U", OPERATOR, "-d", DB, "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=sqlstate"],
                             cwd=pg.root, input=sql.encode(), env=pg.env, capture_output=True, timeout=120)
@@ -249,7 +251,7 @@ def high_water(db, table):
     return result
 
 
-def load(pg, sources, templates, tables):
+def load(pg, sources, templates, tables, *, rehearsal=True):
     """One atomic COPY into an empty, isolated migration target. No replay after errors."""
     for file, conn in sources.items():
         verify_schema(conn, templates[file], [t for t in tables if t.file == file])
@@ -271,10 +273,12 @@ def load(pg, sources, templates, tables):
     counts = " UNION ALL ".join(f"SELECT 1 FROM app.{ident(t.target)}" for t in tables)
     empty = f"SELECT NOT EXISTS ({counts});"
     require(pg.sql(empty) == "t", "Nonempty migration destination")
-    pg_io(pg, body + "\n")
-    require(pg.sql(empty) == "t" and all(counter(pg, t) == 0 for t in tables if t.identity),
-            "Uncommitted import survived disconnect")
-    print("PASS: disconnect before commit left no rows or sequence changes", flush=True)
+    require(all(counter(pg, t) == 0 for t in tables if t.identity), "Used migration destination")
+    if rehearsal:
+        pg_io(pg, body + "\n")
+        require(pg.sql(empty) == "t" and all(counter(pg, t) == 0 for t in tables if t.identity),
+                "Uncommitted import survived disconnect")
+        print("PASS: disconnect before commit left no rows or sequence changes", flush=True)
     pg_io(pg, body + "\nCOMMIT;\nANALYZE;\n")
 
 
@@ -296,10 +300,12 @@ def counter(pg, table):
     return int(pg.sql(f"SELECT last_value - CASE WHEN is_called THEN 0 ELSE 1 END FROM {seq};"))
 
 
-def compare_and_export(pg, sources, templates, tables, output, *, additions=None, advances=None):
+def compare_and_export(pg, sources, templates, tables, output, *, additions=None, advances=None, latest=False):
     """Check every field, including all keys, raw payloads and partial workflows, before accepting a reverse export.
 
     additions and advances describe independently expected row and sequence changes for isolated test writes.
+    latest is for a fenced post-write return only: PostgreSQL is authoritative. Retain old SQLite
+    encodings only for unchanged fields. Require a second strict comparison against the output.
     The caller discards the entire scratch directory on any failure. No file replaces a source.
     """
     output.mkdir(mode=0o700)
@@ -328,15 +334,20 @@ def compare_and_export(pg, sources, templates, tables, output, *, additions=None
                     expected[t.key(values)] = (values, original)
                 if additions:
                     additions(t, expected)
-                require(len(expected) == pg_count(pg, t), f"Count mismatch: {t.target}")
+                require(latest or len(expected) == pg_count(pg, t), f"Count mismatch: {t.target}")
                 names = ", ".join(ident(f.source) for f in t.fields)
                 bindings = ",".join("?" for _ in t.fields)
                 insert = f"INSERT INTO {ident(t.source)} ({names}) VALUES ({bindings})"
                 checked = {}
                 for values in postgres_rows(pg, t):
                     key = t.key(values)
-                    require(key in expected, f"Unexpected primary key: {t.target}")
-                    wanted, original = expected.pop(key)
+                    require(latest or key in expected, f"Unexpected primary key: {t.target}")
+                    if latest:
+                        wanted = values
+                        original = expected[key][1] if key in expected else tuple(
+                            field.reverse(value) for field, value in zip(t.fields, values, strict=True))
+                    else:
+                        wanted, original = expected.pop(key)
                     restored = []
                     for f, current, before, raw in zip(t.fields, values, wanted, original, strict=True):
                         require(current == before, f"Value mismatch: {t.target}.{f.target}")
@@ -350,7 +361,7 @@ def compare_and_export(pg, sources, templates, tables, output, *, additions=None
                     except sqlite3.Error as exc:
                         raise ParityError(f"Destination rejected {t.target}: {exc.sqlite_errorname}") from None
                     checked[key] = tuple(restored)
-                require(not expected, f"Missing record: {t.target}")
+                require(latest or not expected, f"Missing record: {t.target}")
                 for row in t.source_rows(target):
                     key = t.key(t.canonical(row))
                     require(checked.pop(key, None) == row, f"SQLite readback mismatch: {t.target}")
@@ -358,7 +369,8 @@ def compare_and_export(pg, sources, templates, tables, output, *, additions=None
                 require(not checked, f"SQLite rows missing: {t.target}")
                 if t.identity:
                     high = counter(pg, t)
-                    require(high == high_water(db, t) + (advances or {}).get(t.target, 0)
+                    baseline = high_water(db, t) + (advances or {}).get(t.target, 0)
+                    require((high >= baseline if latest else high == baseline)
                             and high >= high_water(target, t), f"Sequence mismatch: {t.target}")
                     target.execute("DELETE FROM sqlite_sequence WHERE name=?", (t.source,))
                     if high or db.execute("SELECT 1 FROM sqlite_sequence WHERE name=?", (t.source,)).fetchone():

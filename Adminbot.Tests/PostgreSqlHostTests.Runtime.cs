@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Net.NetworkInformation;
 using System.Reflection;
 using System.Text;
@@ -18,6 +17,61 @@ public sealed partial class PostgreSqlHostTests
 {
     /// <summary>Same synthetic actor across two bots to exercise isolation and a single global wallet.</summary>
     private const long Actor = 8123456789192;
+
+    /// <summary>Proves a missing legacy section remains valid, but a malformed explicit selection cannot fall back.</summary>
+    /// <remarks>JSON uses the same case-insensitive property names as both runtime configuration layouts.</remarks>
+    [Fact]
+    public void Engine_is_explicit_and_bounded()
+    {
+        var root = new System.Text.Json.Nodes.JsonObject(new() { PropertyNameCaseInsensitive = true });
+        DatabaseSettings.Validate(root);
+        foreach (var provider in new[] { "SQLite", "PostgreSQL" })
+        {
+            root["database"] = new System.Text.Json.Nodes.JsonObject { ["provider"] = provider };
+            DatabaseSettings.Validate(root);
+            root["database"]!["maximumPoolSize"] = 1;
+            Assert.Throws<InvalidDataException>(() => DatabaseSettings.Validate(root));
+        }
+        root["database"] = new System.Text.Json.Nodes.JsonObject { ["provider"] = "other" };
+        Assert.Throws<InvalidDataException>(() => DatabaseSettings.Validate(root));
+        root["database"] = null;
+        Assert.Throws<InvalidDataException>(() => DatabaseSettings.Validate(root));
+    }
+
+    /// <summary>Protects cadence, failure cooldown, manual upload during pause and stale panel rejection.</summary>
+    /// <remarks>No Telegram connection. Reopening the shared directory models a release restart during upload.</remarks>
+    [Fact]
+    public void Archive_clock_survives_restart_and_respects_newer_admin_choices()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var clock = new BackgroundTestClock();
+            var schedule = new PostgreSqlBackupSchedule(directory.FullName, clock);
+            var original = schedule.Current;
+            Assert.Equal(6, original.Hours);
+            Assert.Contains(".dump", TelegramBotService.BackupPanel(original).Text);
+            Assert.False(schedule.Change(original.Revision, "7"));
+            Assert.True(schedule.Change(original.Revision, "3"));
+            Assert.False(schedule.Change(original.Revision, "now"));
+            clock.Advance(TimeSpan.FromHours(3));
+            Assert.NotNull(schedule.Claim());
+            schedule = new PostgreSqlBackupSchedule(directory.FullName, clock);
+            Assert.Null(schedule.Claim());
+            Assert.True(schedule.Current.Failed);
+            clock.Advance(TimeSpan.FromMinutes(15));
+            var claim = schedule.Claim();
+            Assert.NotNull(claim);
+            Assert.True(schedule.Change(schedule.Current.Revision, "0"));
+            schedule.Delivered(claim.Value);
+            Assert.Null(schedule.Current.NextUtc);
+            Assert.True(schedule.Change(schedule.Current.Revision, "now"));
+            schedule.Delivered(schedule.Claim()!.Value);
+            Assert.Equal(clock.GetUtcNow().UtcDateTime, schedule.Current.LastUtc);
+            Assert.Null(schedule.Current.NextUtc);
+        }
+        finally { directory.Delete(recursive: true); }
+    }
 
     /// <summary>Runs the single host with every hosted service, synthetic Telegram and no file provider.</summary>
     /// <returns>Completes after query translation and, only in the private runner, host drain and native provider checks.</returns>
@@ -57,7 +111,10 @@ public sealed partial class PostgreSqlHostTests
 
         settings.Username = "host_writer";
         await using var source = NpgsqlDataSource.Create(settings.ConnectionString);
-        var binding = new PostgreSqlHostStorage(source, token => DumpAsync(root, token));
+        var bin = Environment.GetEnvironmentVariable("ADMINBOT_LAB_PG_BIN")!;
+        Assert.Matches(@"\A/usr/lib/postgresql/\d+/bin\z", bin);
+        var archive = new PostgreSqlArchive(bin, root, 55439, "adminbot_host", "lab_operator", null);
+        var binding = new PostgreSqlHostStorage(source, archive.OpenAsync);
         using var telegram = new LocalTelegram();
         var prior = Environment.CurrentDirectory;
         var faults = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>();
@@ -79,6 +136,17 @@ public sealed partial class PostgreSqlHostTests
             await using var reacquired = await binding.AcquireAsync();
             Assert.True(faults.IsEmpty, string.Join(", ", faults.Keys.Select(code => $"SqlState: {code}")));
             Assert.DoesNotContain(File.ReadLines("/proc/self/maps"), line => line.Contains("sqlite3", StringComparison.OrdinalIgnoreCase));
+            // This single isolated clone has exactly one advisory lease. No production DSN is accepted.
+            settings.Username = "lab_operator";
+            await using var control = NpgsqlDataSource.Create(settings.ConnectionString);
+            await using var terminate = control.CreateCommand("""
+                SELECT pg_terminate_backend((SELECT pid FROM pg_locks WHERE locktype='advisory' AND granted
+                    AND database=(SELECT oid FROM pg_database WHERE datname='adminbot_host')))
+                WHERE current_database()='adminbot_host'
+                """);
+            Assert.True(await terminate.ExecuteScalarAsync() is true);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await Assert.ThrowsAnyAsync<NpgsqlException>(() => reacquired.WatchAsync(timeout.Token));
         }
         finally
         {
@@ -111,28 +179,6 @@ public sealed partial class PostgreSqlHostTests
         await foreach (var _ in db.Set<T>().AsNoTracking().AsAsyncEnumerable()) { }
     }
 
-    /// <summary>Produces a PostgreSQL custom archive for the local fake Telegram backup sink only.</summary>
-    /// <param name="root">Already verified private Unix socket directory.</param>
-    /// <param name="token">Dispatcher shutdown token. Failed dumps cannot cover a backup request.</param>
-    /// <returns>Caller-owned read-only archive stream; its temporary file is deleted on close.</returns>
-    /// <remarks>No credentials, remote host, shell command or real Telegram client are involved.</remarks>
-    private static async Task<Stream> DumpAsync(string root, CancellationToken token)
-    {
-        var bin = Environment.GetEnvironmentVariable("ADMINBOT_LAB_PG_BIN")!;
-        Assert.Matches(@"\A/usr/lib/postgresql/\d+/bin\z", bin);
-        var file = Path.Combine(root, "host.dump");
-        using var dump = Process.Start(new ProcessStartInfo(Path.Combine(bin, "pg_dump"))
-        {
-            UseShellExecute = false, RedirectStandardError = true,
-            ArgumentList = { "-h", root, "-p", "55439", "-U", "lab_operator", "-w", "-Fc", "-f", file, "adminbot_host" }
-        })!;
-        var drain = dump.StandardError.BaseStream.CopyToAsync(Stream.Null, token);
-        await dump.WaitForExitAsync(token);
-        await drain;
-        Assert.Equal(0, dump.ExitCode);
-        return new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None, 4096, FileOptions.DeleteOnClose);
-    }
-
     /// <summary>Exercises real receiver, scheduler, outbox and financial operations against the leased server.</summary>
     /// <param name="services">Validated application service provider after Kestrel startup.</param>
     /// <param name="storage">Private PostgreSQL binding shared by the factories, legacy helpers and logger.</param>
@@ -143,7 +189,7 @@ public sealed partial class PostgreSqlHostTests
     {
         await Assert.ThrowsAsync<InvalidOperationException>(async () => await storage.AcquireAsync());
         Assert.True(services.GetServices<IHostedService>().Count() >= 20);
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         var token = deadline.Token;
         var challenge = $"{Environment.ProcessId}:{Guid.NewGuid():N}";
         await File.WriteAllTextAsync("Data/.release-request", challenge, token);
@@ -154,8 +200,11 @@ public sealed partial class PostgreSqlHostTests
         Assert.True(legacy.Database.IsNpgsql());
         await using var logs = new PostgreSqlLogStore(storage.Source);
         var before = await logs.ReadBackupAsync();
+        var schedule = services.GetRequiredService<PostgreSqlBackupSchedule>();
+        Assert.Null(schedule.Claim());
         Assert.True(services.GetRequiredService<TelegramLogDispatcher>().EnqueueDurable(
             new TelegramLogItem(TelegramLogDeliveryKind.Payment, "lab", "lab-owned", "-1001000000002", "-1001000000001")));
+        Assert.True(schedule.Change(schedule.Current.Revision, "now"));
         while (!File.Exists("Data/.release-ready")) await Task.Delay(100, token);
         Assert.StartsWith(challenge + " " + ReleaseReadiness.Identity(), await File.ReadAllTextAsync("Data/.release-ready", token));
         foreach (var bot in new[] { "lab-owned", "lab-tenant" })
@@ -196,6 +245,13 @@ public sealed partial class PostgreSqlHostTests
         while ((await logs.ReadBackupAsync()).Covered <= before.Requested || (await logs.GetCountsAsync()).Pending != 0)
             await Task.Delay(100, token);
         Assert.True(telegram.Documents == 1 && telegram.Messages >= 3);
+        Assert.NotNull(schedule.Current.LastUtc);
+        // A scheduled snapshot must not depend on an intervening wallet event.
+        var covered = (await logs.ReadBackupAsync()).Covered;
+        Assert.True(schedule.Change(schedule.Current.Revision, "now"));
+        while ((await logs.ReadBackupAsync()).Covered <= covered) await Task.Delay(100, token);
+        Assert.Equal(2, telegram.Documents);
+        Assert.False(schedule.Current.Failed);
         Assert.False(services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping.IsCancellationRequested);
     }
 
@@ -258,6 +314,8 @@ public sealed partial class PostgreSqlHostTests
                     } } } : Array.Empty<object>();
                     break;
                 case "senddocument":
+                    Assert.False(tenant);
+                    await request.Content!.CopyToAsync(Stream.Null, cancellationToken);
                     Interlocked.Increment(ref Documents);
                     result = new { message_id = 4, date = now, chat };
                     break;

@@ -87,6 +87,21 @@ class ActivationTests(unittest.TestCase):
         self.assertEqual(h.seal(h.candidate).read_text(), fingerprint(h.candidate))
         self.assertEqual(h.checks, 2)
 
+    def test_server_requires_current_database_proof_without_opening_retired_journals(self):
+        host = self.host
+        (host.data / "postgresql.active").write_bytes(b"app\n")
+        for tree in (host.previous, host.candidate):
+            prefix = tree.name[:40] + " 1.1 1.3.0 "
+            binary = prefix + "workflows1-" + "A" * 64
+            (tree / "release.identity").write_text(binary)
+            server = prefix + "pg1-" + "B" * 64
+            with patch("activate_release.run", side_effect=[binary, "StorageIdentity=" + server]):
+                self.assertEqual(Activation.identity(host, tree), server)
+            with patch("activate_release.run", side_effect=[binary, "DrainSeconds=120"]):
+                with self.assertRaisesRegex(RuntimeError, "unknown server"):
+                    Activation.identity(host, tree)
+        self.assertEqual(host.events, [])
+
     def test_split_requires_positive_layout_proof_from_both_binaries(self):
         """An old executable can validate legacy files but must not become the rollback target after cutover."""
         host = self.host

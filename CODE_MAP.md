@@ -20,7 +20,7 @@
   not gross fees, except for explicit owner recovery which keeps its stricter full-total requirement.
 - Phase 16 [accepted target](docs/decisions/ADR-013-postgresql-single-schema.md): one PostgreSQL schema
   `app`, modular `AdminbotDbContext`, explicit snake_case. Keep `users` and `legacy_user_states` separate;
-  defer financial transaction consolidation and legacy removal. Normal startup still uses SQLite.
+  defer financial transaction consolidation and legacy removal. Omitted JSON `database` still selects SQLite.
   [ERD and review DDL](docs/architecture/postgresql/README.md) cover 55 tables; dotted joins are not FKs.
   Tenant renewals reference the public text order key, not the numeric order ID on gateway rows.
   [PostgreSQL persistence](src/Adminbot.Persistence/PostgreSql/AdminbotDbContext.cs) has independent Npgsql
@@ -32,7 +32,12 @@
   [Full host drill](docs/architecture/postgresql/design.md#isolated-host): add `--host` to run the same
   `Program.RunHostAsync` graph in a separate offline clone. `PostgreSqlHostStorage` fences startup;
   `PostgreSqlRuntimeModel` projects both existing contexts onto app; `PostgreSqlLogStore` owns audit and
-  backup generations. No live provider toggle. Keep synthetic identities, RLS and loopback-only isolation.
+  backup generations. Keep synthetic identities, RLS and loopback-only isolation.
+  [Supervised production handover](docs/architecture/postgresql/operations.md): JSON-only `database.provider`
+  at restart; the independent `Data/postgresql.active` fence prevents stale fallback. Never switch in CI.
+  `scripts/postgresql/production.py` prepares roles, verifies a stopped import/restore or exports a new return set.
+  PostgreSQL lease loss stops the host. Owned private super-admin `/pgbackup` controls the durable
+  `PostgreSqlBackupSchedule`; `TelegramLogDispatcher` sends a checked `.dump` to the existing backup channel.
   `PostgreSqlWalletJournal` locks event then wallet and commits both atomically; renewal locks cover UUID and fallback
   email; reminder claims use ordered insert/returning. No historical settlement or general rollback authority.
   The [three-schema handover lab](docs/postgresql-rehearsal.md) is synthetic only.

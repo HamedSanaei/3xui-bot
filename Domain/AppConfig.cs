@@ -15,6 +15,9 @@ namespace Adminbot.Domain
 
         }
         public List<long> AdminsUserIds { get; set; }
+
+        /// <summary>Global startup storage, selected only by JSON; omitted on legacy SQLite deployments.</summary>
+        public DatabaseSettings Database { get; set; }
         public List<BotInstanceConfig> Bots { get; set; } = new();
         /// <summary>Disposable-data retention; financial, wallet, order and XUI operation records are never age-pruned.</summary>
         public DatabaseCleanupOptions DatabaseCleanup { get; set; } = new();

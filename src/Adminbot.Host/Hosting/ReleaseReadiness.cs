@@ -15,14 +15,15 @@ public sealed class ReleaseReadiness(BotRegistry registry,
     CredentialsDbContextFactory credentials, IServiceProvider services) : BackgroundService
 {
     /// <summary>Returns a reproducible identity for offline verification and live activation challenges.</summary>
+    /// <param name="postgres">True for a server preflight before starting the lock session; ordinary callers use the bound provider.</param>
     /// <returns>Non-secret SHA, build, version and workflow/schema compatibility token, separated by spaces.</returns>
     /// <remarks>Bump the workflow contract when outstanding operations cannot cross a binary rollback.
-    /// Matching EF histories are required for automatic switches. The isolated server has a distinct contract;
+    /// Matching EF histories are required for automatic switches. The PostgreSQL host has a distinct contract;
     /// no live connection is opened to compute either fingerprint.</remarks>
     /// <example><code>Console.WriteLine(ReleaseReadiness.Identity());</code></example>
-    internal static string Identity()
+    internal static string Identity(bool postgres = false)
     {
-        if (UserDbContext.RuntimeSource != null)
+        if (postgres || UserDbContext.RuntimeSource != null)
         {
             using var server = new Adminbot.Persistence.PostgreSql.PostgreSqlDesignFactory().CreateDbContext([]);
             var history = string.Join(',', server.Database.GetMigrations());

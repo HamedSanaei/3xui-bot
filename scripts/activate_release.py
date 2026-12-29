@@ -97,6 +97,16 @@ class Activation:
                 and tree.name.startswith(value.split()[0] + "-")
                 and run(tree / "Adminbot", "--release-info", cwd=tree, timeout=30) == value,
                 "binary identity mismatch")
+        fence = self.data / "postgresql.active"
+        if fence.exists() or fence.is_symlink():
+            require(fence.is_file() and not fence.is_symlink() and fence.read_bytes() == b"app\n",
+                    "invalid database fence")
+            result = run(tree / "Adminbot", "--release-preflight", cwd=tree, timeout=45)
+            # A SQLite-only binary cannot prove server compatibility, even with identical legacy journals.
+            prefix = " ".join(value.split()[:3])
+            match = re.findall(r"^StorageIdentity=(" + re.escape(prefix) + r" pg\d+-[0-9A-F]{64})$", result, re.M)
+            require(len(match) == 1, "unknown server storage contract")
+            return match[0]
         require(value.split("-")[-1] == storage_contract(self.data), "live migration history is incompatible")
         return value
 

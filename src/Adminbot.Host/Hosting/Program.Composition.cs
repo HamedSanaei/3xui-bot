@@ -34,7 +34,8 @@ public partial class Program
     /// The immutable product catalog and notice handler are shared, but receipt claims use bot plus sender.
     /// Release readiness observes the existing scheduler and receiver generations; it never starts another poller.
     /// Global administrator toggles persist only in the module owning the key, using the layout pinned to the startup root.
-    /// Backup channels resolve nonblank global configuration before the default-owned channel; the dispatcher supplies durable fallback.
+    /// Backup channels resolve global configuration before the default-owned channel. Only SQLite permits a persisted
+    /// fallback route. PostgreSQL shares the private administrative schedule with the single dispatch worker.
     /// The colleague trial store shares a global per-user Tehran-day allowance across owned bots, without retaining a context.
     /// The single IServiceSalesAvailability snapshot governs customer sale/renewal admission in every owned and tenant bot.
     /// TrialAccountLoggingSettings is shared by the super-admin UI and Telegram logger provider; it has no logger dependency
@@ -45,7 +46,7 @@ public partial class Program
     /// delivers owner charts exclusively through scoped Sales Assistant services, independently of the global report flag.
     /// PublicChannelPostManager is one shared singleton/hosted instance; it owns process-local preview/publication
     /// jobs without retaining scoped handlers, database contexts or foreground clients.
-    /// Latency telemetry owns one bounded JSONL writer and is registered first so it stops after receivers, inbox drain
+    /// Latency telemetry owns one bounded JSONL writer and is registered before intake so it stops after receivers, inbox drain
     /// and workers. Its directory is adjacent to the resolved users.db in persistent Data, never the shell working directory.
     /// EF interceptors measure commands and transactions without SQL values; telemetry adds no database model or migration.
     /// A shared order journal and scoped execution/funding adapters reuse the existing users and credentials stores;
@@ -178,6 +179,7 @@ public partial class Program
                     appConfig.CredentialsDatabasePath) with
                 {
                     ServerStorage = sp.GetService<Adminbot.Hosting.PostgreSqlHostStorage>(),
+                    Schedule = sp.GetService<PostgreSqlBackupSchedule>(),
                     BackupBotId = sp.GetRequiredService<BotRegistry>().DefaultBot?.Id,
                     // Both candidates are validated before precedence is applied. The first payment row captures the
                     // persisted fallback destination, so a malformed or zero-sentinel value must never win over a valid

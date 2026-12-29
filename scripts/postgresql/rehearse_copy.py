@@ -47,7 +47,7 @@ def phase(pg, mode):
     if run.returncode or tests[0].get("outcome") != "Passed":
         detail = tests[0].find(".//{*}ErrorInfo")
         trace = " ".join(detail.itertext()) if detail is not None else ""
-        locations = re.findall(r"([A-Za-z0-9_.]+\.cs:line \d+|[A-Za-z]+Exception|SqlState: [A-Z0-9]{5})", trace)
+        locations = re.findall(r"([A-Za-z0-9_.]+\.cs:line \d+|PostgresException : [A-Z0-9]{5}|[A-Za-z]+Exception|SqlState: [A-Z0-9]{5})", trace)
         raise ParityError(f"Provider check failed: {mode}, diagnostics {locations[:12]}")
     print("PASS: provider", mode, flush=True)
 
@@ -154,7 +154,8 @@ def host_drill(pg, tables):
     data = pg.root / "runtime" / "Data"
     data.mkdir(parents=True)
     config = json.loads((ROOT / "Data/configuration.example.json").read_text(encoding="utf-8-sig"))
-    config.update(httpPort=18723, httpsEnabled=False, ownedPhoneVerificationRequired=False,
+    (data / "postgresql.active").write_text("app\n", encoding="ascii")
+    config.update(database={"provider":"PostgreSQL"}, httpPort=18723, httpsEnabled=False, ownedPhoneVerificationRequired=False,
                   loggerChannel="", backupChannel="-1001000000001", accountExpiryReminderEnabled=False,
                   weeklyUsageReportEnabled=False, tenantStorefrontFundingMonitorEnabled=False)
     config["bots"][0].update(id="lab-owned", username="lab_owned_bot", token="7654321987:" + "A"*35,
@@ -247,6 +248,12 @@ def rehearse(pg, source, host=False):
                                    advances={"wallet_ledger_entries": 1})
         require(after == before + 3, "Unexpected synthetic write set")
         phase(pg, "return")
+        returned = pg.root / "latest"
+        require(compare_and_export(pg, sources, templates, tables, returned, latest=True) == after,
+                "Incomplete post-write export")
+        require(compare_and_export(pg, open_set(returned), templates, tables, pg.root / "verified") == after,
+                "Reverse export differs from current PostgreSQL")
+        print("PASS: independent reverse export includes new wallet entries and exact identity counters")
         print(f"PASS: {after} rows after contention, checked all 55 tables, 1075 columns, 31 identities")
         writer_phase(pg, "race")
         report_load(pg)

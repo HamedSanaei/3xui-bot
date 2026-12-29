@@ -45,6 +45,8 @@ verify_release() {
       --startup-project src/Adminbot.Host/Adminbot.Host.csproj --context UserDbContext --configuration Release || exit $?
     run_bounded 180 dotnet ef migrations has-pending-model-changes --no-build --project src/Adminbot.Persistence/Adminbot.Persistence.csproj \
       --startup-project src/Adminbot.Host/Adminbot.Host.csproj --context CredentialsDbContext --configuration Release || exit $?
+    run_bounded 180 dotnet ef migrations has-pending-model-changes --no-build --project src/Adminbot.Persistence/Adminbot.Persistence.csproj \
+      --startup-project src/Adminbot.Host/Adminbot.Host.csproj --context AdminbotDbContext --configuration Release || exit $?
     # Publish is a gate too, even if called from an OR-list. Only the application enters the archive.
     run_bounded 900 dotnet publish src/Adminbot.Host/Adminbot.Host.csproj -c Release -f net10.0 -r linux-x64 --self-contained false \
       "/p:SourceRevisionId=$sha" -o "$canonical_output/publish" || exit $?

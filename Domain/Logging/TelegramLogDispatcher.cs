@@ -100,6 +100,9 @@ namespace Adminbot.Domain.Logging
         /// <summary>Server storage owns both the durable audit queue and its backup source. Null selects SQLite.</summary>
         internal Adminbot.Hosting.PostgreSqlHostStorage ServerStorage { get; init; }
 
+        /// <summary>Global PostgreSQL clock. A financial intent alone must not trigger a dump per transaction.</summary>
+        internal PostgreSqlBackupSchedule Schedule { get; init; }
+
         /// <summary>Absolute path of the outbox SQLite database.</summary>
         public string OutboxDatabasePath { get; init; }
 
@@ -790,7 +793,8 @@ namespace Adminbot.Domain.Logging
 
         /// <summary>Consumes durable global backup generations, waking on committed payment intent or recovery timeout.</summary>
         /// <returns>The tracked backup lifetime, stopped and awaited by dispatcher disposal.</returns>
-        /// <remarks>Startup reads SQLite immediately. Idle waits default to ten seconds; signals only improve latency.
+        /// <remarks>SQLite starts draining immediately. PostgreSQL coalesces payments until the next scheduled
+        /// or manually requested snapshot, even if there are no payments. Idle waits default to ten seconds.
         /// All requests observed before snapshot start are covered together. Later requests cause a coalesced follow-up.
         /// Failure or an invalid destination leaves the watermark pending for the next configured host. Neither log retry nor ACK creates intent.</remarks>
         private async Task RunBackupLoopAsync()
@@ -807,10 +811,24 @@ namespace Adminbot.Domain.Logging
                         Console.WriteLine($"[DatabaseBackup] startup requestedGeneration={state.Requested} coveredGeneration={state.Covered} pendingRequests={state.Requested - state.Covered}");
                         startup = false;
                     }
-                    if (state.Requested <= state.Covered)
+                    var schedule = _options.Schedule;
+                    var clockClaim = schedule?.Claim();
+                    if (schedule != null && !clockClaim.HasValue || schedule == null && state.Requested <= state.Covered)
                     {
                         await _options.BackupWaitAsync(_backupWakeSignal, _options.BackupRecoveryInterval, token);
                         continue;
+                    }
+                    if (schedule != null)
+                    {
+                        // Never use a historical tenant-supplied route for a full database archive.
+                        if (string.IsNullOrWhiteSpace(_options.BackupBotId) ||
+                            string.IsNullOrWhiteSpace(TelegramDestination.Sanitize(_options.BackupChannelId)))
+                        {
+                            _options.BackupWarning("[DatabaseBackup] no configured owned backup route.");
+                            continue;
+                        }
+                        if (state.Requested <= state.Covered)
+                            await _outbox.RequestBackupAsync(_options.BackupBotId, _options.BackupChannelId);
                     }
                     var first = _options.UtcNow(); var quiet = first; var observed = state.Requested;
                     while (true)
@@ -841,6 +859,7 @@ namespace Adminbot.Domain.Logging
                     Interlocked.Increment(ref _backupRuns);
                     Console.WriteLine($"[DatabaseBackup] started generation={generation} previouslyCovered={state.Covered}");
                     await BackupDatabasesOnceAsync();
+                    if (clockClaim is Guid revision) schedule.Delivered(revision);
                     await _outbox.CoverBackupAsync(generation);
                     state = await ReadBackupStateAsync();
                     if (state.Requested > generation) Interlocked.Increment(ref _backupFollowUps);
@@ -873,7 +892,7 @@ namespace Adminbot.Domain.Logging
                 if (!archive.CanRead || !archive.CanSeek || archive.Length == 0)
                     throw new InvalidDataException("Missing PostgreSQL backup.");
                 archive.Position = 0;
-                await _senderFactory(botId).SendDocument(channelId, "adminbot.dump", archive, _shutdown.Token);
+                await _senderFactory(botId).SendDocument(channelId, $"adminbot-{_options.UtcNow():yyyyMMdd-HHmmss}-utc.dump", archive, _shutdown.Token);
                 return;
             }
             foreach (var target in BackupTargets())
@@ -916,15 +935,16 @@ namespace Adminbot.Domain.Logging
 
         /// <summary>Stops the worker, releases resources, and prints the final delivery statistics.</summary>
         /// <returns>A task completing after log shutdown and bounded backup draining.</returns>
-        /// <remarks>New durable admission closes first. Routable backups receive up to ten seconds to drain and five
-        /// seconds for cooperative cancellation. Without a destination, skip the drain without advancing the watermark.</remarks>
+        /// <remarks>New durable admission closes first. Routable SQLite backups receive up to ten seconds to drain.
+        /// PostgreSQL never accelerates a pending schedule on shutdown. Allow five seconds for cooperative
+        /// cancellation without advancing the watermark on failure.</remarks>
         public async ValueTask DisposeAsync()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             _normalQueue.Writer.TryComplete();
             // Give an active/pending backup a bounded opportunity to cover its durable generation.
             var deadline = DateTime.UtcNow.AddSeconds(10);
-            while (DateTime.UtcNow < deadline)
+            while (_options.Schedule == null && DateTime.UtcNow < deadline)
             {
                 var state = await _outbox.ReadBackupAsync();
                 if (state.Requested <= state.Covered || !TryResolveBackupDestination(state, out _, out _)) break;
