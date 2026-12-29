@@ -154,6 +154,7 @@ public partial class TelegramBotService
         AdminClientDownloadAction,
         AdminTrialAccountLoggingAction,
         AdminPhoneVerificationAction,
+        BackupPanelAction,
         TelegramEndpointAdminService.Action,
         "🤖 وضعیت ربات‌ها",
         AdminManualReviewAction,
@@ -418,6 +419,9 @@ public partial class TelegramBotService
     /// <param name="appleMobileConfigFlow">Optional Apple APN profile flow; null leaves that integration unavailable.</param>
     /// <param name="endpointAdmin">Optional singleton global-super-admin endpoint panel with private-owned-host authorization and durable queued migrations.</param>
     /// <param name="provisionalManualReview">Optional scoped private global-admin panel for explicit provisional purchase recovery; never approves payment evidence or uses renewal settlement.</param>
+    /// <param name="phoneVerification">Optional owned verification policy; no tenant settings are changed.</param>
+    /// <param name="versions">Optional release notice and history flow for this host.</param>
+    /// <param name="backupSchedule">Shared PostgreSQL dump schedule, null for the legacy SQLite provider.</param>
     /// <remarks>
     /// The service belongs to one execution/request scope. Conversation and financial stores create independent
     /// users.db contexts through their factories. Runtime bot identity always comes from <see cref="BotContextAccessor"/>
@@ -475,8 +479,10 @@ public partial class TelegramBotService
         TelegramEndpointAdminService endpointAdmin = null,
         TenantCardProvisionalManualReviewAdminService provisionalManualReview = null,
         PhoneVerificationSettings phoneVerification = null,
-        BotVersionFlow versions = null)
+        BotVersionFlow versions = null,
+        PostgreSqlBackupSchedule backupSchedule = null)
     {
+        _backupSchedule = backupSchedule;
         _versions = versions;
         _botClient = botClient;
         _workflow = dbContext;
@@ -970,6 +976,7 @@ public partial class TelegramBotService
     /// The legacy See User Account step remains super-admin-only and accepts numeric ids or exact locally observed
     /// usernames/profile links. Ambiguous historical usernames fail closed; all successful forms share the same profile
     /// renderer and authoritative global block flag. Lookup completion clears only the requesting bot/user state.
+    /// The PostgreSQL schedule is accessible only to owned private super-admins; no callback sets an archive destination.
     /// </remarks>
     /// <example>
     /// <code>
@@ -1034,6 +1041,8 @@ public partial class TelegramBotService
             if (await TryHandleTrialAccountLoggingCallbackAsync(botClient, callbackQuery, cancellationToken))
                 return;
             if (await TryHandlePhoneVerificationSettingsCallbackAsync(botClient, callbackQuery, cancellationToken))
+                return;
+            if (await HandleBackupPanelAsync(botClient, callbackQuery.Message, callbackQuery, cancellationToken))
                 return;
 
 
@@ -1233,6 +1242,8 @@ public partial class TelegramBotService
         if (isOwnedBot && await TryHandleTrialAccountLoggingMessageAsync(botClient, message, isOwnedBot, cancellationToken))
             return;
         if (isOwnedBot && await TryHandlePhoneVerificationSettingsMessageAsync(botClient, message, cancellationToken))
+            return;
+        if (isOwnedBot && await HandleBackupPanelAsync(botClient, message, null, cancellationToken))
             return;
 
 

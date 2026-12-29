@@ -173,6 +173,13 @@ Data/servers*.json
 *.sqlite-shm
 *.sqlite-wal
 
+# PostgreSQL private snapshots and host-local state
+*.dump
+*.pgpass
+Data/postgresql.active
+Data/postgresql-backup.json*
+Data/.server-writer.lock
+
 # Certificates, private keys, and local environment files
 *.pfx
 *.pem

@@ -78,7 +78,10 @@ public sealed partial class ConcurrencyTests
         await context.SaveChangesAsync();
         var client = new GatewayTelegramClient();
         var sessions = new XuiV3PurchaseSessionStore();
-        var flow = new BotVersionFlow(BotVersionFlow.Load(), new ReleaseNoticeStore(db.Users), sessions, NullLogger<BotVersionFlow>.Instance);
+        // A release with internal notes only must not change this public-notice receipt scenario.
+        var version = Version.Parse(BuildInfo.ProductVersion);
+        var visible = new ReleaseHistory(version, [new ProductRelease(version, [new("all", "feature", "نسخهٔ جدید")])]);
+        var flow = new BotVersionFlow(visible, new ReleaseNoticeStore(db.Users), sessions, NullLogger<BotVersionFlow>.Instance);
         var message = new Message { Chat = new Chat { Id = 17, Type = ChatType.Private },
             From = new Telegram.Bot.Types.User { Id = 17 }, Text = "📋 تعرفه‌ها" };
         Assert.False(await flow.HandleAsync(client, message, tenant, default));

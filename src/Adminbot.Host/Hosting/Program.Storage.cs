@@ -2,17 +2,16 @@ using Adminbot.Domain;
 using Adminbot.Services.TelegramEndpoints;
 using Microsoft.EntityFrameworkCore;
 
-/// <summary>Initializes the two durable SQLite stores and hydrates bot identities before accepting work.</summary>
+/// <summary>Initializes durable storage and hydrates bot identities before accepting work.</summary>
 /// <remarks>Part of the single application entry point. No assembly scanning or second host is required.</remarks>
 public partial class Program
 {
-    /// <summary>Applies both ordered migration histories before hydrating routing and polling.</summary>
+    /// <summary>Migrates the file pair or checks both views of the already migrated PostgreSQL schema.</summary>
     /// <param name="services">Validated root provider of the only active host, with the writer lease held.</param>
     /// <param name="configuration">Validated settings snapshot; values and Telegram destinations are never printed.</param>
     /// <param name="appConfig">Bound application options for startup diagnostics, not a source of user data.</param>
     /// <returns>Completes after schema, WAL and endpoint hydration. No listener, settlement or receiver is started here.</returns>
-    /// <remarks>Both stores must be ready before any bot rows are synchronized. Each store migrates locally;
-    /// a failure aborts startup without assuming a cross-file transaction or restoring a stale backup.</remarks>
+    /// <remarks>Reject mixed providers before synchronizing bots. Only the file stores own local migrations and WAL.</remarks>
     /// <exception cref="InvalidOperationException">Configuration or database initialization prevents safe startup.</exception>
     /// <example><code>await PrepareStorageAsync(app.Services, configuration, appConfig);</code></example>
     private static async Task PrepareStorageAsync(IServiceProvider services, IConfiguration configuration, AppConfig appConfig)
@@ -20,10 +19,19 @@ public partial class Program
         await using var scope = services.CreateAsyncScope();
         var userDb = scope.ServiceProvider.GetRequiredService<UserDbContext>();
         await using var credentialsDb = scope.ServiceProvider.GetRequiredService<CredentialsDbContextFactory>().CreateDbContext();
-        await userDb.Database.MigrateAsync();
-        await credentialsDb.Database.MigrateAsync();
-        await credentialsDb.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL;");
-        await userDb.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL;");
+        if (userDb.Database.IsSqlite() && credentialsDb.Database.IsSqlite() && UserDbContext.RuntimeSource == null)
+        {
+            await userDb.Database.MigrateAsync();
+            await credentialsDb.Database.MigrateAsync();
+            await credentialsDb.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL;");
+            await userDb.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL;");
+        }
+        else if (userDb.Database.IsNpgsql() && credentialsDb.Database.IsNpgsql() && UserDbContext.RuntimeSource != null)
+        {
+            await credentialsDb.Users.AnyAsync();
+            await userDb.BotInstances.AnyAsync();
+        }
+        else throw new InvalidOperationException("Inconsistent application storage providers.");
 
         var botRegistry = scope.ServiceProvider.GetRequiredService<BotRegistry>();
         await SyncBotInstancesAsync(userDb, botRegistry);

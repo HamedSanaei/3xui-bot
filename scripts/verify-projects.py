@@ -88,6 +88,7 @@ def verify():
             if project == PERSISTENCE and (any(
                     (pkg["Identity"], pkg.get("Version")) not in {
                         ("Microsoft.EntityFrameworkCore.Sqlite", "10.0.8"),
+                        ("Npgsql.EntityFrameworkCore.PostgreSQL", "10.0.3"),
                         ("SQLitePCLRaw.bundle_e_sqlite3", "2.1.12"),
                     } for pkg in items["PackageReference"]) or any(
                     ref["Identity"] != "Microsoft.NETCore.App" for ref in items["FrameworkReference"])):

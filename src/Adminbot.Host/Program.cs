@@ -8,16 +8,16 @@ using Adminbot.Services.Telemetry;
 /// </summary>
 /// <remarks>
 /// Multi-instance execution starts here: configured owned bots are loaded into <see cref="BotRegistry"/>,
-/// synced into <c>users.db</c>, tenant bots are hydrated from the database, and
+/// synced into the selected workflow store, tenant bots are hydrated from the database, and
 /// <see cref="MultiBotHostedService"/> starts one Telegram receiver per enabled bot.
 /// </remarks>
 public partial class Program
 {
     /// <summary>
-    /// Builds the ASP.NET host, applies migrations, synchronizes bot instances, and starts HTTP plus Telegram processing.
+    /// Builds the ASP.NET host, migrates SQLite or checks PostgreSQL, then starts HTTP and Telegram processing.
     /// </summary>
     /// <param name="args">Command-line arguments passed by the hosting environment.</param>
-    /// <returns>Zero on orderly shutdown or successful preflight; a nonzero code on a rejected offline command.</returns>
+    /// <returns>Zero on orderly shutdown or successful preflight; nonzero on lease loss or a rejected command.</returns>
     /// <remarks>
     /// <c>--release-info</c> prints only immutable build and compatibility evidence. <c>--release-preflight</c>
     /// validates the active configuration and catalog without opening a listener, migrating or starting any jobs.
@@ -42,7 +42,20 @@ public partial class Program
     /// <exception cref="IOException">The writer lease or a required store cannot be opened; startup is aborted.</exception>
     /// <exception cref="InvalidOperationException">The configured release, service graph or feature settings are unsafe.</exception>
     /// <example><code>./Adminbot --release-info</code></example>
-    internal static async Task<int> Main(string[] args)
+    internal static Task<int> Main(string[] args) => RunHostAsync(args, null, null, null);
+
+    /// <summary>Runs the sole application graph on the JSON-selected engine after checking the writer fence.</summary>
+    /// <param name="args">Host arguments; pass an empty array for normal isolated startup.</param>
+    /// <param name="server">Optional isolated transport binding, accepted only when the JSON selects PostgreSQL.</param>
+    /// <param name="configure">Optional isolated transport replacements before graph validation.</param>
+    /// <param name="started">Optional bounded readiness probe after startup; returning or throwing drains the host.</param>
+    /// <returns>Zero on clean shutdown, or the offline command exit code.</returns>
+    /// <remarks>JSON alone selects storage. A cutover fence forbids stale files; neither CLI nor environment
+    /// configuration can select the provider. A release preflight is read-only and never takes the writer lease.</remarks>
+    /// <exception cref="InvalidOperationException">Configuration, ownership, schema or service validation failed.</exception>
+    /// <example><code>await RunHostAsync([], storage, configureTransport, verify);</code></example>
+    internal static async Task<int> RunHostAsync(string[] args, PostgreSqlHostStorage server,
+        Action<IServiceCollection> configure, Func<IServiceProvider, Task> started)
     {
         if (await HostCommands.TryRunAsync(args) is int exitCode)
             return exitCode;
@@ -55,24 +68,59 @@ public partial class Program
         using var configuration = configurationSource.LoadValidated(watch: args is not ["--release-preflight"]);
         var appConfig = configuration.Get<AppConfig>() ?? new AppConfig();
         appConfig.DatabaseCleanup ??= new DatabaseCleanupOptions();
+        var data = Path.Combine(builder.Environment.ContentRootPath, "Data");
+        var postgres = appConfig.Database?.Provider == "PostgreSQL";
+        var marker = new FileInfo(Path.Combine(data, "postgresql.active"));
+        var fenced = marker.Exists;
+        if (marker.LinkTarget != null || fenced && File.ReadAllText(marker.FullName) != "app\n")
+            throw new InvalidOperationException("Invalid server cutover fence.");
+        if (!postgres && (server != null || fenced) || postgres && !fenced)
+            throw new InvalidOperationException("Storage selection and supervised cutover fence disagree.");
+        await using var pool = postgres && server == null ? PostgreSqlHostStorage.OpenPool(appConfig.Database) : null;
+        if (pool != null)
+        {
+            var archive = new PostgreSqlArchive("/usr/lib/postgresql/18/bin", "127.0.0.1", 5432, "adminbot",
+                "adminbot_backup", PostgreSqlHostStorage.Passfile);
+            server = new PostgreSqlHostStorage(pool, archive.OpenAsync);
+        }
 
         if (args is ["--release-preflight"])
         {
             // Copy checks and the systemd unit must address the same shared files, never a fallback empty database.
             if (!ReleaseReadiness.SharedPathsMatch(appConfig, configurationSource))
                 throw new InvalidOperationException("Release configuration is incompatible with the shared layout.");
+            if (server != null)
+            {
+                await using var probe = await server.Source.OpenConnectionAsync();
+                await PostgreSqlHostStorage.VerifyAsync(probe);
+                Console.WriteLine("StorageIdentity=" + ReleaseReadiness.Identity(postgres: true));
+            }
             Console.WriteLine(configurationSource.IsSplit ? "ConfigurationLayout=split-v1" : "ConfigurationLayout=legacy");
             Console.WriteLine($"DrainSeconds={appConfig.TelegramUpdateShutdownDrainSeconds + 30}");
             return 0;
         }
 
-        ConfigureDatabasePaths(builder.Environment.ContentRootPath, appConfig);
+        if (server == null) ConfigureDatabasePaths(builder.Environment.ContentRootPath, appConfig);
+        else Console.WriteLine("[Database] PostgreSQL: app");
         // Hold both locks before building the graph. Dispose the host first so no old worker
         // can overlap its successor while receivers and accepted updates are still draining.
-        using var writer = HostWriterLease.Acquire(appConfig.UserDatabasePath, appConfig.CredentialsDatabasePath);
+        using var writer = server is null ? HostWriterLease.Acquire(appConfig.UserDatabasePath, appConfig.CredentialsDatabasePath) : null;
+        // Even if PostgreSQL restarts and drops its session lock, do not admit a replacement
+        // while the old local process is draining external requests.
+        using var localLease = server == null ? null : new FileStream(Path.Combine(data, ".server-writer.lock"),
+            FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        await using var lease = server is null ? null : await server.AcquireAsync();
+        if (server != null)
+        {
+            builder.Services.AddSingleton(server);
+            builder.Services.AddSingleton(lease);
+            builder.Services.AddHostedService<PostgreSqlLeaseMonitor>();
+            builder.Services.AddSingleton(new Adminbot.Domain.Logging.PostgreSqlBackupSchedule(data, TimeProvider.System));
+        }
         ConfigureWebServer(builder, appConfig);
 
         RegisterApplicationServices(builder.Services, configuration, appConfig, builder.Environment.ContentRootPath);
+        configure?.Invoke(builder.Services);
 
         builder.Host.UseDefaultServiceProvider(options => { options.ValidateScopes = true; options.ValidateOnBuild = true; });
         await using var app = builder.Build();
@@ -85,7 +133,12 @@ public partial class Program
         await PrepareStorageAsync(app.Services, configuration, appConfig);
         app.MapControllers();
         await app.StartAsync();
-        await app.WaitForShutdownAsync();
-        return 0;
+        if (started == null) await app.WaitForShutdownAsync();
+        else
+        {
+            try { await started(app.Services); }
+            finally { await app.StopAsync(); }
+        }
+        return Environment.ExitCode;
     }
 }

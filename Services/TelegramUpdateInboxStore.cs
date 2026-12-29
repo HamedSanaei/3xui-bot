@@ -243,7 +243,7 @@ public sealed partial class TelegramUpdateInboxStore
     /// discarding zero/negative intervals. Completion after the victim starts is clipped; null completion is still running.
     /// SQLite computes and orders the candidates, returning only one metadata row. EF's canonical UTC DateTime text
     /// is converted to ticks without julianday floating-point rounding of sub-millisecond ties.
-    /// Diagnostics only: no scheduling, persistence or business state changes.
+    /// Diagnostics only. PostgreSQL compares stored ticks directly, preserving sub-microsecond ties without writes.
     /// </remarks>
     /// <example>
     /// <code>
@@ -261,6 +261,29 @@ public sealed partial class TelegramUpdateInboxStore
     {
         if (startedAtUtc <= acceptedAtUtc) return null;
         await using var db = _factory.CreateDbContext();
+        if (db.Database.IsNpgsql())
+        {
+            // Return ticks, not timestamp casts: PostgreSQL timestamp precision would change equal-overlap ordering.
+            var hit = await db.Database.SqlQuery<LaneTicks>($"""
+                SELECT sequence AS "Sequence", update_id AS "UpdateId", update_type AS "UpdateType",
+                       started_at_utc_ticks AS "Start", completed_at_utc_ticks AS "End",
+                       least(completed_at_utc_ticks, {startedAtUtc.Ticks}) -
+                           greatest(started_at_utc_ticks, {acceptedAtUtc.Ticks}) AS "Overlap"
+                FROM app.telegram_update_inbox
+                WHERE bot_id = {botId} AND telegram_user_id = {telegramUserId} AND sequence < {sequence}
+                  AND started_at_utc_ticks < {startedAtUtc.Ticks}
+                  AND (completed_at_utc_ticks IS NULL OR completed_at_utc_ticks > {acceptedAtUtc.Ticks})
+                  AND (completed_at_utc_ticks IS NULL OR completed_at_utc_ticks > started_at_utc_ticks)
+                ORDER BY "Overlap" DESC, sequence LIMIT 1
+                """).FirstOrDefaultAsync(token);
+            return hit == null ? null : new TelegramLaneExecutionSummary
+            {
+                Sequence = hit.Sequence, UpdateId = hit.UpdateId, UpdateType = hit.UpdateType,
+                StartedAtUtc = new DateTime(hit.Start, DateTimeKind.Utc), ObservedAtUtc = startedAtUtc,
+                CompletedAtUtc = hit.End is long end ? new DateTime(end, DateTimeKind.Utc) : null,
+                BlockingOverlapMs = hit.Overlap / (double)TimeSpan.TicksPerMillisecond
+            };
+        }
         return await db.Database.SqlQuery<TelegramLaneExecutionSummary>($"""
             SELECT "Sequence", "UpdateId", "UpdateType", "StartedAtUtc", "CompletedAtUtc",
                    {startedAtUtc} AS "ObservedAtUtc", ("OverlapTicks" / 10000.0) AS "BlockingOverlapMs"
@@ -290,6 +313,15 @@ public sealed partial class TelegramUpdateInboxStore
             LIMIT 1
             """).FirstOrDefaultAsync(token);
     }
+
+    /// <summary>Payload-free result scoped to the queried bot and actor, retaining .NET tick precision.</summary>
+    /// <param name="Sequence">Internal inbox key used for stable tie breaking.</param>
+    /// <param name="UpdateId">Telegram update number in this bot.</param>
+    /// <param name="UpdateType">Optional diagnostic type, never the Telegram body.</param>
+    /// <param name="Start">UTC ticks at the previous claim.</param>
+    /// <param name="End">Optional UTC completion ticks; null means still running.</param>
+    /// <param name="Overlap">Positive overlap with the current queue wait in ticks.</param>
+    private sealed record LaneTicks(long Sequence, int UpdateId, string UpdateType, long Start, long? End, long Overlap);
 
     /// <summary>Measures unfinished admission pressure without loading private updates.</summary>
     /// <param name="token">Cancellation of the count.</param>

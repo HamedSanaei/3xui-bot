@@ -2235,7 +2235,8 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
     /// <param name="CancellationToken">Owner update cancellation forwarded to bounded authority-aware Telegram validation, users.db reads and atomic token/endpoint persistence, runtime shutdown and owner replies.</param>
     /// <returns>A task completing after token validation, tenant persistence, runtime refresh and the owner response.</returns>
     /// <remarks>The returned numeric identity must match the token and be unique across tenant, owned and assistant bots.
-    /// Stops only the selected receiver before replacement. The unique database identity closes concurrent registration races.
+    /// Stops only the selected receiver before replacement. Both providers reject duplicate numeric identities;
+    /// PostgreSQL errors other than unique violations are not treated as successful concurrent registration.
     /// A changed numeric bot or owner identity revokes all customer-wallet approval evidence before persistence.
     /// Token registration retains its existing configured startup-sized budget, using the read-only authority-aware routed transport.
     /// Registered and replacement secrets of the same numeric identity retain their authoritative endpoint; historical Local aliases or uncertain cleanup prohibit an unregistered Cloud login.
@@ -2348,7 +2349,8 @@ public partial class TenantBotService : ITenantGatewayOrderFulfiller
         {
             await _workflow.SaveAsync(CancellationToken);
         }
-        catch (DbUpdateException ex) when (ex.InnerException is Microsoft.Data.Sqlite.SqliteException { SqliteErrorCode: 19 })
+        catch (DbUpdateException ex) when (ex.InnerException is Microsoft.Data.Sqlite.SqliteException { SqliteErrorCode: 19 }
+            or Npgsql.PostgresException { SqlState: Npgsql.PostgresErrorCodes.UniqueViolation })
         {
             // A concurrent registration in another owned bot may win after getMe. The unique numeric identity is authoritative.
             await botClient.SendMessage(Message.Chat.Id, "این ربات هم‌زمان در فروشگاه دیگری ثبت شده است. توکن دیگری وارد کنید.", cancellationToken: CancellationToken);

@@ -198,7 +198,8 @@ public sealed class UsageAnalyticsService
     /// interaction rules, and super-admin exclusion. Unattributed and other-bot events never count. Gross sales
     /// come only from fulfilled orders matching BOTH the target bot and current owner, using the same completion
     /// timestamp fallback as the global report. Owned-sale activity events are never added, even with bad bot-type
-    /// metadata. This operation changes no orders, wallets, ledgers, or delivery state.
+    /// metadata. PostgreSQL matches ASCII runtime keys without relying on the SQLite NOCASE collation.
+    /// This operation changes no orders, wallets, ledgers, or delivery state.
     /// </remarks>
     /// <exception cref="ArgumentNullException">Thrown when targets is null.</exception>
     /// <exception cref="ArgumentException">Thrown for a non-Saturday-midnight boundary or invalid/conflicting targets.</exception>
@@ -277,10 +278,15 @@ public sealed class UsageAnalyticsService
         var endUtc = ConvertIranTimeToUtc(periodEndIran);
         var botIds = byBotId.Keys.ToArray();
         await using var context = _userDbContextFactory.CreateDbContext();
-        var orders = await context.TenantBotOrders
-            .AsNoTracking()
+        var source = context.TenantBotOrders.AsNoTracking();
+        if (context.Database.IsNpgsql())
+        {
+            var keys = botIds.Select(id => id.ToLowerInvariant()).ToArray();
+            source = source.Where(x => keys.Contains(x.TenantBotId.ToLower()));
+        }
+        else source = source.Where(x => botIds.Contains(EF.Functions.Collate(x.TenantBotId, "NOCASE")));
+        var orders = await source
             .Where(x => x.IsFulfilled &&
-                        botIds.Contains(EF.Functions.Collate(x.TenantBotId, "NOCASE")) &&
                         (x.FulfilledAtUtc ?? x.UpdatedAtUtc ?? x.PaidAtUtc ?? x.CreatedAtUtc) >= startUtc &&
                         (x.FulfilledAtUtc ?? x.UpdatedAtUtc ?? x.PaidAtUtc ?? x.CreatedAtUtc) < endUtc)
             .Select(x => new

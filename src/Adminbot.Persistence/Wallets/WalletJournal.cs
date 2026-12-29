@@ -17,7 +17,8 @@ public sealed class WalletJournal(IDbContextFactory<CredentialsDbContext> contex
     /// <param name="token">Caller cancellation of the local database work only.</param>
     /// <returns>A detached receipt or null on absent owner or declined conditional debit. Null has no financial effect.</returns>
     /// <remarks>The writer transaction precedes both reads. No external I/O occurs under the lock. Recovery of
-    /// a missing projection reads this receipt; it does not authorize a second balance adjustment.</remarks>
+    /// a missing projection reads this receipt; it does not authorize a second balance adjustment.
+    /// The selected provider controls writer admission even for stores constructed by recovery workers.</remarks>
     /// <exception cref="ArgumentException">The posting lacks valid financial identity or approval.</exception>
     /// <exception cref="InvalidOperationException">The original receipt conflicts with the requested operation.</exception>
     /// <exception cref="OverflowException">The balance would overflow; the transaction is disposed without committing.</exception>
@@ -27,6 +28,8 @@ public sealed class WalletJournal(IDbContextFactory<CredentialsDbContext> contex
         ArgumentNullException.ThrowIfNull(posting);
         posting.Validate();
         await using var db = await contexts.CreateDbContextAsync(token);
+        if (db.Database.IsNpgsql())
+            return await PostgreSql.PostgreSqlWalletJournal.PostValidatedAsync(db, posting, clock, token);
         await using var transaction = await db.Database.BeginTransactionAsync(token);
         var existing = await db.WalletOperations.AsNoTracking()
             .SingleOrDefaultAsync(x => x.OperationKey == posting.OperationKey, token);

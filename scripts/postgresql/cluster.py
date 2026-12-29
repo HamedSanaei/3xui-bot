@@ -75,7 +75,8 @@ class Postgres:
 
 
 @contextmanager
-def isolated_cluster(bin_dir=None):
+def isolated_cluster(bin_dir=None, *, disk=False):
+    """Use a private ephemeral directory; the copy benchmark opts out of a tmpfs-backed /tmp."""
     require(os.geteuid() != 0, "Run the lab as a normal user")
     if not bin_dir:
         config = shutil.which("pg_config")
@@ -84,7 +85,7 @@ def isolated_cluster(bin_dir=None):
     binaries = Path(bin_dir).resolve(strict=True)
     for tool in ("initdb", "pg_ctl", "psql"):
         require((binaries / tool).is_file(), f"Missing PostgreSQL program: {tool}")
-    with tempfile.TemporaryDirectory(prefix="adminbot-pg-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="adminbot-pg-", dir="/var/tmp" if disk else "/tmp") as directory:
         pg = Postgres(binaries, Path(directory))
         try:
             pg.start()

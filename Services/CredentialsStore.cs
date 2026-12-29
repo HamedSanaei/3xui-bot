@@ -13,8 +13,9 @@ public sealed class CredentialsStore
     private readonly IWalletJournal _journal;
 
     /// <summary>Creates the profile adapter with an independent transaction for each wallet posting.</summary>
-    /// <param name="factory">Required factory for the global credentials database shared by all bots.</param>
-    /// <remarks>Construction opens no connections. The ledger and notifications use separately recoverable stores.</remarks>
+    /// <param name="factory">Required factory for the global credentials store shared by all bots.</param>
+    /// <remarks>Construction opens no connections. The journal commits signed toman deltas once by business key.
+    /// The ledger and notifications use separately recoverable stores.</remarks>
     /// <example><code>var store = new CredentialsStore(credentialsFactory);</code></example>
     public CredentialsStore(CredentialsDbContextFactory factory)
     {
@@ -34,10 +35,11 @@ public sealed class CredentialsStore
 
     /// <summary>Reads at most two global profiles with an exactly matching observed Telegram username.</summary>
     /// <param name="username">Required canonical ASCII username without @ or a URL, as returned by TelegramUserAccountReference; comparison is case-insensitive.</param>
-    /// <param name="cancellationToken">Cancellation of the local credentials.db read; no external Telegram request is made.</param>
+    /// <param name="cancellationToken">Cancellation of the profile read; no external Telegram request is made.</param>
     /// <returns>Detached profiles ordered by numeric Telegram user id: empty means not found, one is an exact match, two means ambiguous and must not be selected automatically.</returns>
     /// <remarks>Profiles are shared across bots, just like numeric-id lookup. No profile, balance, role or block flag is changed.
-    /// Usernames are not unique historical identifiers: a stale duplicate fails closed instead of disclosing another user's profile.</remarks>
+    /// Usernames are not unique historical identifiers: a stale duplicate fails closed instead of disclosing another user's profile.
+    /// Match ASCII case without wildcard expansion on both SQLite and the PostgreSQL C collation.</remarks>
     /// <exception cref="ArgumentException">The input is not a canonical username.</exception>
     /// <example><code>var matches = await store.FindUsersByUsernameAsync("im_Tony2", token); if (matches.Count == 1) { /* Display the authorized admin profile. */ }</code></example>
     public async Task<List<CredUser>> FindUsersByUsernameAsync(string username, CancellationToken cancellationToken = default)
@@ -45,9 +47,12 @@ public sealed class CredentialsStore
         if (!TelegramUserAccountReference.TryParse(username, out var id, out var normalized) || id != 0 || normalized != username)
             throw new ArgumentException("A canonical Telegram username is required.", nameof(username));
         await using var db = _factory.CreateDbContext();
-        return await db.Users.AsNoTracking()
-            .Where(x => EF.Functions.Collate(x.Username, "NOCASE") == username)
-            .OrderBy(x => x.TelegramUserId).Take(2).ToListAsync(cancellationToken);
+        var profiles = db.Users.AsNoTracking();
+        // ILIKE would treat the underscore of a Telegram username as a wildcard.
+        var matches = db.Database.IsNpgsql()
+            ? profiles.Where(x => x.Username.ToLower() == username.ToLowerInvariant())
+            : profiles.Where(x => EF.Functions.Collate(x.Username, "NOCASE") == username);
+        return await matches.OrderBy(x => x.TelegramUserId).Take(2).ToListAsync(cancellationToken);
     }
 
     /// <summary>Returns a global wallet balance snapshot in toman.</summary>
@@ -258,7 +263,13 @@ public sealed class CredentialsStore
     /// <param name="token">Cancellation of the local insert.</param>
     /// <returns>The number of inserted rows, zero when the user already exists.</returns>
     /// <remarks>Global profiles are detached. Each explicit write reloads its own target; wallet changes require a unique business receipt committed atomically with the balance.</remarks>
+    /// <example><code>await InsertEmptyAsync(db, senderId, token);</code></example>
     private static Task<int> InsertEmptyAsync(CredentialsDbContext db, long id, CancellationToken token) =>
+        db.Database.IsNpgsql() ? db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO app.users (telegram_user_id, chat_id, username, first_name, last_name, language_code,
+                                   account_balance_toman, is_colleague, is_blocked)
+            VALUES ({id}, 0, '', '', '', '', 0, false, false) ON CONFLICT (telegram_user_id) DO NOTHING
+            """, token) :
         db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO Users (TelegramUserId, ChatID, Username, FirstName, LastName, LanguageCode, AccountBalance, IsColleague, IsBlocked) VALUES ({id}, 0, '', '', '', '', 0, 0, 0) ON CONFLICT(TelegramUserId) DO NOTHING", token);
 }
 

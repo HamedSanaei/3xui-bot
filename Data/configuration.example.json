@@ -52,6 +52,12 @@
     "username": "sales_assistant_bot",
     "token": "SET_WITH_A_SECRET_CONFIGURATION_SOURCE"
   },
+  "database": {
+    "provider": "SQLite",
+    "maximumPoolSize": 12,
+    "timeoutSeconds": 5,
+    "commandTimeoutSeconds": 30
+  },
   "userDatabasePath": "./Data/users.db",
   "credentialsDatabasePath": "./Data/credentials.db",
   "telegramUpdateMaxConcurrency": 16,

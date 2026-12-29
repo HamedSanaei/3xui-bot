@@ -454,6 +454,10 @@ public sealed class TenantStorefrontFundingAlertWorker : BackgroundService
             .Where(x => candidates.Contains(x.Id)).ExecuteDeleteAsync(cancellationToken);
     }
 
+    /// <summary>Claims due storefront funding alerts with unscheduled rows first on both providers.</summary>
+    /// <param name="cancellationToken">Host cancellation during candidate reads and conditional lease updates.</param>
+    /// <returns>Detached rows won by this worker, possibly none. Each retains its original tenant route.</returns>
+    /// <remarks>A token and attempt are recorded before delivery. Claiming never sends or changes a balance.</remarks>
     private async Task<List<TenantStorefrontFundingAlert>> ClaimDueBatchAsync(CancellationToken cancellationToken)
     {
         var now = DateTime.UtcNow;
@@ -461,7 +465,7 @@ public sealed class TenantStorefrontFundingAlertWorker : BackgroundService
         var ids = await db.TenantStorefrontFundingAlerts.AsNoTracking()
             .Where(x => x.Status == TenantStorefrontFundingAlertStatuses.Pending &&
                         (!x.NextAttemptAtUtc.HasValue || x.NextAttemptAtUtc <= now))
-            .OrderBy(x => x.NextAttemptAtUtc).ThenBy(x => x.Id).Select(x => x.Id).Take(MaximumBatchSize)
+            .OrderByDue(db, x => x.NextAttemptAtUtc).ThenBy(x => x.Id).Select(x => x.Id).Take(MaximumBatchSize)
             .ToListAsync(cancellationToken);
         var claimed = new List<TenantStorefrontFundingAlert>();
         foreach (var id in ids)

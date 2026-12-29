@@ -34,7 +34,8 @@ public partial class Program
     /// The immutable product catalog and notice handler are shared, but receipt claims use bot plus sender.
     /// Release readiness observes the existing scheduler and receiver generations; it never starts another poller.
     /// Global administrator toggles persist only in the module owning the key, using the layout pinned to the startup root.
-    /// Backup channels resolve nonblank global configuration before the default-owned channel; the dispatcher supplies durable fallback.
+    /// Backup channels resolve global configuration before the default-owned channel. Only SQLite permits a persisted
+    /// fallback route. PostgreSQL shares the private administrative schedule with the single dispatch worker.
     /// The colleague trial store shares a global per-user Tehran-day allowance across owned bots, without retaining a context.
     /// The single IServiceSalesAvailability snapshot governs customer sale/renewal admission in every owned and tenant bot.
     /// TrialAccountLoggingSettings is shared by the super-admin UI and Telegram logger provider; it has no logger dependency
@@ -45,12 +46,13 @@ public partial class Program
     /// delivers owner charts exclusively through scoped Sales Assistant services, independently of the global report flag.
     /// PublicChannelPostManager is one shared singleton/hosted instance; it owns process-local preview/publication
     /// jobs without retaining scoped handlers, database contexts or foreground clients.
-    /// Latency telemetry owns one bounded JSONL writer and is registered first so it stops after receivers, inbox drain
+    /// Latency telemetry owns one bounded JSONL writer and is registered before intake so it stops after receivers, inbox drain
     /// and workers. Its directory is adjacent to the resolved users.db in persistent Data, never the shell working directory.
     /// EF interceptors measure commands and transactions without SQL values; telemetry adds no database model or migration.
     /// A shared order journal and scoped execution/funding adapters reuse the existing users and credentials stores;
     /// no second receiver, wallet writer or order processor is started.
-    /// Endpoint routing adds separate identity-bound state/history/operator-alert tables only in users.db, shares the
+    /// An explicitly registered server binding selects the same PostgreSQL database for all three stores.
+    /// Endpoint routing adds separate identity-bound state/history/operator-alert tables, shares the
     /// pooled transport and existing lifecycle gate, and hydrates committed routes before hosted work starts.</remarks>
     /// <example><code>RegisterApplicationServices(services, configuration, validatedOptions, contentRootPath);</code></example>
     public static void RegisterApplicationServices(IServiceCollection services, IConfiguration configuration, AppConfig appConfig, string contentRootPath)
@@ -176,6 +178,8 @@ public partial class Program
                     appConfig.UserDatabasePath,
                     appConfig.CredentialsDatabasePath) with
                 {
+                    ServerStorage = sp.GetService<Adminbot.Hosting.PostgreSqlHostStorage>(),
+                    Schedule = sp.GetService<PostgreSqlBackupSchedule>(),
                     BackupBotId = sp.GetRequiredService<BotRegistry>().DefaultBot?.Id,
                     // Both candidates are validated before precedence is applied. The first payment row captures the
                     // persisted fallback destination, so a malformed or zero-sentinel value must never win over a valid
@@ -323,6 +327,8 @@ public partial class Program
         services.AddScoped<UserDbContext>(sp => sp.GetRequiredService<UserDbContextFactory>().CreateDbContext());
         services.AddSingleton(sp =>
         {
+            if (sp.GetService<Adminbot.Hosting.PostgreSqlHostStorage>() is { } server)
+                return new UserDbContextFactory(server.WorkflowOptions);
             var transactions = sp.GetRequiredService<LatencySqliteTransactionInterceptor>();
             var options = new DbContextOptionsBuilder<UserDbContext>()
                 .UseSqlite(BuildSqliteConnectionString(appConfig.UserDatabasePath, readWriteCreate: true))
@@ -336,6 +342,8 @@ public partial class Program
 
         services.AddSingleton(sp =>
         {
+            if (sp.GetService<Adminbot.Hosting.PostgreSqlHostStorage>() is { } server)
+                return new CredentialsDbContextFactory(server.ProfileOptions);
             var transactions = sp.GetRequiredService<LatencySqliteTransactionInterceptor>();
             var options = new DbContextOptionsBuilder<CredentialsDbContext>()
                 .UseSqlite(BuildSqliteConnectionString(appConfig.CredentialsDatabasePath, readWriteCreate: true))

@@ -30,7 +30,7 @@ namespace Adminbot.Domain.Logging
     /// Durable delivery record persisted before any Telegram I/O happens. Contains identifiers only:
     /// <c>BotId</c> is resolved to a live client at delivery time, so no runtime object survives restarts.
     /// </summary>
-    /// <param name="Id">SQLite autoincrement row id; zero for rows not yet inserted.</param>
+    /// <param name="Id">Provider-generated audit row id; zero for rows not yet inserted.</param>
     /// <param name="CreatedAtUtc">UTC creation time used for dead-letter retention.</param>
     /// <param name="Priority">Delivery priority; Payment ranks above Html. Stored separately so a future
     /// reprioritization never rewrites <see cref="DeliveryKind"/>.</param>
@@ -78,7 +78,7 @@ namespace Adminbot.Domain.Logging
     /// eligibility SELECT inside one transaction, and <see cref="ClaimAsync"/> is a single conditional UPDATE, so
     /// two workers can never claim the same row.
     /// </remarks>
-    internal sealed class TelegramLogOutbox : IAsyncDisposable
+    internal sealed class TelegramLogOutbox : ITelegramLogStore
     {
         private readonly string _connectionString;
         private readonly SemaphoreSlim _writeGate = new(1, 1);
@@ -474,7 +474,7 @@ namespace Adminbot.Domain.Logging
         /// <summary>Reads the global durable backup watermark independently of log delivery and retry state.</summary>
         /// <returns>Requested and covered generations plus the initial fallback destination; no payload is loaded.</returns>
         /// <remarks>Only the process-owned backup worker consumes these global counters; log delivery is independent.</remarks>
-        internal async Task<(long Requested, long Covered, string BotId, string ChannelId)> ReadBackupAsync()
+        public async Task<(long Requested, long Covered, string BotId, string ChannelId)> ReadBackupAsync()
         {
             await using var connection = Open();
             await using var command = connection.CreateCommand();
@@ -489,7 +489,7 @@ namespace Adminbot.Domain.Logging
         /// <returns>A task completing after the independent durable acknowledgement.</returns>
         /// <remarks>Call only after both document uploads succeed. Failure before this commit permits one extra pair
         /// after restart; a newer Requested generation is never cleared by an older snapshot acknowledgement.</remarks>
-        internal async Task CoverBackupAsync(long generation)
+        public async Task CoverBackupAsync(long generation)
         {
             await using var connection = Open();
             await using var command = connection.CreateCommand();

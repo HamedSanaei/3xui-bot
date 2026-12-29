@@ -25,6 +25,7 @@ work and defines the ports that adapters implement. The host is the only composi
 - [Dependency rules](dependency-rules.md): reference matrix, cross-module calls and enforcement.
 - [Module boundaries](module-boundaries.md): who owns each decision and durable effect.
 - [Migration strategy](migration-strategy.md): how to replace a live path without two writers.
+- [PostgreSQL design](postgresql/README.md): relationship views, exact source mappings and index review; not a live provider.
 - [Engineering conventions](../../CONTRIBUTING.md) and [test strategy](../testing/testing-strategy.md).
 - [Release lifecycle](release-lifecycle.md): version proposals, announcements, automation and rollback.
 
@@ -61,3 +62,4 @@ Record a material reversal in a new numbered ADR and link it to the superseded d
 | [010 Versioning](../decisions/ADR-010-versioning.md) | What constitutes a user-visible release? |
 | [011 Deployment](../decisions/ADR-011-deployment.md) | What may reach production? |
 | [012 Testing](../decisions/ADR-012-testing.md) | What evidence is required before cutover? |
+| [013 PostgreSQL layout](../decisions/ADR-013-postgresql-single-schema.md) | How will one application schema preserve module boundaries and legacy data? |

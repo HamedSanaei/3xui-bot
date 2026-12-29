@@ -288,7 +288,8 @@ public sealed class LatencyTelemetryReliabilityTests
     }
 
     /// <summary>An already-cancelled stop returns promptly even during a real directory outage; remaining losses eventually settle.</summary>
-    /// <returns>A task asserting bounded cancellation, closed admission and released test-owned resources.</returns>
+    /// <returns>A task asserting bounded cancellation, closed admission and completed loss accounting.</returns>
+    /// <remarks>The stop may return before the consumer has published its final discard count.</remarks>
     [Fact]
     public async Task Cancelled_shutdown_is_bounded_and_closes_producer_admission()
     {
@@ -301,7 +302,8 @@ public sealed class LatencyTelemetryReliabilityTests
         cancelled.Cancel();
         await service.StopAsync(cancelled.Token).WaitAsync(TimeSpan.FromSeconds(2));
         Assert.False(service.TryRecord(Summary()));
-        await UntilAsync(() => service.ChannelDepth == 0);
+        // DiscardRemaining drains the reader before it publishes the loss counters.
+        await UntilAsync(() => service.ChannelDepth == 0 && service.DroppedEvents >= 65);
         Assert.True(service.DroppedEvents >= 65);
     }
 

@@ -60,7 +60,7 @@ are implemented on the refactoring branch. See [operator prerequisites](../deplo
 A main push alone is insufficient proof. Test merge provenance for the enabled merge strategies;
 bind review, release metadata, suite results, artifact ID and checksum to the exact candidate.
 Never promote an untrusted PR artifact. Verify on isolated runners with fake providers, not a
-staging environment. Check both EF models, fresh migrations, application-only Linux publish,
+staging environment. Check all three EF models, isolated PostgreSQL catalog parity, fresh migrations, application-only Linux publish,
 assets and artifact exclusions. Do not rebuild on the server. Serialize activations and recheck
 freshness inside the deployment lock.
 

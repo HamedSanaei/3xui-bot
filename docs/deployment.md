@@ -92,7 +92,9 @@ the deployment job from starting.
 
 Production receives only the artifact and verification/activation scripts via bounded SCP/SSH.
 `scripts/deploy-production.sh` locks, re-verifies and extracts into a fresh directory. It checks
-online SQLite backup copies, not the live schema. `scripts/activate_release.py` checks shared Data,
+online SQLite backup copies before cutover. After the [separate supervised PostgreSQL switch](architecture/postgresql/operations.md)
+it requires both binaries to report the same server storage contract after read-only preflight,
+without opening retired SQLite files. `scripts/activate_release.py` checks shared Data,
 prior runtime seal, configuration and catalog, exact identity, EF histories and pending-workflow
 contract. A changed schema or workflow contract requires separate reviewed provisioning. There is no
 server SDK, source sync, in-place overwrite, automatic database restore or duplicate receiver.

@@ -4,6 +4,9 @@ This is the separately approved, **synthetic-only** experiment in [ADR 005](deci
 The deployed provider remains SQLite. There is no host flag, production importer, data-directory argument,
 connection string, provider credential, server installation, dual write or deployment step here.
 
+This lab still uses three schemas. The accepted [production design](decisions/ADR-013-postgresql-single-schema.md)
+uses only `app`. Passing this lab does not verify that model, its name mappings or its migrations.
+
 ## Run
 
 Use a fresh working copy, the pinned .NET SDK and Python 3.11+ with the standard library.

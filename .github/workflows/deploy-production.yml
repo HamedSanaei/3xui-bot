@@ -59,6 +59,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           bash scripts/verify-release.sh "$GITHUB_SHA" "$RUNNER_TEMP/verified-release"
+          timeout --kill-after=5s 240s python3 -B scripts/postgresql/check_model.py
           timeout --kill-after=5s 240s python3 -B scripts/host-handover.tests.py "$RUNNER_TEMP/verified-release/publish/Adminbot"
           printf 'archive_sha256=%s\n' "$(cat "$RUNNER_TEMP/verified-release/release.sha256")" >> "$GITHUB_OUTPUT"
       - name: Preserve release-gate test evidence

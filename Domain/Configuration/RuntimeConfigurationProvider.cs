@@ -102,7 +102,7 @@ internal sealed class RuntimeConfigurationProvider(ApplicationConfigurationSourc
         return new Stamp(file.Length, file.LastWriteTimeUtc.Ticks, file.CreationTimeUtc.Ticks);
     }
 
-    /// <summary>Validates the complete candidate before swapping either the settings dictionary or the typed price source.</summary>
+    /// <summary>Validates JSON engine selection and the complete candidate before publishing settings and prices.</summary>
     /// <remarks>Called under the writer lock. A change during the read aborts this attempt. Paths and secret-shaped parse errors are not printed.</remarks>
     /// <exception cref="InvalidDataException">A selected source or feature is invalid.</exception>
     /// <exception cref="IOException">A required file is unavailable or unstable.</exception>
@@ -112,6 +112,7 @@ internal sealed class RuntimeConfigurationProvider(ApplicationConfigurationSourc
         {
             var before = Stamps(null);
             var settings = source.ReadSettings(out var path);
+            if (validate) DatabaseSettings.Validate(settings);
             var candidate = validate ? path : null;
             var stamps = Stamps(candidate);
             if (!before.SequenceEqual(stamps.Take(before.Length)))
